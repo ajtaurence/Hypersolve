@@ -53,7 +53,7 @@ pub trait PruningTable<N: Node> {
                 {
                     if pruning_table.get_depth_bound(&new_node) > queue.depth() {
                         pruning_table.set_depth(&new_node, queue.depth());
-                        if queue.depth < depth {
+                        if queue.depth() < depth {
                             queue.push((new_node, new_last_axis));
                         }
                     }

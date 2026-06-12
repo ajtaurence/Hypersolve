@@ -536,24 +536,3 @@ mod tests {
         }
     }
 }
-
-#[test]
-fn test() {
-    use itertools::Itertools;
-
-    // Generate twist which dont affect LDBO (index 15) and perform unique actions on a cube
-    let twists = Twist::ALL_TWISTS
-        .into_iter()
-        .filter(|twist| !PieceLocation::LAST.is_affected_by_twist(twist))
-        .unique_by(|&twist| Cube::SOLVED.twist(twist))
-        .collect_vec();
-
-    println!("{:?}", twists);
-
-    let twists = Twist::ALL_TWISTS
-        .into_iter()
-        .filter(|twist| !PieceLocation::LAST.is_affected_by_twist(twist))
-        .collect_vec();
-
-    println!("{:?}", twists)
-}
