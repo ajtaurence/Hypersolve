@@ -74,10 +74,15 @@ fn fast_solve(
                     let twists = solution.into_iter().map(|m| *m.twist());
 
                     // prepend the pre sequence
-                    let twist_solution = pre_sequence.iter().copied().chain(twists).collect();
+                    let twist_solution: TwistSequence =
+                        pre_sequence.iter().copied().chain(twists).collect();
+
+                    let canonicalized_twist_solution = twist_solution.rewrite_to_iruf(true);
 
                     // send the solution
-                    solutions.send((twist_solution, sol_len)).unwrap();
+                    solutions
+                        .send((canonicalized_twist_solution, sol_len))
+                        .unwrap();
                 }
             }
         }

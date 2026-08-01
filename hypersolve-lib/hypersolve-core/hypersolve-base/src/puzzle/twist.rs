@@ -130,6 +130,113 @@ impl Twist {
         }
     }
 
+    /// Composes two cube rotations into another cube rotation.
+    ///
+    /// Returns `None` if either twist is not a cube rotation or if the
+    /// composition cannot be represented by a single [`Twist`].
+    pub const fn compose_cube_rot(&self, then: Twist) -> Option<Twist> {
+        if !(self.is_cube_rotation() && then.is_cube_rotation()) {
+            return None;
+        }
+
+        // The images of the four positive faces uniquely identify a cube
+        // rotation. Compose the rotations on that basis, then find the single
+        // twist (if any) with the same images.
+        let basis = Piece::new([Face::R, Face::U, Face::F, Face::O]);
+        let composed = basis.twist(*self).twist(then);
+
+        let mut face_index = 0;
+        while face_index < Face::COUNT {
+            let mut direction_index = 0;
+            while direction_index < TwistDirection::COUNT {
+                let candidate = Self::new(
+                    Face::VARIANTS[face_index],
+                    TwistDirection::VARIANTS[direction_index],
+                    Layer::Both,
+                );
+
+                if basis.twist(candidate).const_eq(&composed) {
+                    return Some(candidate);
+                }
+
+                direction_index += 1;
+            }
+            face_index += 1;
+        }
+
+        None
+    }
+
+    /// Conjugates the twist by a given cube rotation. If the twist is not a cube rotation then
+    /// `None` is returned.
+    ///
+    /// Computes gag<sup>-1</sup>.
+    pub const fn conjugate(&self, by: Twist) -> Option<Twist> {
+        if !by.is_cube_rotation() {
+            return None;
+        }
+
+        const fn rotate_face(face: Face, by: Twist) -> Face {
+            Piece::new([face; 4]).twist(by).faces[0]
+        }
+
+        let face = rotate_face(self.face, by);
+        let old_basis = self.face.basis_faces();
+        let new_basis = face.basis_faces();
+        let old_signs = self.direction.signs_within_face();
+        let mut new_signs = [0; 3];
+
+        // A cube rotation maps the three basis axes of the old face to the
+        // three basis axes of the new face. Apply that signed permutation to
+        // the direction vector.
+        let mut i = 0;
+        while i < 3 {
+            let old_sign = match old_signs[i] {
+                ZeroOrSign::Zero => {
+                    i += 1;
+                    continue;
+                }
+                ZeroOrSign::Pos => Sign::Pos,
+                ZeroOrSign::Neg => Sign::Neg,
+            };
+            let old_basis_face = match old_sign {
+                Sign::Pos => old_basis[i],
+                Sign::Neg => old_basis[i].opposite(),
+            };
+            let rotated_basis_face = rotate_face(old_basis_face, by);
+
+            let mut j = 0;
+            while j < 3 {
+                if new_basis[j].axis() as u8 == rotated_basis_face.axis() as u8 {
+                    new_signs[j] = if new_basis[j].sign() as u8 == rotated_basis_face.sign() as u8 {
+                        1
+                    } else {
+                        -1
+                    };
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+
+        let direction = match TwistDirection::from_signs_within_face(new_signs) {
+            Some(direction) => direction,
+            // A signed permutation of a nonzero direction cannot be zero.
+            None => unsafe { std::hint::unreachable_unchecked() },
+        };
+        let direction = if self.direction.is_double() {
+            match direction.double() {
+                Some(direction) => direction,
+                // Conjugation preserves the order of a rotation.
+                None => unsafe { std::hint::unreachable_unchecked() },
+            }
+        } else {
+            direction
+        };
+
+        Some(Self::new(face, direction, self.layer))
+    }
+
     /// Returns whether this twist is a cube rotation
     pub const fn is_cube_rotation(&self) -> bool {
         self.layer as u8 == Layer::Both as u8
@@ -447,6 +554,186 @@ impl TwistSequence {
         self.0.iter().rev().map(|twist| twist.inverse()).collect()
     }
 
+    /// Moves all cube rotations to a minimal suffix of the sequence.
+    ///
+    /// When `ignore_final_cube_rotations` is `true`, the suffix is omitted.
+    /// The resulting sequence then has the same effect up to a final
+    /// reorientation of the entire cube.
+    pub fn move_cube_rotations_to_end(&self, ignore_final_cube_rotations: bool) -> Self {
+        let mut twists = Vec::with_capacity(self.0.len());
+        let mut cube_rotations = Vec::new();
+
+        for &twist in &self.0 {
+            if twist.is_cube_rotation() {
+                cube_rotations.push(twist);
+            } else {
+                twists.push(Self::move_past_cube_rotations(twist, &cube_rotations));
+            }
+        }
+
+        if !ignore_final_cube_rotations {
+            twists.extend(Self::minimize_cube_rotations(&cube_rotations));
+        }
+
+        Self(twists)
+    }
+
+    /// Rewrites the sequence using only `I`, `R`, `U`, and `F` face moves,
+    /// followed by a minimal suffix of cube rotations.
+    ///
+    /// All face moves in the result grip [`Layer::This`]. When
+    /// `ignore_final_cube_rotations` is `true`, the cube-rotation suffix is
+    /// omitted, preserving the sequence only up to a final cube orientation.
+    pub fn rewrite_to_iruf(&self, ignore_final_cube_rotations: bool) -> Self {
+        let mut twists = Vec::with_capacity(self.0.len());
+        let mut cube_rotations = Vec::new();
+
+        for &twist in &self.0 {
+            if twist.is_cube_rotation() {
+                cube_rotations.push(twist);
+                continue;
+            }
+
+            let twist = Self::move_past_cube_rotations(twist, &cube_rotations);
+            let (face_twist, cube_rotation) = Self::rewrite_twist_to_iruf(twist);
+            twists.push(face_twist);
+
+            // The rewrite is `face_twist` followed by `cube_rotation`, so the
+            // new rotation precedes the rotations already waiting at the end.
+            if let Some(cube_rotation) = cube_rotation {
+                cube_rotations.insert(0, cube_rotation);
+            }
+        }
+
+        if !ignore_final_cube_rotations {
+            twists.extend(Self::minimize_cube_rotations(&cube_rotations));
+        }
+
+        Self(twists)
+    }
+
+    fn move_past_cube_rotations(mut twist: Twist, cube_rotations: &[Twist]) -> Twist {
+        for &cube_rotation in cube_rotations.iter().rev() {
+            twist = twist
+                .conjugate(cube_rotation.inverse())
+                .expect("pending twists are cube rotations");
+        }
+        twist
+    }
+
+    fn rewrite_twist_to_iruf(twist: Twist) -> (Twist, Option<Twist>) {
+        debug_assert!(!twist.is_cube_rotation());
+
+        let active_face = match twist.layer {
+            Layer::This => twist.face,
+            Layer::Other => twist.face.opposite(),
+            Layer::Both => unreachable!("cube rotations are handled separately"),
+        };
+        let canonical_face = if matches!(active_face, Face::I | Face::R | Face::U | Face::F) {
+            active_face
+        } else {
+            active_face.opposite()
+        };
+        let canonical_layer = if active_face == canonical_face {
+            Layer::This
+        } else {
+            Layer::Other
+        };
+
+        // Opposite faces use different local bases, so reversing a direction
+        // is not sufficient in every case. Match the signed permutation
+        // exactly to find the equivalent direction on the canonical face.
+        let basis = Piece::new([Face::R, Face::U, Face::F, Face::O]);
+        let transformed_basis = basis.twist(twist);
+        let mut direction_index = 0;
+        let direction = loop {
+            let direction = TwistDirection::VARIANTS[direction_index];
+            let candidate = Twist::new(canonical_face, direction, canonical_layer);
+            if basis.twist(candidate).const_eq(&transformed_basis) {
+                break direction;
+            }
+
+            direction_index += 1;
+            if direction_index == TwistDirection::COUNT {
+                unreachable!("every face twist has an equivalent canonical-face twist");
+            }
+        };
+
+        if canonical_layer == Layer::This {
+            return (
+                Twist::new(canonical_face, direction, Layer::This),
+                None,
+            );
+        }
+
+        (
+            Twist::new(canonical_face, direction.reverse(), Layer::This),
+            Some(Twist::new(
+                canonical_face,
+                direction,
+                Layer::Both,
+            )),
+        )
+    }
+
+    fn minimize_cube_rotations(cube_rotations: &[Twist]) -> Vec<Twist> {
+        let basis = Piece::new([Face::R, Face::U, Face::F, Face::O]);
+        let target = cube_rotations
+            .iter()
+            .fold(basis, |basis, &rotation| basis.twist(rotation));
+
+        if target.const_eq(&basis) {
+            return Vec::new();
+        }
+
+        let mut first_index = 0;
+        while first_index < Twist::ALL_TWISTS.len() {
+            let first = Twist::new(
+                Twist::ALL_TWISTS[first_index].face,
+                Twist::ALL_TWISTS[first_index].direction,
+                Layer::Both,
+            );
+            let after_first = basis.twist(first);
+
+            if after_first.const_eq(&target) {
+                return vec![first];
+            }
+
+            first_index += 1;
+        }
+
+        first_index = 0;
+        while first_index < Twist::ALL_TWISTS.len() {
+            let first = Twist::new(
+                Twist::ALL_TWISTS[first_index].face,
+                Twist::ALL_TWISTS[first_index].direction,
+                Layer::Both,
+            );
+            let after_first = basis.twist(first);
+
+            let mut second_index = 0;
+            while second_index < Twist::ALL_TWISTS.len() {
+                let second = Twist::new(
+                    Twist::ALL_TWISTS[second_index].face,
+                    Twist::ALL_TWISTS[second_index].direction,
+                    Layer::Both,
+                );
+
+                if after_first.twist(second).const_eq(&target) {
+                    return vec![first, second];
+                }
+
+                second_index += 1;
+            }
+            first_index += 1;
+        }
+
+        // Every orientation-preserving signed permutation in four dimensions
+        // is expressible using at most two of these cube rotations. Keep the
+        // original suffix as a safe fallback if that invariant ever changes.
+        cube_rotations.to_vec()
+    }
+
     /// Returns the twist sequence as a string in the given notation
     pub fn to_notation(&self, notation: Notation) -> String {
         use itertools::Itertools;
@@ -506,11 +793,11 @@ impl FromIterator<Twist> for TwistSequence {
 mod tests {
 
     use super::*;
+    use strum::IntoEnumIterator;
 
     #[test]
     fn test_twist_composition() {
         use crate::puzzle::Cube;
-        use strum::IntoEnumIterator;
 
         let solved = Cube::SOLVED;
 
@@ -534,5 +821,241 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn test_compose_cube_rot() {
+        let basis = Piece::new([Face::R, Face::U, Face::F, Face::O]);
+
+        for first_face in Face::iter() {
+            for first_direction in TwistDirection::iter() {
+                let first = Twist::new(first_face, first_direction, Layer::Both);
+
+                for second_face in Face::iter() {
+                    for second_direction in TwistDirection::iter() {
+                        let second =
+                            Twist::new(second_face, second_direction, Layer::Both);
+                        let composed = first.compose_cube_rot(second);
+                        let expected = basis.twist(first).twist(second);
+
+                        if let Some(composed) = composed {
+                            assert!(composed.is_cube_rotation());
+                            assert!(
+                                basis.twist(composed).const_eq(&expected),
+                                "failed to compose {first:?} then {second:?}",
+                            );
+                        } else {
+                            for candidate_face in Face::iter() {
+                                for candidate_direction in TwistDirection::iter() {
+                                    let candidate = Twist::new(
+                                        candidate_face,
+                                        candidate_direction,
+                                        Layer::Both,
+                                    );
+                                    assert!(
+                                        !basis.twist(candidate).const_eq(&expected),
+                                        "{first:?} then {second:?} can be represented by \
+                                         {candidate:?}",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_compose_cube_rot_order() {
+        const R: Twist = Twist::new(Face::R, TwistDirection::R, Layer::Both);
+        const U: Twist = Twist::new(Face::R, TwistDirection::U, Layer::Both);
+        const COMPOSED: Option<Twist> = R.compose_cube_rot(U);
+
+        assert_eq!(
+            COMPOSED,
+            Some(Twist::new(
+                Face::R,
+                TwistDirection::UFR,
+                Layer::Both,
+            )),
+        );
+    }
+
+    #[test]
+    fn test_compose_cube_rot_rejects_invalid_compositions() {
+        let rotation = Twist::new(Face::R, TwistDirection::U, Layer::Both);
+        let face_twist = Twist::new(Face::F, TwistDirection::R, Layer::This);
+
+        assert_eq!(rotation.compose_cube_rot(rotation.inverse()), None);
+        assert_eq!(rotation.compose_cube_rot(face_twist), None);
+        assert_eq!(face_twist.compose_cube_rot(rotation), None);
+    }
+
+    #[test]
+    fn test_move_cube_rotations_to_end() {
+        let sequence = TwistSequence(vec![
+            Twist::new(Face::R, TwistDirection::UFR, Layer::Both),
+            Twist::new(Face::L, TwistDirection::UF, Layer::This),
+            Twist::new(Face::O, TwistDirection::DFR, Layer::Both),
+            Twist::new(Face::B, TwistDirection::R2, Layer::Other),
+            Twist::new(Face::U, TwistDirection::FL, Layer::This),
+        ]);
+
+        let rewritten = sequence.move_cube_rotations_to_end(false);
+        let first_rotation = rewritten
+            .iter()
+            .position(Twist::is_cube_rotation)
+            .unwrap_or(rewritten.len());
+
+        assert!(rewritten[..first_rotation]
+            .iter()
+            .all(|twist| !twist.is_cube_rotation()));
+        assert!(rewritten[first_rotation..]
+            .iter()
+            .all(Twist::is_cube_rotation));
+        assert!(rewritten.len() - first_rotation <= 2);
+        assert_eq!(
+            Cube::SOLVED.twists(sequence.iter().copied()),
+            Cube::SOLVED.twists(rewritten.iter().copied()),
+        );
+
+        let without_final_rotation = sequence.move_cube_rotations_to_end(true);
+        assert!(without_final_rotation
+            .iter()
+            .all(|twist| !twist.is_cube_rotation()));
+        assert_eq!(
+            &without_final_rotation[..],
+            &rewritten[..first_rotation],
+        );
+    }
+
+    #[test]
+    fn test_move_cube_rotations_to_end_minimizes_suffix() {
+        let rotation = Twist::new(Face::R, TwistDirection::U, Layer::Both);
+        let identity = TwistSequence(vec![rotation, rotation.inverse()]);
+        assert!(identity.move_cube_rotations_to_end(false).is_empty());
+
+        // These rotate two orthogonal planes and cannot be represented by one
+        // Twist, but the two-move sequence is already minimal.
+        let first = Twist::new(Face::R, TwistDirection::R, Layer::Both);
+        let second = Twist::new(Face::U, TwistDirection::F, Layer::Both);
+        assert_eq!(first.compose_cube_rot(second), None);
+
+        let minimized = TwistSequence(vec![first, second]).move_cube_rotations_to_end(false);
+        assert_eq!(minimized.len(), 2);
+        assert_eq!(
+            Cube::SOLVED.twist(first).twist(second),
+            Cube::SOLVED.twists(minimized),
+        );
+    }
+
+    #[test]
+    fn test_rewrite_to_iruf_for_every_face_and_layer() {
+        for face in Face::iter() {
+            for direction in TwistDirection::iter() {
+                for &layer in &[Layer::This, Layer::Other] {
+                    let sequence = TwistSequence(vec![Twist::new(face, direction, layer)]);
+                    let rewritten = sequence.rewrite_to_iruf(false);
+                    let face_twist = rewritten[0];
+
+                    assert!(matches!(
+                        face_twist.face,
+                        Face::I | Face::R | Face::U | Face::F
+                    ));
+                    assert_eq!(face_twist.layer, Layer::This);
+                    assert!(rewritten[1..].iter().all(Twist::is_cube_rotation));
+                    assert!(rewritten.len() <= 2);
+                    assert_eq!(
+                        Cube::SOLVED.twists(sequence.iter().copied()),
+                        Cube::SOLVED.twists(rewritten.iter().copied()),
+                        "failed to rewrite {face_twist:?} from {face:?}/{direction:?}/{layer:?}",
+                    );
+
+                    let without_final_rotation = sequence.rewrite_to_iruf(true);
+                    assert_eq!(without_final_rotation.len(), 1);
+                    assert!(matches!(
+                        without_final_rotation[0].face,
+                        Face::I | Face::R | Face::U | Face::F
+                    ));
+                    assert_eq!(without_final_rotation[0].layer, Layer::This);
+                    assert_eq!(
+                        &without_final_rotation[..],
+                        &rewritten[..1],
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_rewrite_to_iruf_with_interspersed_rotations() {
+        let sequence = TwistSequence(vec![
+            Twist::new(Face::O, TwistDirection::UFR, Layer::Both),
+            Twist::new(Face::L, TwistDirection::UF, Layer::Other),
+            Twist::new(Face::U, TwistDirection::DFR, Layer::Both),
+            Twist::new(Face::O, TwistDirection::BR, Layer::This),
+            Twist::new(Face::B, TwistDirection::R2, Layer::Other),
+            Twist::new(Face::F, TwistDirection::UBL, Layer::Both),
+        ]);
+        let rewritten = sequence.rewrite_to_iruf(false);
+        let first_rotation = rewritten
+            .iter()
+            .position(Twist::is_cube_rotation)
+            .unwrap_or(rewritten.len());
+
+        assert!(rewritten[..first_rotation].iter().all(|twist| {
+            twist.layer == Layer::This
+                && matches!(twist.face, Face::I | Face::R | Face::U | Face::F)
+        }));
+        assert!(rewritten[first_rotation..]
+            .iter()
+            .all(Twist::is_cube_rotation));
+        assert!(rewritten.len() - first_rotation <= 2);
+        assert_eq!(
+            Cube::SOLVED.twists(sequence.iter().copied()),
+            Cube::SOLVED.twists(rewritten.iter().copied()),
+        );
+    }
+
+    #[test]
+    fn test_twist_conjugation() {
+        for face in Face::iter() {
+            for direction in TwistDirection::iter() {
+                for &layer in Layer::VARIANTS {
+                    let twist = Twist::new(face, direction, layer);
+
+                    for rotation_face in Face::iter() {
+                        for rotation_direction in TwistDirection::iter() {
+                            let rotation =
+                                Twist::new(rotation_face, rotation_direction, Layer::Both);
+                            let conjugated = twist.conjugate(rotation).unwrap();
+
+                            assert_eq!(
+                                Cube::SOLVED.twist(conjugated),
+                                Cube::SOLVED
+                                    .twist(rotation.inverse())
+                                    .twist(twist)
+                                    .twist(rotation),
+                                "failed to conjugate {twist:?} by {rotation:?}",
+                            );
+                            assert_eq!(
+                                conjugated.conjugate(rotation.inverse()),
+                                Some(twist),
+                                "conjugating {twist:?} by {rotation:?} did not round trip",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_twist_conjugation_requires_cube_rotation() {
+        let twist = Twist::new(Face::R, TwistDirection::U, Layer::This);
+        let face_twist = Twist::new(Face::F, TwistDirection::R, Layer::This);
+
+        assert_eq!(twist.conjugate(face_twist), None);
     }
 }

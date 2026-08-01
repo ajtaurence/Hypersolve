@@ -95,6 +95,19 @@ enum Commands {
         /// The notation in which to output the result
         output: NotationEnum,
     },
+    /// Converts a move sequence to an equivalent sequence of I, R, U, F face moves followed by a final cube rotation
+    Canonicalize {
+        /// Moves to canonicalize
+        moves: Vec<Twist>,
+
+        /// Omits the final cube rotation
+        #[arg(short, long)]
+        ignore_final_rotation: bool,
+
+        /// The notation in which to output the result
+        #[arg(short, long, value_enum, default_value_t = NotationEnum::Standard)]
+        output: NotationEnum,
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -225,5 +238,10 @@ fn main() {
 
             println!("{}", s)
         },
+        Commands::Canonicalize { moves, ignore_final_rotation, output } => {
+            let s = Notation::from(output).format_twist_sequence(&TwistSequence(moves).rewrite_to_iruf(ignore_final_rotation));
+
+            println!("{}", s)
+        }
     }
 }

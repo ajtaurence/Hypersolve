@@ -7,6 +7,7 @@ Hypersolve is an efficient 3-phase [2<sup>4</sup> Rubik's cube](https://hypercub
 *   **Fast Solving**: Solves random state scrambles in approximately 21-24 moves STM within a few seconds.
 *   **True Random State Scrambles**: Generates genuinely random state scrambles, eliminating reliance on sufficiently long random move sequences.
 *   **Scramble Verification**: Generated scrambles come with a 128-bit hexadecimal verification key, ensuring their authenticity and preventing tampering.
+*   **Canonical Move Sequences**: Rewrites sequences using only `I`, `R`, `U`, and `F` face moves, with whole-cube rotations moved to the end or omitted.
 
 For a full list of features and commands, see the [Commands](#commands) section. For build instructions, see [Building](#building).
 
@@ -123,6 +124,20 @@ Converts a sequence of moves to the specified notation.
 **Example:**
 ```sh
 hypersolve convert FI IUL RBO UI IF FU RI mc4d
+```
+
+### `canonicalize <moves> [--ignore-final-rotation] [--output <notation>]`
+
+Rewrites a move sequence using only `I`, `R`, `U`, and `F` face moves. Whole-cube rotations are moved to a minimal suffix at the end of the sequence.
+
+*   `<moves>`: The moves to canonicalize.
+*   `--ignore-final-rotation`: (Optional) Omits the final whole-cube rotations. The result is then equivalent to the input up to the cube's final orientation.
+*   `--output <notation>`: (Optional) The notation in which to output the result. Can be `standard` (default) or `mc4d`.
+
+**Examples:**
+```sh
+hypersolve canonicalize LU BO UFR
+hypersolve canonicalize LU BO UFR --ignore-final-rotation
 ```
 
 ## Building
