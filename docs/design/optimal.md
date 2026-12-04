@@ -1,0 +1,101 @@
+# Optimal solver and bounds (M6, E8, E9)
+
+Crate `hypersolve`, module `optimal`. Measured on a Ryzen 7 PRO 250 (Zen 4, 8 cores
+/ 16 threads, AVX-512, 16 MB L3, 10 GB RAM).
+
+## Design
+IDA* over all 92 moves, with no two consecutive moves on one cell (two such moves
+are one move or none).
+
+- **Heuristic.** The largest of three tables built with all 92 moves (the only
+  admissible kind; see `background.md`):
+
+  | Table | Entries | Size | Max | Typical on random states |
+  |---|---|---|---|---|
+  | K4 orientation (distance to H1), Mod3 | 2^30 | 256 MB | 8 | 6–7 |
+  | H1/KI quotient, Nibble | 14.1M | 7 MB | 6 | 5–6 |
+  | C3 orientation, Nibble | 4.8M | 2.4 MB | 7 | 5–6 |
+
+  K4 is decoded incrementally from the parent's exact distance. The other two are
+  checked once per node, after the node passes K4.
+- **Class ball.** `hypersolve_tables::class_ball::ClassBall` holds every symmetry
+  class (384 frames × inversion) within 6 moves of solved, with its distance:
+  116.5M classes, 522 MB, built in 15 s (see `tables.md`).
+  - Keys are `Cube::representative` (`symmetry.md`), about 0.2 µs each.
+  - A node with at most 6 moves left is decided by one probe, so the search stops 6
+    levels short.
+  - At the level above, the children's cheap bounds are checked first, then their
+    keys are computed and their buckets prefetched before any is read.
+  - Solutions are completed by walking down the ball's distances. The ball can
+    rarely report a state outside it (a 29-bit tag collision), so a tail counts only
+    if it ends solved.
+  - It replaced an exact ball of radius 4 (every state, 23.8M, 512 MiB), which
+    `ExactBall` still provides and the tests use as an independent oracle.
+- **n-shortest.** Iteration `d` enumerates *every* sequence of exactly `d` moves that
+  solves the state, including tails that aren't geodesic, by stepping to any
+  neighbour whose ball distance is less than the moves left. Results come in order
+  of length, and the search stops after `max_solutions`.
+- **Lower bounds.** A completed iteration with no solution proves the distance
+  exceeds `d`. `OptimalResult::lower_bound` reports this when the time runs out, and
+  `max_length` turns the search into a proof that no solution of that length exists.
+- **Parallelism.** Each iteration is split into subtrees two moves deep (about
+  6,000), which threads take from an atomic counter.
+- **Throughput.** Children are generated in one `then_batch`, their K4 ranks computed
+  with `pext`, and their K4 entries prefetched before any is read. Children that are
+  leaves have their ball slots prefetched the same way. All tables are copied into
+  huge pages.
+
+## E8: how far does IDA* reach?
+Scrambles grouped by optimal distance, 16 threads (`bench_optimal`). Nodes count
+expanded nodes and probed leaves:
+
+| Distance | Exact ball r = 4: nodes | time | Class ball r = 6: nodes | time |
+|---|---|---|---|---|
+| ≤ 4 | 1 | 0 | 1 | 0 |
+| 5–6 | 31–1.0e3 | ≤ 1 ms | 1 | 0 |
+| 7 | 1.4e4 | 1 ms | 90 | < 1 ms |
+| 8 | 2.5e4 | 3 ms | 4.4e3 | 2 ms |
+| 9 | 1.35e6 | 73 ms | 3.0e5 | 13 ms |
+| 10 | | seconds | 1.2e7 | 0.41 s |
+
+Nodes grow about 70–100× per move. Random states are about 20 moves from solved
+(`fast-solver.md`), far out of reach: the heuristic stays around 6–7 whatever the
+depth. Random states instead get proven lower bounds: **11 after 10 s and 12 after 60 s** on
+every sampled state (1.5e9 nodes; with the exact ball, 11 after 10 s). That is weaker than the
+God's-number research bounds, but it needs no precomputation beyond the tables.
+
+Throughput steps with the exact ball (random states, 10 s, 16 threads):
+
+| Change | Nodes in 10 s |
+|---|---|
+| first version (one child at a time) | 7.9e7 |
+| batched children, prefetched K4 and ball probes, K4 in huge pages, ball at 71% load | 1.2e8 |
+| division-free `decode_neighbour` (its `rem_euclid` was 40% of the time) | **1.46e8** |
+
+With the exact ball the remaining cost was mostly the K4 lookup itself (25%). It is
+a probe into a 256 MB distance table, not a move table: children are computed
+directly by SIMD permutation composition and ranked with `pext`.
+
+## E9: the class ball
+Stopping 6 levels short instead of 4 removes about 5,000× of the tree, but each leaf
+now needs a class key. Profile on random states: computing keys takes 78% (the
+representative's pivot selection 60%, its conjugations 17%, the inverse under 2%),
+ball probes 10%, and the search itself 11%. The search handles 2.5e7 leaves a second on 16 threads,
+and scrambles at distance 9 solve 5.6× faster than with the exact ball.
+
+| Ball | Content | Memory | Build |
+|---|---|---|---|
+| exact, r = 4 | 23.8M states | 512 MiB | — |
+| classes, r = 5 | 1.95M classes | 8 MB | 0.4 s |
+| classes, r = 6 | 116.5M classes | 522 MB | 15 s |
+| classes, r = 7 | ≈ 7e9 classes | ≈ 33 GB | out of reach |
+
+## Next steps
+- **SIMD class key.** Keys are now most of the time. About 4,200 instructions each
+  go into scalar loops and scalar conjugation. Stage 1 as two 16-lane gathers and
+  conjugation by byte permutes could plausibly halve the search time.
+- A smaller K4 table: frames acting on the K4 coordinate (the pinned test finds a
+  few) could shrink it to fit cache better. This needs a canonicalization per child.
+- `bounds`: combine the fast solver's upper bound with this solver's
+  `max_length = upper - 1` search, which either improves the solution or proves it
+  optimal.

@@ -25,7 +25,9 @@ use crate::coord::{Coordinate, is_symmetric};
 pub enum Encoding {
     /// 2 bits: distance mod 3; `3` = unreached.
     Mod3,
-    /// 4 bits: exact distance up to 14; `15` = unreached.
+    /// 4 bits: exact distance up to 14; `15` = more than 14 (or unreachable). Builds
+    /// stop after depth 14, so deeper coordinates give *capped* tables whose entries
+    /// are still admissible lower bounds.
     Nibble,
 }
 
@@ -81,13 +83,38 @@ pub(crate) enum Words {
 }
 
 impl Words {
-    fn as_slice(&self) -> &[u64] {
+    /// A copy in anonymous memory, advised to use transparent huge pages: random
+    /// probes into a large table then miss the TLB far less than with 4 KiB pages of
+    /// a mapped file. Falls back to a plain vector.
+    pub(crate) fn resident(&self) -> Words {
+        let words = self.as_slice();
+        let bytes = words.len() * 8;
+        let anon = || -> std::io::Result<memmap2::Mmap> {
+            let mut map = memmap2::MmapMut::map_anon(bytes.max(1))?;
+            #[cfg(target_os = "linux")]
+            let _ = map.advise(memmap2::Advice::HugePage);
+            for (dst, w) in map.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+                *dst = w.to_ne_bytes();
+            }
+            map.make_read_only()
+        };
+        match anon() {
+            Ok(map) => Words::Mapped {
+                map: Arc::new(map),
+                offset: 0,
+                len: words.len(),
+            },
+            Err(_) => Words::Owned(words.to_vec()),
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u64] {
         match self {
             Words::Owned(v) => v,
             Words::Mapped { map, offset, len } => {
                 let bytes = &map[*offset..*offset + len * 8];
-                // SAFETY: the file module only creates mappings whose payload offset is
-                // page aligned (so 8-byte aligned) and `len * 8` bytes long, and u64 has
+                // SAFETY: mappings are page aligned, and the file module's payload offset
+                // is too (so 8-byte aligned) and `len * 8` bytes long, and u64 has
                 // no invalid bit patterns.
                 unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u64>(), *len) }
             }
@@ -102,6 +129,8 @@ pub struct DepthTable {
     words: Words,
     /// Number of entries at each distance.
     layers: Vec<u64>,
+    /// Entries beyond the last layer (a capped [`Encoding::Nibble`] table).
+    beyond: u64,
 }
 
 impl std::fmt::Debug for DepthTable {
@@ -110,6 +139,7 @@ impl std::fmt::Debug for DepthTable {
             .field("encoding", &self.encoding)
             .field("size", &self.size)
             .field("layers", &self.layers)
+            .field("beyond", &self.beyond)
             .finish()
     }
 }
@@ -120,6 +150,7 @@ impl DepthTable {
         size: u64,
         words: Words,
         layers: Vec<u64>,
+        beyond: u64,
     ) -> Self {
         assert_eq!(
             words.as_slice().len() as u64,
@@ -130,6 +161,7 @@ impl DepthTable {
             size,
             words,
             layers,
+            beyond,
         }
     }
 
@@ -146,7 +178,18 @@ impl DepthTable {
         &self.layers
     }
 
-    /// The largest distance in the table.
+    /// Entries farther than [`DepthTable::radius`] (nonzero only for capped tables,
+    /// or coordinates not connected to solved).
+    pub fn beyond(&self) -> u64 {
+        self.beyond
+    }
+
+    /// Whether some entries are only known to be farther than the radius.
+    pub fn is_capped(&self) -> bool {
+        self.beyond > 0
+    }
+
+    /// The largest distance stored exactly.
     pub fn radius(&self) -> u8 {
         (self.layers.len() - 1) as u8
     }
@@ -160,13 +203,56 @@ impl DepthTable {
         self.words().len() * 8
     }
 
-    /// The stored value at `i` (see [`Encoding`]).
+    /// Copies the entries into memory backed by huge pages where available (see
+    /// [`DescentTable::make_resident`](crate::descent::DescentTable::make_resident)).
+    pub fn make_resident(&mut self) {
+        self.words = self.words.resident();
+    }
+
+    /// Hints that entry `i` will be read soon.
+    #[inline]
+    pub fn prefetch(&self, i: u64) {
+        let w = &self.words()[(i / self.encoding.per_word()) as usize];
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: prefetching is a hint; any address is allowed, and this one is valid.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                std::ptr::from_ref(w).cast(),
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = w;
+    }
+
+    /// The stored value at `i` (see [`Encoding`]). Hot loops should take a typed
+    /// view once ([`DepthTable::nibble`], [`DepthTable::mod3`]) instead: this
+    /// branches on the encoding and re-derives the storage on every call.
     #[inline]
     pub fn get(&self, i: u64) -> u8 {
-        let per = self.encoding.per_word();
-        let bits = self.encoding.bits();
-        let w = self.words()[(i / per) as usize];
-        ((w >> ((i % per) as u32 * bits)) & u64::from(self.encoding.unreached())) as u8
+        match self.encoding {
+            Encoding::Mod3 => Mod3View {
+                words: self.words(),
+            }
+            .get(i),
+            Encoding::Nibble => NibbleView {
+                words: self.words(),
+            }
+            .get(i),
+        }
+    }
+
+    /// A typed view of a [`Encoding::Nibble`] table.
+    pub fn nibble(&self) -> Option<NibbleView<'_>> {
+        (self.encoding == Encoding::Nibble).then(|| NibbleView {
+            words: self.words(),
+        })
+    }
+
+    /// A typed view of a [`Encoding::Mod3`] table.
+    pub fn mod3(&self) -> Option<Mod3View<'_>> {
+        (self.encoding == Encoding::Mod3).then(|| Mod3View {
+            words: self.words(),
+        })
     }
 
     /// The exact distance of entry `i`. For [`Encoding::Nibble`] this is a lookup; for
@@ -204,13 +290,33 @@ impl DepthTable {
 
     /// Decodes a [`Encoding::Mod3`] value of a neighbour of an entry at exact distance
     /// `parent`: the neighbour is at `parent - 1`, `parent` or `parent + 1`.
-    #[inline]
+    ///
+    /// Branch- and division-free: a 16-entry table indexed by `parent mod 3` and
+    /// `value` (the `rem_euclid` form compiled to divisions and was 40% of the optimal
+    /// solver's time).
+    #[inline(always)]
     pub fn decode_neighbour(parent: u8, value: u8) -> u8 {
-        match (i16::from(value) - i16::from(parent % 3)).rem_euclid(3) {
-            0 => parent,
-            1 => parent + 1,
-            _ => parent - 1,
-        }
+        // Entry (p, v): the change in distance, as a wrapping u8, when the parent's
+        // distance is p mod 3 and the neighbour's stored value is v.
+        const DELTA: [u8; 16] = {
+            let mut t = [0u8; 16];
+            let mut p = 0;
+            while p < 3 {
+                let mut v = 0;
+                while v < 3 {
+                    t[p * 4 + v] = match (v + 3 - p) % 3 {
+                        0 => 0,
+                        1 => 1,
+                        _ => u8::MAX,
+                    };
+                    v += 1;
+                }
+                p += 1;
+            }
+            t
+        };
+        // `parent % 3` by a constant is a multiply, not a division.
+        parent.wrapping_add(DELTA[(usize::from(parent % 3) << 2 | usize::from(value)) & 15])
     }
 }
 
@@ -232,7 +338,8 @@ impl DepthTable {
         params[0] = self.size;
         params[1] = self.encoding.id();
         params[2] = self.layers.len() as u64;
-        params[3..3 + self.layers.len()].copy_from_slice(&self.layers);
+        params[3] = self.beyond;
+        params[4..4 + self.layers.len()].copy_from_slice(&self.layers);
         let header = Header {
             kind: Kind::DepthTable,
             name: name.to_owned(),
@@ -278,10 +385,11 @@ impl DepthTable {
         let encoding = Encoding::from_id(h.params[1]).ok_or(FileError::CorruptHeader)?;
         let size = h.params[0];
         let n_layers = h.params[2] as usize;
-        if n_layers == 0 || n_layers + 3 > h.params.len() {
+        if n_layers == 0 || n_layers + 4 > h.params.len() {
             return Err(FileError::CorruptHeader);
         }
-        let layers = h.params[3..3 + n_layers].to_vec();
+        let beyond = h.params[3];
+        let layers = h.params[4..4 + n_layers].to_vec();
         let len = size.div_ceil(encoding.per_word()) as usize;
         if h.payload_len != len as u64 * 8 {
             return Err(FileError::CorruptHeader);
@@ -302,8 +410,63 @@ impl DepthTable {
                     .collect(),
             )
         };
-        Ok(DepthTable::from_parts(encoding, size, words, layers))
+        Ok(DepthTable::from_parts(
+            encoding, size, words, layers, beyond,
+        ))
     }
+}
+
+/// A [`Encoding::Nibble`] table's entries: a plain slice and constant shifts, for
+/// hot loops (measured 4.7 → 3.3 ns per random probe against [`DepthTable::get`]).
+#[derive(Copy, Clone, Debug)]
+pub struct NibbleView<'a> {
+    words: &'a [u64],
+}
+
+impl NibbleView<'_> {
+    #[inline]
+    pub fn get(self, i: u64) -> u8 {
+        ((self.words[(i >> 4) as usize] >> ((i & 15) * 4)) & 15) as u8
+    }
+
+    /// Hints the CPU to load entry `i`.
+    #[inline(always)]
+    pub fn prefetch(self, i: u64) {
+        prefetch_word(&self.words[(i >> 4) as usize]);
+    }
+}
+
+/// A [`Encoding::Mod3`] table's entries; see [`NibbleView`].
+#[derive(Copy, Clone, Debug)]
+pub struct Mod3View<'a> {
+    words: &'a [u64],
+}
+
+impl Mod3View<'_> {
+    #[inline]
+    pub fn get(self, i: u64) -> u8 {
+        ((self.words[(i >> 5) as usize] >> ((i & 31) * 2)) & 3) as u8
+    }
+
+    /// Hints the CPU to load entry `i`.
+    #[inline(always)]
+    pub fn prefetch(self, i: u64) {
+        prefetch_word(&self.words[(i >> 5) as usize]);
+    }
+}
+
+/// Hints the CPU to load the cache line holding `w`.
+#[inline(always)]
+pub(crate) fn prefetch_word(w: &u64) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: prefetching is a hint; any address is allowed, and this one is valid.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+            std::ptr::from_ref(w).cast(),
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = w;
 }
 
 /// Options for [`build`].
@@ -431,10 +594,9 @@ fn build_with<C: Coordinate, K: Kernel>(
 
     while reached < size {
         let depth = (layers.len() - 1) as u8;
-        assert!(
-            encoding == Encoding::Mod3 || depth + 1 < encoding.unreached(),
-            "distance exceeds what the encoding can store"
-        );
+        if encoding == Encoding::Nibble && depth + 1 == encoding.unreached() {
+            break; // capped: the rest is more than `depth` away
+        }
         let current = encoding.encode(depth);
         let next = encoding.encode(depth + 1);
         let layer = layers[depth as usize];
@@ -468,7 +630,8 @@ fn build_with<C: Coordinate, K: Kernel>(
     }
 
     let words: Vec<u64> = words.into_iter().map(AtomicU64::into_inner).collect();
-    DepthTable::from_parts(encoding, size, Words::Owned(words), layers)
+    let beyond = size - reached;
+    DepthTable::from_parts(encoding, size, Words::Owned(words), layers, beyond)
 }
 
 /// Where push finds the current layer.

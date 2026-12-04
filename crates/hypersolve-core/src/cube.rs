@@ -104,6 +104,12 @@ impl Cube {
         u128::from_le_bytes(self.bytes)
     }
 
+    pub(crate) const fn from_u128_unchecked(v: u128) -> Cube {
+        Cube {
+            bytes: v.to_le_bytes(),
+        }
+    }
+
     /// The piece (home position) at position `p`.
     pub const fn piece_at(&self, p: u8) -> u8 {
         self.bytes[p as usize] & 15

@@ -39,9 +39,13 @@ pub struct Avx512 {
 
 impl Avx512 {
     pub fn detect() -> Option<Avx512> {
+        // BMI2 and POPCNT are present on every AVX-512 CPU; checking them lets this
+        // tier use `pext` and hardware `count_ones`.
         let ok = is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512vl");
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("popcnt");
         ok.then_some(Avx512 { _private: () })
     }
 }
@@ -158,6 +162,12 @@ fn then_many_x_impl(states: &mut [Cube], b: &Cube) {
 impl Kernel for Ssse3 {
     const NAME: &'static str = "ssse3";
 
+    #[inline(always)]
+    fn enter<R, F: FnOnce() -> R>(self, f: F) -> R {
+        // SAFETY: an `Ssse3` token exists only if SSSE3 was detected.
+        unsafe { enter_ssse3(f) }
+    }
+
     #[inline]
     fn then(self, a: &Cube, b: &Cube) -> Cube {
         // SAFETY: the token proves the CPU supports SSSE3.
@@ -196,6 +206,27 @@ fn expand_impl(c: &Cube, out: &mut [Cube; N_MOVES]) {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+fn then_batch_impl(a: &Cube, bs: &[Cube], out: &mut [Cube]) {
+    let n = bs.len().min(out.len());
+    let (bs, out) = (&bs[..n], &mut out[..n]);
+    let ax = load(a);
+    let az = _mm512_broadcast_i32x4(ax);
+    let (b_chunks, b_rest) = bs.as_chunks::<4>();
+    let (o_chunks, o_rest) = out.as_chunks_mut::<4>();
+    for (b, o) in b_chunks.iter().zip(o_chunks) {
+        // SAFETY: each chunk is four contiguous 16-byte states.
+        unsafe {
+            let bz = _mm512_loadu_si512(b.as_ptr().cast());
+            _mm512_storeu_si512(o.as_mut_ptr().cast(), then_z(az, bz));
+        }
+    }
+    for (b, o) in b_rest.iter().zip(o_rest) {
+        *o = store(then_x(ax, load(b)));
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 fn then_many_impl(states: &mut [Cube], b: &Cube) {
     let bx = load(b);
     let bz = _mm512_broadcast_i32x4(bx);
@@ -210,8 +241,50 @@ fn then_many_impl(states: &mut [Cube], b: &Cube) {
     }
 }
 
+#[inline]
+#[target_feature(enable = "bmi2")]
+fn pext_impl(x: u64, mask: u64) -> u64 {
+    _pext_u64(x, mask)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi2,popcnt")]
+fn enter_avx512<R, F: FnOnce() -> R>(f: F) -> R {
+    f()
+}
+
+#[inline]
+#[target_feature(enable = "ssse3")]
+fn enter_ssse3<R, F: FnOnce() -> R>(f: F) -> R {
+    f()
+}
+
 impl Kernel for Avx512 {
     const NAME: &'static str = "avx512";
+    const HAS_PEXT: bool = true;
+
+    #[inline(always)]
+    fn enter<R, F: FnOnce() -> R>(self, f: F) -> R {
+        // SAFETY: an `Avx512` token exists only if these features were detected.
+        unsafe { enter_avx512(f) }
+    }
+
+    #[inline(always)]
+    fn avx512(self) -> Option<Avx512> {
+        Some(self)
+    }
+
+    #[inline]
+    fn then_batch(self, a: &Cube, bs: &[Cube], out: &mut [Cube]) {
+        // SAFETY: an `Avx512` token exists only if these features were detected.
+        unsafe { then_batch_impl(a, bs, out) }
+    }
+
+    #[inline]
+    fn pext(self, x: u64, mask: u64) -> u64 {
+        // SAFETY: an `Avx512` token exists only if BMI2 was detected.
+        unsafe { pext_impl(x, mask) }
+    }
 
     #[inline]
     fn then(self, a: &Cube, b: &Cube) -> Cube {
@@ -245,7 +318,7 @@ pub(super) unsafe fn run_ssse3<F: WithKernel>(f: F, k: Ssse3) -> F::Output {
 ///
 /// # Safety
 /// The CPU must support AVX-512 F, BW and VL (guaranteed by the token).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi2,popcnt")]
 pub(super) unsafe fn run_avx512<F: WithKernel>(f: F, k: Avx512) -> F::Output {
     f.run(k)
 }

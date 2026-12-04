@@ -20,6 +20,41 @@ the double coset `Rot·X·Rot`, which is why all of the following preserve it.
   renormalized frames, but the 768 images `conj(X, S)` and `conj(X⁻¹, S)` still form
   a closed class (tested), so `Cube::canonical` is a class invariant.
 
+## Fast class representatives (M6)
+`Cube::representative` gives every member of a class the same state from the class.
+It differs from `canonical`, but costs about 0.2 µs instead of 26 µs. It is the key
+of the class ball (`tables.md`, `optimal.md`).
+
+- **Pivots.** A frame `S` with `S(h) = 15` views the puzzle from piece `h`. The 384
+  frames are the 16 pivots times the 24 axis permutations, and with inversion there
+  are 32 pivots (16 in `X`, 16 in `X⁻¹`).
+- **Pair codes.** For pieces `a` and `b`, the code is the smallest `(label,
+  position, orientation)` of `b` over the 24 images with pivot `a`. It is a class
+  invariant of the pair. It depends only on the parities of `a` and of its position,
+  on the difference of the two positions and on the two orientations (tested). So it
+  is tabulated for `b` opposite `a` (9 KB) and for `b` a neighbour of `a` (36 KB),
+  one byte a code.
+  - The first attempt left out the parities and failed: position frames are
+    translations composed with a swap of x and y for odd positions.
+- **Selection.**
+  1. Keep the pivots whose opposite code is smallest (about 4.7 of 32).
+  2. Of those, keep the ones whose sorted four neighbour codes are smallest (about
+     1.1).
+  3. Take the axis permutations that send the neighbours to labels in sorted code
+     order. When the four codes are distinct there is exactly one, from a table.
+  4. Conjugate by those frames and keep the smallest image (about 1.4 conjugations).
+- **Why it is canonical.** Every step chooses frames from class invariants, so the
+  candidate images are the same set for any member of the class. Tests check that
+  all 768 images of random states and of short scrambles (often symmetric) give the
+  same representative, and that the class counts match: depths 0–3 in tests,
+  [1, 4, 39, 850, 34,255, 1,911,901, 114,576,766] for depths 0–6 from the ball build.
+
+Cost on Zen 4: 160–210 ns, or 270–370 ns for states near solved, where pivots tie
+more often. Each key takes about 4,200 instructions, spread over scalar loops and
+about 1.4 scalar conjugations (34 ns each), with few cache misses. Making the index
+arithmetic cheaper changed nothing. A SIMD version (stage 1 as two 16-lane gathers,
+conjugation with byte permutes) is the next step if keys matter more.
+
 ## Solution mapping
 If twists `P` solve `X`, then `map_twists(P, T)` (each twist conjugated by the
 effective frame) solves `conj(X, S)`, and `unmap_twists` goes back. A generator

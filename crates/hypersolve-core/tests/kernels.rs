@@ -27,6 +27,21 @@ fn check<K: Kernel>(k: K) {
         }
     }
     for len in 0..13 {
+        let a = states[len];
+        let bs = &states[100..100 + len];
+        let mut out = vec![Cube::SOLVED; len];
+        k.then_batch(&a, bs, &mut out);
+        let want: Vec<Cube> = bs.iter().map(|b| a.then(b)).collect();
+        assert_eq!(out, want, "{} then_batch len {len}", K::NAME);
+    }
+    for _ in 0..2000 {
+        let (x, m) = (
+            rng.random::<u64>(),
+            rng.random::<u64>() & rng.random::<u64>(),
+        );
+        assert_eq!(k.pext(x, m), Scalar.pext(x, m), "{} pext", K::NAME);
+    }
+    for len in 0..13 {
         let b = Cube::random(&mut rng);
         let start = rng.random_range(0..states.len() - len);
         let mut fast = states[start..start + len].to_vec();
@@ -35,6 +50,14 @@ fn check<K: Kernel>(k: K) {
         Scalar.then_many(&mut slow, &b);
         assert_eq!(fast, slow, "{} len {len}", K::NAME);
     }
+}
+
+#[test]
+fn scalar_pext() {
+    assert_eq!(Scalar.pext(0b1011_0110, 0b1111_0000), 0b1011);
+    // Mask bits 0, 2, 4, 6 select x's bits 0, 1, 1, 0.
+    assert_eq!(Scalar.pext(0b1011_0110, 0b0101_0101), 0b0110);
+    assert_eq!(Scalar.pext(u64::MAX, 0x8000_0000_0000_0001), 0b11);
 }
 
 #[test]

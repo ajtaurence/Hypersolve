@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use hypersolve_core::Move;
 
+use crate::ball::ExactBall;
+use crate::class_ball::ClassBall;
 use crate::coord::Coordinate;
+use crate::descent::DescentTable;
 use crate::file::{FileError, fingerprint};
 use crate::table::{BuildOptions, DepthTable, Encoding, build};
 
@@ -69,6 +72,60 @@ impl TableStore {
         let table = build(coord, moves, encoding, options);
         table.save(&path, name, fp)?;
         Ok(table)
+    }
+}
+
+impl TableStore {
+    /// The descent masks of `coord` under `moves`, derived from its exact `depth`
+    /// table: loaded if a valid file exists, otherwise built and saved.
+    pub fn descent_table<C: Coordinate + Sync>(
+        &self,
+        name: &str,
+        coord: &C,
+        moves: &[Move],
+        depth: &DepthTable,
+    ) -> Result<DescentTable, FileError> {
+        let fp = fingerprint(coord, moves);
+        let path = self.dir.join(format!("{name}-{fp:016x}-descent.hstab"));
+        if let Ok(t) = DescentTable::load(&path, name, fp, self.verify) {
+            return Ok(t);
+        }
+        let table = DescentTable::build(coord, moves, depth);
+        table.save(&path, name, fp)?;
+        Ok(table)
+    }
+
+    /// The exact ball of `radius` under `moves`: loaded if a valid file exists,
+    /// otherwise built and saved.
+    pub fn exact_ball(
+        &self,
+        name: &str,
+        moves: &[Move],
+        radius: u8,
+    ) -> Result<ExactBall, FileError> {
+        let path = self.dir.join(format!("{name}-r{radius}-ball.hstab"));
+        if let Ok(b) = ExactBall::load(&path, name, moves, self.verify)
+            && b.radius() == radius
+        {
+            return Ok(b);
+        }
+        let ball = ExactBall::build(moves, radius);
+        ball.save(&path, name, moves)?;
+        Ok(ball)
+    }
+
+    /// The symmetry-reduced ball of `radius` under all 92 moves: loaded if a valid
+    /// file exists, otherwise built and saved.
+    pub fn class_ball(&self, name: &str, radius: u8) -> Result<ClassBall, FileError> {
+        let path = self.dir.join(format!("{name}-r{radius}-classes.hstab"));
+        if let Ok(b) = ClassBall::load(&path, name, self.verify)
+            && b.radius() == radius
+        {
+            return Ok(b);
+        }
+        let ball = ClassBall::build(radius);
+        ball.save(&path, name)?;
+        Ok(ball)
     }
 }
 

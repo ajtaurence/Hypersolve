@@ -30,7 +30,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::coord::Coordinate;
 
 pub const MAGIC: [u8; 8] = *b"HSTABLE\0";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 pub const HEADER_LEN: usize = 4096;
 pub const N_PARAMS: usize = 32;
 const NAME_LEN: usize = 64;
@@ -42,6 +42,9 @@ const HASHED_LEN: usize = 360;
 pub enum Kind {
     DepthTable = 1,
     FuseFilter = 2,
+    DescentTable = 3,
+    ExactBall = 4,
+    ClassBall = 5,
 }
 
 /// A parsed header.
@@ -151,6 +154,9 @@ fn decode_header(b: &[u8]) -> Result<Header, FileError> {
     let kind = match u32::from_le_bytes(b[12..16].try_into().unwrap()) {
         1 => Kind::DepthTable,
         2 => Kind::FuseFilter,
+        3 => Kind::DescentTable,
+        4 => Kind::ExactBall,
+        5 => Kind::ClassBall,
         _ => return Err(FileError::CorruptHeader),
     };
     let name_bytes = &b[16..16 + NAME_LEN];

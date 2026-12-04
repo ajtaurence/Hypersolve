@@ -72,9 +72,9 @@ impl<B: LowerBound> LowerBound for Max<B> {
 pub type StateKey = fn(&Cube) -> u64;
 
 /// The key of a state's class under frames and inversion (distance is constant on
-/// these classes). Brute force for now: about 30 µs a key.
+/// these classes): the hash of [`Cube::representative`], about 0.2 µs.
 pub fn canonical_key(c: &Cube) -> u64 {
-    hash128(c.canonical().to_u128())
+    hash128(c.representative().to_u128())
 }
 
 /// A filter over (the keys of) every state within `radius` of solved. A miss proves
@@ -108,13 +108,13 @@ mod tests {
 
     /// Canonical classes at distance exactly 0..=radius.
     fn ball_classes(radius: usize) -> Vec<HashSet<Cube>> {
-        let mut shells = vec![HashSet::from([Cube::SOLVED.canonical()])];
+        let mut shells = vec![HashSet::from([Cube::SOLVED.representative()])];
         for d in 1..=radius {
             let mut next = HashSet::new();
             // Classes include inverses, and the neighbours of X⁻¹ are not those of X.
             for c in shells[d - 1].iter().flat_map(|c| [*c, c.inverse()]) {
                 for m in Move::all() {
-                    let k = c.apply(m).canonical();
+                    let k = c.apply(m).representative();
                     if !shells.iter().any(|s| s.contains(&k)) {
                         next.insert(k);
                     }

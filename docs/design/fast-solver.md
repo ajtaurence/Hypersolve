@@ -1,0 +1,404 @@
+# Fast solver (M5) and phase decompositions (E2)
+
+Crate `hypersolve`, module `fast`. Measured on a Ryzen 7 PRO 250 (8 cores, 16
+threads, AVX-512) with the tables memory-mapped from disk.
+
+## Subgroup chain
+`G ⊃ H1 ⊃ KI ⊃ H3`, from the God's-number research:
+
+| Group | Condition | Moves | Size |
+|---|---|---|---|
+| G | LDBO fixed | 92 | 3.36e27 |
+| H1 | every K4 part zero | 44 | 3.13e18 |
+| KI | H1, cells separated, O pieces untwisted | 28 | 2.22e11 |
+| H3 | every orientation zero, cells separated | 12 | 1.02e8 |
+
+The move-set sizes are computed by `subgroup::{h1,ki,h3}_moves` and tested.
+
+## E2: candidate phase tables
+
+All BFS layer counts match the research where it has them (K4, H1/KI, H3).
+
+| Table | Coordinate | Moves | Radius | Mean | Size | Build |
+|---|---|---|---|---|---|---|
+| G → H1 | K4 orientation (2^30) | 92 | 8 | 6.50 | 256 MB Mod3 | 11 s |
+| H1 → KI | I/O occupancy × O twists (14 073 345) | 44 | 8 | 6.60 | 7 MB | 1.1 s |
+| H3 | permutation (101 606 400) | 12 | **21** | 16.19 | 24 MB Mod3 | 5 s |
+| KI bound | permutation (101 606 400) | 28 | 17 | 12.25 | 51 MB capped | 10 s |
+| KI bound | I pieces: perm × twist (88 179 840) | 28 | 17 | 12.93 | 44 MB capped | 5 s |
+| KI bound | O perm × I twists (11 022 480) | 28 | 18 | 12.40 | 5.5 MB capped | 0.8 s |
+
+"Capped" Nibble tables stop the BFS at depth 14; the value 15 means "at least 15",
+which is still admissible.
+
+The phase depths on random inputs are:
+
+- **Phase 1**, over 2000 random states: 2% need 5 moves, 46% need 6, 51% need 7.
+- **Phase 2**: a random H1 state lands in a uniformly random H1/KI coset, so its depth
+  follows the table's distribution, with a mean of 6.6.
+- **Phase 3**, over 200 random KI states solved optimally with max(three KI bounds):
+  depths run 11–18 with a mean of 15.9. A solve visits 4.2e5 nodes and takes 18 ms on
+  one thread. At the root, the heuristic is about 1.5 moves under the optimum.
+
+**Why KI rather than H3** (the old solver's final group). H3 has diameter 21 and mean
+16.2 under its 12 moves, and reaching H3 from H1 adds up to 10 moves past KI (the
+KI/H3 radius). KI's final phase has a similar mean, 15.9, and phase 2 is no longer.
+Putting more of the work into the last phase, where the search is optimal, is what
+helps. A greedy first solution is about 6.5 + 6.6 + 15.9 ≈ 29 moves, and the joint
+search below brings that into the low 20s.
+
+## Search
+Each worker searches one *image* of the state: its conjugate by a frame, or the
+conjugate of its inverse. Solutions are mapped back with `unmap_twists` and verified
+on the original state before they are reported.
+
+### E5: which images are different searches
+Measured with `research/e5-frames`. For a random state, each of the 384 frames gets
+its optimal phase-1 paths and their optimal phase-2 continuations, mapped back to the
+original frame. The structure was the same for all four states tried:
+
+- **4 phase-1 classes of 96 frames.** The class is the axis that plays W. All frames
+  in a class enumerate exactly the same phase-1 paths.
+- **24 phase-2 classes of 16 frames.** Each phase-1 class splits in 6. A class is set
+  by the slot holding `w`, its sign, and the slot holding `z`; the other signs and
+  the order of x and y don't matter (`fast::image_class`, verified against the
+  measured classes). Frames in one class produce identical sets of KI states, so
+  their searches are the same search in different orders.
+
+With inversion that makes **48 distinct searches**. `fast::distinct_images` returns one
+image per class, ordered so that every 8 consecutive images cover the four phase-1
+classes with and without inversion.
+
+The first implementation chose "the next rotation per axis", which put its threads
+9–16 in the same classes as threads 1–8. That is why 16 threads were no better than 8.
+
+### E5: frames vs partitions
+With more threads than wanted images, an image's search can be *partitioned*. Each
+worker enumerates the cheap phase-1 paths but only expands the phase-1 endpoints
+`i ≡ part (mod parts)`. Measured over 100 states at 1 s (mean moves):
+
+| Layout | 8 threads | 16 threads |
+|---|---|---|
+| one distinct image per thread | **20.70** | **20.58** |
+| half the images, each partitioned in 2 | 21.04 | 20.71 |
+| half the images, each duplicated in another frame of its class | 21.18 | 21.02 |
+| 2 images × 4 partitions | 21.41 | |
+| 1 image × 8 partitions | 21.60 | |
+| (1 thread: 22.16) | | |
+
+- **Distinct images win.** Each class sees the phases differently, so its tables
+  give different values and lead to different solutions.
+- **Partitioning beats duplicating.** A same-class duplicate does explore in a
+  different order, so it acts as an unsynchronized random partition, and it helps
+  early. But it eventually repeats the other worker's work, and under SMT it takes
+  cycles from distinct images: 16 threads with duplicates were worse than 8 distinct.
+- **Shared phase 1 is not worth exchanging.** Classes that share phase 1 would only
+  be sharing phase-1 enumeration, which is under 1% of nodes. Classes that share
+  phase 2 as well are simply not run twice. Beyond the best length (already shared),
+  there is nothing cheap to exchange between workers.
+
+The default (`FastOptions::images = None`) is one distinct image per thread,
+partitioning only past 48 threads.
+
+Within a worker the search runs in rounds of increasing *excess* r over the optimal
+phase-1 depth d1 and phase-2 depth d2:
+
+1. Split r as `a + (r − a)`, for every `a`.
+2. Enumerate every phase-1 path of exactly `d1 + a` moves that first enters H1 at its
+   end. Pruning uses the exact K4 distance, decoded from Mod3 along the path.
+3. From each phase-1 endpoint, enumerate every phase-2 path of exactly
+   `d2 + (r − a)` moves that first enters KI at its end. This uses the exact H1/KI
+   distance.
+4. Solve each phase-2 endpoint optimally in KI, by IDA* on the max of the three
+   bounds, within the length left under the shared best.
+5. Workers share the best length through an atomic. A solution shorter than all
+   earlier ones is reported through a callback.
+
+Moves never follow a move on the same cell, including across phase boundaries.
+
+**The first ordering was wrong.** Iterating `l2` upward for each phase-1 path spent the
+whole budget extending the first phase-1 path: per worker, phase 1 visited 8 nodes and
+phase 2 visited 1e6. That gave a mean of 23.0 over 20 states in 1 s; the excess rounds
+gave 21.45.
+
+### Throughput
+Phase 2 is almost all of the nodes. Per child in the phase-2 loop (`research/e2-phases`,
+`costs` binary, AVX-512 tier):
+
+| Step | ns/child |
+|---|---|
+| original: apply + H1/KI rank (binomial loop) + lookup | 26 |
+| branch-free gathers, chunked tables | 17 |
+| + BMI2 `pext` rank, compiled with the tier's features | **8.6** |
+
+- **Target features got lost.** The solver's search is recursive, so it never fully
+  inlines into `dispatch`'s `#[target_feature]` function. Its body was compiled for
+  baseline x86-64: every `apply` and `pext` was an out-of-line call and `count_ones`
+  was a software loop. A build with `-C target-cpu=native` exposed this: `pext` alone
+  had seemed useless, but there it halved the rank cost.
+- **The fix.** `Kernel::enter` runs a closure inside a per-tier `#[target_feature]`
+  trampoline, and each recursive step goes through it. The AVX-512 tier now also
+  requires and enables BMI2 and POPCNT (present on every AVX-512 CPU).
+- **Prefetching didn't help.** Ranking all 44 children and prefetching their table
+  entries before reading any was slower (25 vs 31 Mnodes/s). Out-of-order execution
+  already overlaps the misses.
+
+#### Dynamic dispatch audit
+The search loop has no trait objects. The kernel, coordinates and tables are static
+generics. The only `dyn` calls are the solution callback (once per improvement) and
+the BFS progress callback (once per layer). But two costs behaved like runtime
+dispatch:
+
+- **`DepthTable::get`** branched on the encoding chosen at runtime. It divided by a
+  runtime entries-per-word (a real 64-bit `div`), and re-derived the slice through the
+  owned-or-mapped storage enum and an `Arc<Mmap>`. Typed `NibbleView` and `Mod3View`
+  handles (a plain slice with constant shifts), taken once per worker, cut a random
+  probe from 4.7 to 3.3 ns. End to end: 30.6 → 46.8 Mnodes/s.
+- **Lost target features** (above): solved by `Kernel::enter`, which is static
+  dispatch into a per-tier trampoline.
+
+#### Batching phase 2
+`Kernel::then_batch` applies the allowed moves four per AVX-512 register.
+`HiKiQuotient::rank_batch` ranks four children at once:
+
+1. A per-lane prefix count of the O bytes indexes a `pshufb` table of base-3 weights.
+2. Digit × weight is formed with masks, since digits are 0..2.
+3. `sad` sums the bytes.
+4. Only the occupancy rank stays scalar, as three L1 table lookups.
+
+Generic code reaches the SIMD path through `Kernel::avx512()`, which is resolved at
+compile time. The move lists for "after a move on cell X" are precomputed, so a batch
+contains exactly the allowed moves.
+
+| Phase-2 children (per child, inside `enter`) | ns |
+|---|---|
+| apply + rank one at a time (`pext`) | 4.7 |
+| `then_batch` + `rank_batch` | **0.66** |
+| … plus the table lookup | 3.5 (from 7.4) |
+
+End to end: 46.8 → 69.3 Mnodes/s.
+
+#### Phase-3 roots
+46% of phase-2 nodes are KI states, where the phase-3 bound is checked. That check
+ranked three KI coordinates with quadratic Lehmer loops and read three tables, two of
+them about 50 MB (DRAM misses). Two changes:
+
+- The bound is now read in order of table size and stops as soon as it exceeds the
+  remaining budget, which most endpoints do.
+- The Lehmer ranks use a bitmask and `popcnt`.
+
+End to end: 69.3 → 85.9 Mnodes/s. The lookup into the 7 MB phase-2 table (about 3 ns,
+L3) is now the largest per-child cost.
+
+#### Descent masks
+Counting phase-2 children showed where the time went. Each internal node evaluated
+about 30 children, and only 1.9 (6%) survived. 98.4% of internal nodes had no slack:
+moves left equal to the exact distance. At such a node, the only children that
+survive are those that get one step closer to KI, so all the batched applying,
+ranking and lookups mostly produced rejections.
+
+A **descent table** (`hypersolve_tables::descent`) stores, for each of the 14.1M
+H1/KI coordinates, a 44-bit mask of the H1 moves that lower the distance. It is
+112 MB, built from the exact table in about 2 s, and saved like a depth table. A node
+with no slack reads one mask, ANDs it with the moves allowed after the last cell, and
+applies and ranks only the survivors. Nodes with slack (1.6%) keep the batched path.
+Each node now carries its own rank, so a child's rank is computed once.
+
+| Change | Mnodes/s (16 threads, 100 states) | Mean length at 1 s |
+|---|---|---|
+| batched children (before) | 93 | 20.58 |
+| descent masks | 333 | 19.51 |
+| root check through `enter` | 385 (noisy; about 320 with mapped tables) | |
+| hot tables copied into huge pages | **355** | 19.49 |
+
+- **Root check.** The KI root check ran as a separate function without the tier's
+  features, so `lehmer`'s `count_ones` was a software loop. Inlining it into phase 2
+  made the phase-2 body too large for LLVM to inline into its trampoline, which lost
+  the features for all of phase 2. `phase3_root` now has its own `enter`.
+- **Huge pages.** Table files are memory-mapped with 4 KiB pages, so a random probe
+  into the 112 MB mask table also misses the TLB. Transparent huge pages here are
+  `madvise`-only, so neither the mapping nor a plain `Vec` gets them.
+  `make_resident` copies a table into anonymous memory with `MADV_HUGEPAGE`.
+  `FastTables::load` does this for every table except K4, which is probed only in
+  phase 1. Load time is 80 ms with warm files.
+- **Prefetching still doesn't help.** Prefetching the survivors' masks before
+  recursing measured slower (285 vs 350 Mnodes/s), whether the children were stored
+  or recomputed. Two hardware threads per core already hide the misses.
+
+#### Losing the features again
+After the descent masks, a profile showed `phase2::{closure#0}` as its own symbol,
+with `then_impl`, `rank4` and `pext_impl` as out-of-line calls. The phase-2 body had
+grown large enough that LLVM no longer inlined the closure into its `#[target_feature]`
+trampoline, so the whole body was compiled for baseline x86-64 again. This is the
+same failure as before, triggered only by code size, so nothing warns about it.
+
+The fix is `#[inline(always)]` on the closure passed to `enter`. Stable Rust allows
+it on a closure in argument position:
+`k.enter(#[inline(always)] || self.phase2_body(c, x, h, left))`. Every `enter` call
+in the solver now does this, and `Kernel::enter`'s documentation asks for it.
+372 → 420 Mnodes/s.
+
+Two smaller changes, and one that did not help:
+- The slack path (under 2% of nodes) moved to its own out-of-line function with its
+  own trampoline. Its 1 KiB of child arrays no longer sits on every stack frame.
+- Nodes one move from KI check their KI children as roots directly rather than
+  recursing (about 424 Mnodes/s).
+- Handling the nodes two moves from KI inline as well was no faster on one thread
+  (45–48 vs 48–49 Mnodes/s), so it was dropped.
+
+Per node, on 16 threads (`perf stat`):
+
+| | Cycles | Instructions | Branch misses | LLC misses |
+|---|---|---|---|---|
+| batched children | 620 | 1270 | 0.67 | 1.5 |
+| descent masks, inlined | **129** | **216** | 0.11 | 0.23 |
+
+What remains is the recursion itself (a call, a trampoline and the closure's capture,
+roughly 20%) and about 0.23 last-level cache misses per node. Those misses come from
+the 112 MB mask table and the large KI tables at roots.
+
+#### E7: symmetry reduction of phase 2 (not viable)
+The plan was to shrink the mask table by the 16 frames of a phase-2 class, to about
+7 MB, which fits in L3. Measured in `research/e7-sym-p2`:
+
+- 96 frames preserve H1 and 16 preserve KI as sets. Yet only **2** frames (the
+  identity and one reflection) act on the H1/KI coset coordinate.
+- The reason is renormalization. Conjugating by a frame that is not an automorphism
+  moves the reference piece, and the correcting whole-puzzle rotation depends on the
+  state. So states in one coset can land in different cosets. Only automorphisms,
+  which need no correction, act; of the 24 automorphisms, 6 preserve the H1 move set
+  and 2 act on the coordinate.
+- The E5 phase-2 classes are a different statement. Those 16 frames give the same
+  *whole searches* after mapping solutions back, not the same table entries.
+
+A factor of 2 (56 MB) would not fit in cache either. To bound what a smaller table
+could gain at all, one extra independent random probe into the mask table per node
+cost 9% (47.6 → 43.4 Mnodes/s on 1 thread, about 440 → 410 on 16). The real probe is
+on the critical path, so it costs more than that, but the mask misses are clearly
+not most of the remaining time. Phase-2 throughput now has no single dominant cost.
+
+Overall the node rate went from about 2 Mnodes/s (first version) to 31 (features,
+`pext`) to 86 (batching, typed views) to **about 420 Mnodes/s** on 16 threads in short runs (375 sustained).
+
+## Results
+Random states (seeded), 16 threads, one distinct image per thread. The columns are
+the current version (descent masks), the version before descent masks
+(86 Mnodes/s), the version after E5 and the target-feature fix (31 Mnodes/s), and
+the first M5 version.
+
+| Time limit | States | Mean length | Distribution | Before masks | After E5 | First M5 |
+|---|---|---|---|---|---|---|
+| first solution | 1000 | 27.63 after 0.5 ms | 19–32 | 27.64 | 27.55 | 27.68 |
+| 0.1 s | 40 | 20.05 | 18–22 | 20.75 | 21.25 | 22.07 |
+| 0.3 s | 40 | 19.85 | 17–22 | 20.23 | 20.70 | 21.62 |
+| 1 s | **1000** | **19.60** | 16: 5, 17: 14, 18: 82, 19: 278, 20: 519, 21: 102 | 20.16 | 20.43 | 21.18 |
+| 3 s | 40 | 19.25 | 16–20 | 19.65 | 19.88 | 20.98 |
+| 10 s | 40 | 18.57 | 16–20 | 19.25 | 19.57 | 20.65 |
+
+The node rate is 375 Mnodes/s on 16 threads, averaged over the whole 17-minute run of
+1 s solves (short runs reach 420; the CPU clocks down under sustained load). With
+1 thread it is 48.4 Mnodes/s (mean 20.89 at 1 s over 100 states), and with 8 threads
+it is 292 (mean 19.71). The legacy solver gave 21–24 moves in a few seconds.
+
+Run `cargo run --release -p hypersolve --example bench_fast -- <states> <seconds>
+<threads>` to reproduce; the state set is fixed by a seed.
+
+## Heuristics beyond the phase tables
+
+### E3a: piece-subset tables for H1 (rejected)
+The idea was to prune phase 2 by the *total* remaining length, which needs a lower
+bound on the H1 → solved distance. Pattern databases of ordered positions plus C3
+twists for a subset of pieces (`H1Pieces`), built under the 44 H1 moves:
+
+| Pieces | Radius | Mean | Size | Build |
+|---|---|---|---|---|
+| 5 (`01234`, `89abc`) | 8 | 6.4–6.7 | 41 MB | |
+| 6 (`012345`) | 9 | 7.46 | 1.25 GB | 78 s |
+| 6 (`89abcd`) | 9 | 7.72 | 1.25 GB | 123 s |
+
+On 9,576 phase-1 endpoints, the max of every bound (phase-2 depth, C3, both 6-piece
+tables) averaged 7.9. Pruning would need about 12–13. Every twist moves 8 of the 16
+pieces, so a small subset sees nearly every move and its distance stays shallow.
+
+### E2b: a two-phase G → KI search?
+Phases 1 and 2 have small exact tables, so we asked whether merging them helps. On
+16 random states, optimal G → KI by IDA* over all 92 moves with
+h = max(exact K4 distance, H1/KI coordinate under 92 moves):
+
+| Prefix | Mean length |
+|---|---|
+| Three-phase, d1 + best d2 at optimal d1 | 11.62 |
+| Optimal G → KI | 9.94 (15 × 10, 1 × 9) |
+
+The H1/KI coordinate under 92 moves has radius only 6, so h is at most 7 against a
+target of 10. Each optimal prefix cost about 1e7 nodes (0.3–41 s on one thread,
+unbatched). The three-phase solver can make up part of the 1.7-move gap with excess
+in phase 1, and it generates many prefixes per second where two-phase finds one.
+Two-phase pays off only with a much stronger G → KI bound, such as a sym-reduced
+K4 × H1/KI table. Its exact pair space has 2^30 × 1.4e7 entries, too large to store
+directly.
+
+### E6: KI distance distribution and ball filters
+An exact KI table would hold 2.2e11 entries: 55 GB at 2 bits, or about 3.5 GB if the
+16 frames that preserve KI reduce it. They preserve KI as a set, but whether they
+preserve KI distance after renormalization is not verified; E7 found that they do
+not act on the H1/KI coset coordinate. Neither fits a 10 GB machine. The alternative is
+to store only the *ball* of radius r around the goal, in fuse filters at about 9 bits
+per state. A filter miss proves the distance is at least r + 1. A false positive is
+caught when the solution is checked.
+
+To size r we needed the KI distance distribution. It comes from solving uniform
+random KI states exactly by IDA* on the max of the three phase-3 tables (50,000
+states, about 50 ms each). Shells up to 9 are exact, from BFS over hashed states
+(depth 9: 1.07 GB, 7 s). Deeper rows are estimated as the sampled fraction × 2.22e11:
+
+| d | States at d | Ball ≤ d | Filter (9 bits/state) | Mean bound with ball |
+|---|---|---|---|---|
+| 8 | 3,075,284 | 3,914,312 | 4 MB | 13.54 |
+| 9 | 13,661,476 | 17,575,788 | 20 MB | 13.54 |
+| 10 | ≈ 6e7 | ≈ 8e7 | 90 MB | 13.55 |
+| 11 | ≈ 2.7e8 | ≈ 3.5e8 | 390 MB | 13.57 |
+| 12 | ≈ 1.1e9 | 1.4e9 | 1.6 GB | 13.70 |
+| 13 | 3.7e9 | 5.2e9 | 5.8 GB | 14.13 |
+| 14 | 1.4e10 | 1.9e10 | 21 GB (1.3 GB with 16 frames) | 14.89 |
+| 15 | 4.0e10 | 5.9e10 | 66 GB (4.1 GB with 16 frames) | 15.62 |
+| 16 | 7.6e10 | 1.35e11 | | 16.02 |
+| 17 | 6.9e10 | 2.0e11 | | |
+| 18 | 1.8e10 | | | |
+| 19 | 3.6e8 | | | |
+
+A uniform KI state is at mean distance 16.10, and the current max-of-three bound
+averages 13.54. Most states lie in shells 15–17, so only a ball of radius 14 or more
+tightens the *mean* bound noticeably.
+
+**The fast solver doesn't need the mean bound.** It needs a cutoff at its phase-3
+budget, which is about 8–10 once a ~20-move solution exists. At those budgets the
+current check is already nearly exact. Of 10,000 uniform states, none pass a budget
+of 9, 45 pass a budget of 10 (none truly within it), and 261 pass a budget of 11
+(11 truly within it). Phase 3 is under 0.1% of nodes. So a ball filter would not
+speed up the fast solver as it stands:
+- A near ball (r = 10–11, under 400 MB, buildable by BFS) makes phase 3 exact for
+  budgets up to 11. That matters only for designs with long phase-3 budgets: early
+  solutions, or a G → KI two-phase search with a suffix of 10–12.
+- A far ball (r ≥ 14) would bring the bound within about 1 move of the truth. It
+  needs the 16-frame reduction and an external-memory BFS (sorted frontiers on disk)
+  to build. It is a candidate heuristic for optimal or bounds work inside KI, not
+  for M5.
+
+A solution of about 20 moves is a prefix of about 11.6 plus a suffix of about 8.5,
+while a random KI state is 16 moves from solved. Phase 2 has to find the few KI
+roots per 10^4 that sit unusually close to the goal. Shorter solutions will come from
+more prefixes per second, or from steering phase 2 toward such roots, not from
+better phase-3 bounds.
+
+## Next steps
+- A phase-2 node costs about 130 cycles, with no single dominant cost left (E7:
+  shrinking the mask table would gain at most about 10–20%, and symmetry gives only
+  a factor of 2). More solution quality per second now has to come from the search
+  design, not from node throughput.
+- Stronger KI bounds within the memory budget, such as a permutation × partial-twist
+  table, would shorten phase 3 and prune phase-2 endpoints earlier.
+- With fewer than 48 threads, choose the images by their phase-1 and phase-2 depths
+  for the given state instead of a fixed order.
+- Optional: give up on a phase-1 path early when its phase-2 endpoints never reach a
+  KI state with a low phase-3 bound.

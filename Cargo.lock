@@ -206,6 +206,7 @@ version = "0.1.0"
 dependencies = [
  "hypersolve-core",
  "hypersolve-tables",
+ "rand 0.9.5",
 ]
 
 [[package]]

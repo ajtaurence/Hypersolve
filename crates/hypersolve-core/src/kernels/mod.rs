@@ -3,7 +3,10 @@
 //!
 //! Code that wants the fast path is written once, generically over [`Kernel`], and
 //! entered through [`dispatch`]. Dispatch compiles the AVX-512 instantiation inside a
-//! `#[target_feature]` function, so kernel calls inline into it.
+//! `#[target_feature]` function, so kernel calls inline into it. Code that does not
+//! inline into it (recursion, calls through `dyn`) loses the features; wrap such
+//! bodies in [`Kernel::enter`]. Measured cost of forgetting: 2× on the solver's
+//! phase-2 inner loop.
 //!
 //! Set `HYPERSOLVE_KERNEL=scalar|ssse3|avx512` to cap the tier used (tests run each),
 //! or `HYPERSOLVE_FORCE_SCALAR=1` as a shorthand for `scalar`.
@@ -43,6 +46,58 @@ pub trait Kernel: Copy + Send + Sync + fmt::Debug + 'static {
 
     /// Replaces every state `s` with `s.then(b)`.
     fn then_many(self, states: &mut [Cube], b: &Cube);
+
+    /// `out[i] = a.then(bs[i])` for `i < min(bs.len(), out.len())`.
+    #[inline]
+    fn then_batch(self, a: &Cube, bs: &[Cube], out: &mut [Cube]) {
+        for (o, b) in out.iter_mut().zip(bs) {
+            *o = self.then(a, b);
+        }
+    }
+
+    /// This kernel as an AVX-512 token, if it is one, so generic code can take an
+    /// explicit SIMD path (the branch is resolved at compile time).
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn avx512(self) -> Option<Avx512> {
+        None
+    }
+
+    /// Runs `f` compiled with this tier's target features.
+    ///
+    /// [`dispatch`] only enables the features for code that inlines into it; a
+    /// recursive search cannot fully inline, so each recursive step should go
+    /// through `enter` to keep its body (and the kernel calls in it) on the fast path.
+    /// Mark the closure `#[inline(always)]`: a large recursive body is otherwise
+    /// left out of line, without the features (measured 372 → 420 Mnodes/s).
+    ///
+    /// ```ignore
+    /// k.enter(#[inline(always)] || self.step_body(c, depth))
+    /// ```
+    #[inline(always)]
+    fn enter<R, F: FnOnce() -> R>(self, f: F) -> R {
+        f()
+    }
+
+    /// Whether [`Kernel::pext`] is a single fast instruction (BMI2) rather than a
+    /// software loop; callers should pick another method when it is not.
+    const HAS_PEXT: bool = false;
+
+    /// Parallel bit extract: the bits of `x` selected by `mask`, packed to the bottom.
+    #[inline]
+    fn pext(self, x: u64, mut mask: u64) -> u64 {
+        let mut out = 0;
+        let mut bit = 1;
+        while mask != 0 {
+            let low = mask & mask.wrapping_neg();
+            if x & low != 0 {
+                out |= bit;
+            }
+            bit <<= 1;
+            mask &= mask - 1;
+        }
+        out
+    }
 }
 
 /// A kernel tier, ordered from slowest to fastest.

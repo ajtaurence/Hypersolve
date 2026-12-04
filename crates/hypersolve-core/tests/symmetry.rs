@@ -196,3 +196,52 @@ fn classes_are_closed() {
         }
     }
 }
+
+/// The fast representative is the same for every member of a class, and is itself a
+/// member: random states, short scrambles (often symmetric) and solved-adjacent states.
+#[test]
+fn representative_is_a_class_invariant() {
+    let mut rng = rng();
+    let mut states: Vec<Cube> = (0..20).map(|_| Cube::random(&mut rng)).collect();
+    for n in 0..6 {
+        for _ in 0..20 {
+            states.push(Cube::SOLVED.apply_all(random_moves(&mut rng, n)));
+        }
+    }
+    for c in states {
+        let r = c.representative();
+        r.validate().unwrap();
+        assert_eq!(
+            r.canonical(),
+            c.canonical(),
+            "the representative is in the class"
+        );
+        for img in c.symmetric_images() {
+            assert_eq!(img.representative(), r, "{c:?}");
+        }
+    }
+}
+
+/// Class counts by representative match the brute-force counts.
+#[test]
+fn representative_counts_classes() {
+    let layers = common::sphere_layers(3);
+    let counts: Vec<usize> = layers
+        .iter()
+        .map(|layer| {
+            let mut reps: Vec<u128> = layer
+                .iter()
+                .map(|&s| {
+                    Cube::from_bytes(s.to_le_bytes())
+                        .unwrap()
+                        .representative()
+                        .to_u128()
+                })
+                .collect();
+            reps.sort_unstable();
+            reps.dedup();
+            reps.len()
+        })
+        .collect();
+    assert_eq!(counts, [1, 4, 39, 850]);
+}

@@ -20,3 +20,34 @@ in the slice-turn metric (STM).
 - `crates/hypersolve` — solvers and the public API.
 - `docs/design` — design notes distilled from experiments.
 - `research/` — git-ignored local experiments.
+
+## Fast solving
+```rust
+use hypersolve::{FastOptions, FastSolver, FastTables};
+use hypersolve_tables::{store::TableStore, table::BuildOptions};
+
+// About 470 MB of tables. The first run builds them in about 30 s and saves them to
+// $HYPERSOLVE_DATA_DIR or the platform data directory; later runs load them in about 0.1 s.
+let tables = FastTables::load(&TableStore::default(), BuildOptions::default())?;
+let solver = FastSolver::new(tables);
+let result = solver.solve(&cube, &FastOptions::default()); // 1 s, all cores
+```
+Random states average about 19.6 moves after 1 s (16 threads), and 20.05 after 0.1 s. See
+`docs/design/fast-solver.md`.
+
+## Optimal solving and lower bounds
+```rust
+use hypersolve::{OptimalOptions, OptimalSolver, OptimalTables};
+
+// About 790 MB of tables (K4, two small 92-move tables, and every symmetry class
+// within 6 moves of solved).
+let solver = OptimalSolver::new(OptimalTables::load(&TableStore::default(), BuildOptions::default())?);
+let best = solver.solve(&cube, &OptimalOptions::default()); // an optimal solution
+let ten = solver.solve(&cube, &OptimalOptions { max_solutions: 10, ..Default::default() });
+let bound = solver.solve(&cube, &OptimalOptions {
+    time_limit: Some(std::time::Duration::from_secs(10)),
+    ..Default::default()
+}).lower_bound; // proven: the distance is at least this
+```
+States up to 10 moves from solved are solved optimally in under a second, and random
+states get a proven lower bound of 12 in 60 s. See `docs/design/optimal.md`.

@@ -87,6 +87,13 @@ fn kernels(c: &mut Criterion) {
         })
     });
     g.bench_function("canonical", |b| b.iter(|| black_box(states[2].canonical())));
+    g.bench_function("representative", |b| {
+        b.iter(|| {
+            for c in &states[..16] {
+                black_box(c.representative());
+            }
+        })
+    });
     g.finish();
 }
 
