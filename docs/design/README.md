@@ -1,0 +1,18 @@
+# Design notes
+
+Committed findings that shape the library. Experiments themselves live in the
+git-ignored `research/` folder; each note here records what was measured, on
+what hardware, and the decision it led to.
+
+| Note | Topic | Status |
+|---|---|---|
+| [background.md](background.md) | Facts carried over from the God's-number research | reference |
+| [model.md](model.md) | Puzzle model, notation and generator conventions (M1) | implemented |
+
+Planned experiments:
+
+- **E1 Move kernels**: byte layout (`pshufb`/`vpermb` + A4 lookup) vs 32-bit lanes (`vpermd`); 1 state × 92 moves vs 4 states × 1 move.
+- **E2 Phase decompositions** for the fast solver: average length, time to first solution, table memory.
+- **E3 Heuristic storage**: dense packed vs sym-reduced vs fuse/ribbon ball filters; bound quality, ns/probe, memory.
+- **E4 Meet-in-the-middle radius vs memory** within 16 GB; is optimal solving of random states tractable?
+- **E5 Parallel scaling**: independent threads vs a shared bound cache.

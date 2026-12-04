@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = ["crates/hypersolve-core", "crates/hypersolve-tables", "crates/hypersolve"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license-file = "LICENSE"
+repository = "https://github.com/ajtaurence/Hypersolve"
+
+[workspace.dependencies]
+hypersolve-core = { path = "crates/hypersolve-core" }
+hypersolve-tables = { path = "crates/hypersolve-tables" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.bench]
+inherits = "release"
+debug = true
+
+# Fast enough for tests that touch large tables, still with debug assertions.
+[profile.test]
+opt-level = 2

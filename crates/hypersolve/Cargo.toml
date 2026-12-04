@@ -1,0 +1,15 @@
+[package]
+name = "hypersolve"
+description = "Fast, optimal and bounded solvers for the 2^4 Rubik's cube."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]
+hypersolve-core.workspace = true
+hypersolve-tables.workspace = true
+
+[lints]
+workspace = true

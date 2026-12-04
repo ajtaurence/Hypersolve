@@ -1,0 +1,18 @@
+[package]
+name = "hypersolve-core"
+description = "Puzzle model, moves, notation, symmetry and SIMD kernels for the 2^4 Rubik's cube."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]
+rand = "0.9"
+
+[dev-dependencies]
+rand = "0.9"
+
+
+[lints]
+workspace = true

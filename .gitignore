@@ -1,1 +1,5 @@
 **/target
+# Self-contained experiments; findings are distilled into docs/design/.
+/research/
+# Generated tables
+*.hstab
