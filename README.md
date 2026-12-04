@@ -11,7 +11,7 @@ in the slice-turn metric (STM).
 - Fast near-optimal solving, multi-threaded.
 - Optimal and n-shortest solutions; upper and lower bounds on optimal length.
 - Algorithm search over equivalence classes of states (e.g. orientation only).
-- Scalar reference path plus AVX-512 kernels selected at runtime.
+- AVX-512, SSSE3 and portable scalar kernels, selected at runtime.
 - Fits in ~16 GB by default, with presets for smaller or larger machines.
 
 ## Layout

@@ -9,10 +9,11 @@ what hardware, and the decision it led to.
 | [background.md](background.md) | Facts carried over from the God's-number research | reference |
 | [model.md](model.md) | Puzzle model, notation and generator conventions (M1) | implemented |
 | [symmetry.md](symmetry.md) | Frames, inversion, canonical keys, solution mapping (M2) | implemented |
+| [kernels.md](kernels.md) | Kernel layout, dispatch, E1 move-application results (M3) | implemented |
 
 Planned experiments:
 
-- **E1 Move kernels**: byte layout (`pshufb`/`vpermb` + A4 lookup) vs 32-bit lanes (`vpermd`); 1 state × 92 moves vs 4 states × 1 move.
+- **E1 Move kernels**: done, see kernels.md.
 - **E2 Phase decompositions** for the fast solver: average length, time to first solution, table memory.
 - **E3 Heuristic storage**: dense packed vs sym-reduced vs fuse/ribbon ball filters; bound quality, ns/probe, memory.
 - **E4 Meet-in-the-middle radius vs memory** within 16 GB; is optimal solving of random states tractable?

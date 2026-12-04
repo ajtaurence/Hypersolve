@@ -23,9 +23,10 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        force_scalar: ["0", "1"]
+        # Caps the kernel tier; "" uses the best the runner supports.
+        kernel: ["", "scalar", "ssse3", "avx512"]
     env:
-      HYPERSOLVE_FORCE_SCALAR: ${{ matrix.force_scalar }}
+      HYPERSOLVE_KERNEL: ${{ matrix.kernel }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master

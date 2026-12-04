@@ -85,6 +85,37 @@ pub const INV: [u8; 12] = {
     table
 };
 
+/// `K4_ROT[4·c + k]` is the K4 part of `c ∘ k ∘ c⁻¹` (conjugating K4 by the C3
+/// element `c`). With it, `(k₁∘c₁)(k₂∘c₂) = (k₁ ⊕ K4_ROT[4·c₁ + k₂]) ∘ (c₁ + c₂)`, which
+/// SIMD kernels evaluate with two 16-entry byte shuffles. Entries 12..16 are padding.
+pub const K4_ROT: [u8; 16] = {
+    let mut t = [0; 16];
+    let mut c = 0;
+    while c < 3 {
+        let mut k = 0;
+        while k < 4 {
+            let cc = A4::from_parts(0, c as u8);
+            t[c * 4 + k] = cc.mul(A4::from_parts(k as u8, 0)).mul(cc.inverse()).k4();
+            k += 1;
+        }
+        c += 1;
+    }
+    t
+};
+
+/// `C3_ADD[4·c₁ + c₂] = (c₁ + c₂) mod 3`.
+pub const C3_ADD: [u8; 16] = {
+    let mut t = [0; 16];
+    let mut i = 0;
+    while i < 12 {
+        if i % 4 < 3 {
+            t[i] = ((i / 4 + i % 4) % 3) as u8;
+        }
+        i += 1;
+    }
+    t
+};
+
 /// An element of A4.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 #[repr(transparent)]
@@ -179,6 +210,17 @@ mod tests {
         for a in A4::ALL {
             for b in A4::ALL {
                 assert_eq!(a.mul(b).c3(), (a.c3() + b.c3()) % 3);
+            }
+        }
+    }
+
+    #[test]
+    fn semidirect_decomposition() {
+        for a in A4::ALL {
+            for b in A4::ALL {
+                let k = a.k4() ^ K4_ROT[(a.c3() * 4 + b.k4()) as usize];
+                let c = C3_ADD[(a.c3() * 4 + b.c3()) as usize];
+                assert_eq!(a.mul(b), A4::from_parts(k, c));
             }
         }
     }

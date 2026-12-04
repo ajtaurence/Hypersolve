@@ -8,8 +8,10 @@
 
 pub mod a4;
 pub mod cube;
+mod generated;
 pub mod geometry;
 pub mod index;
+pub mod kernels;
 pub mod moves;
 pub mod notation;
 pub mod oracle;

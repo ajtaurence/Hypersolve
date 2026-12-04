@@ -16,7 +16,7 @@ use crate::twist::Twist;
 /// A state is also an action: [`Cube::then`] applies another state's permutation and
 /// twists, so applying a move is composing with the move's state.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(transparent)]
+#[repr(C, align(16))]
 pub struct Cube {
     bytes: [u8; N_POSITIONS],
 }
@@ -168,13 +168,12 @@ impl Cube {
     /// The state reached by doing `self` and then `next`.
     #[inline]
     pub fn then(&self, next: &Cube) -> Cube {
-        Cube {
-            bytes: std::array::from_fn(|q| {
-                let n = next.bytes[q];
-                let s = self.bytes[(n & 15) as usize];
-                (s & 15) | MUL[(n >> 4) as usize][(s >> 4) as usize] << 4
-            }),
+        let mut bytes = [0; 16];
+        for (out, &n) in bytes.iter_mut().zip(&next.bytes) {
+            let s = self.bytes[(n & 15) as usize];
+            *out = THEN_BYTE[(n >> 4) as usize][s as usize];
         }
+        Cube { bytes }
     }
 
     /// The state that undoes `self`.
@@ -213,6 +212,24 @@ impl Cube {
         self.apply_all(moves)
     }
 }
+
+/// `THEN_BYTE[o][s]` is byte `s` (piece and orientation) with its orientation
+/// left-multiplied by `o`. Sized 16 × 256 so lookups need no bounds checks.
+static THEN_BYTE: [[u8; 256]; 16] = {
+    let mut t = [[0; 256]; 16];
+    let mut o = 0;
+    while o < 12 {
+        let mut s = 0;
+        while s < 256 {
+            if s >> 4 < 12 {
+                t[o][s] = (s as u8 & 15) | MUL[o][s >> 4] << 4;
+            }
+            s += 1;
+        }
+        o += 1;
+    }
+    t
+};
 
 const ORIENTATION_DIGITS: &[u8; 12] = b"0123456789ab";
 
