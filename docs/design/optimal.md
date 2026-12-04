@@ -55,13 +55,13 @@ expanded nodes and probed leaves:
 | 5–6 | 31–1.0e3 | ≤ 1 ms | 1 | 0 |
 | 7 | 1.4e4 | 1 ms | 90 | < 1 ms |
 | 8 | 2.5e4 | 3 ms | 4.4e3 | 2 ms |
-| 9 | 1.35e6 | 73 ms | 3.0e5 | 13 ms |
+| 9 | 1.35e6 | 73 ms | 3.0e5 | 9 ms |
 | 10 | | seconds | 1.2e7 | 0.41 s |
 
 Nodes grow about 70–100× per move. Random states are about 20 moves from solved
 (`fast-solver.md`), far out of reach: the heuristic stays around 6–7 whatever the
-depth. Random states instead get proven lower bounds: **11 after 10 s and 12 after 60 s** on
-every sampled state (1.5e9 nodes; with the exact ball, 11 after 10 s). That is weaker than the
+depth. Random states instead get proven lower bounds: **11 after 10 s and 12 after about 30 s** on
+every sampled state (about 1e9 nodes; with the exact ball, 11 after 10 s). That is weaker than the
 God's-number research bounds, but it needs no precomputation beyond the tables.
 
 Throughput steps with the exact ball (random states, 10 s, 16 threads):
@@ -78,10 +78,18 @@ directly by SIMD permutation composition and ranked with `pext`.
 
 ## E9: the class ball
 Stopping 6 levels short instead of 4 removes about 5,000× of the tree, but each leaf
-now needs a class key. Profile on random states: computing keys takes 78% (the
-representative's pivot selection 60%, its conjugations 17%, the inverse under 2%),
-ball probes 10%, and the search itself 11%. The search handles 2.5e7 leaves a second on 16 threads,
-and scrambles at distance 9 solve 5.6× faster than with the exact ball.
+now needs a class key.
+
+| Key | Leaves a second (16 threads) | Full depth-11 pass on a random state (proves 12) |
+|---|---|---|
+| scalar | 2.5e7 | under 60 s |
+| SIMD (`symmetry.md`) | 4.0e7 | 26–29 s (1.0–1.2e9 nodes) |
+
+- **Scalar key profile.** Keys took 78% of the time and ball probes 10%.
+- **SIMD key profile.** Keys take 58%, probes 15% and the search 23%.
+- Scrambles at distance 9 solve in 9 ms, against 73 ms with the exact ball.
+- The search runs on all threads: each pass is split into subtrees two moves deep
+  (about 6,000), which threads take from a shared counter.
 
 | Ball | Content | Memory | Build |
 |---|---|---|---|
@@ -91,9 +99,8 @@ and scrambles at distance 9 solve 5.6× faster than with the exact ball.
 | classes, r = 7 | ≈ 7e9 classes | ≈ 33 GB | out of reach |
 
 ## Next steps
-- **SIMD class key.** Keys are now most of the time. About 4,200 instructions each
-  go into scalar loops and scalar conjugation. Stage 1 as two 16-lane gathers and
-  conjugation by byte permutes could plausibly halve the search time.
+- **Fewer keys.** Keys are still most of the time. A cheap admissible bound that
+  rejects more leaves before keying would help more than a faster key now.
 - A smaller K4 table: frames acting on the K4 coordinate (the pinned test finds a
   few) could shrink it to fit cache better. This needs a canonicalization per child.
 - `bounds`: combine the fast solver's upper bound with this solver's

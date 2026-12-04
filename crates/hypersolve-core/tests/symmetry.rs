@@ -245,3 +245,19 @@ fn representative_counts_classes() {
         .collect();
     assert_eq!(counts, [1, 4, 39, 850]);
 }
+
+/// The SIMD representative (when the CPU has it) equals the scalar one.
+#[test]
+fn representative_paths_agree() {
+    let mut rng = rng();
+    for n in 0..12 {
+        for _ in 0..200 {
+            let c = Cube::SOLVED.apply_all(random_moves(&mut rng, n));
+            assert_eq!(c.representative(), c.representative_scalar());
+        }
+    }
+    for _ in 0..2000 {
+        let c = Cube::random(&mut rng);
+        assert_eq!(c.representative(), c.representative_scalar());
+    }
+}

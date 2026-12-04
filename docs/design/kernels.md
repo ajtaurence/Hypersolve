@@ -53,7 +53,6 @@ table (≈2× faster than M1/M2).
 - Move application is no longer the bottleneck; heuristic lookups (memory) will be.
 
 ## Not done in M3
-- SIMD conjugation and a SIMD class key. M6 added a scalar class key
-  (`Cube::representative`, `symmetry.md`), which is now most of the optimal
-  solver's time, so these are the next kernels worth writing.
-- SIMD inverse. The class key needs one only when its chosen pivot is in the inverse (under 2% of optimal search).
+- SIMD inverse. The class key needs one only when its chosen pivot is in the
+  inverse (about 2% of optimal search).
+- (M6 added SIMD conjugation and a SIMD class key; see `symmetry.md`.)

@@ -19,7 +19,7 @@ use crate::moves::{Move, N_MOVES};
 
 mod scalar;
 #[cfg(target_arch = "x86_64")]
-mod x86;
+pub(crate) mod x86;
 
 pub use scalar::Scalar;
 #[cfg(target_arch = "x86_64")]

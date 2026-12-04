@@ -49,11 +49,35 @@ of the class ball (`tables.md`, `optimal.md`).
   same representative, and that the class counts match: depths 0–3 in tests,
   [1, 4, 39, 850, 34,255, 1,911,901, 114,576,766] for depths 0–6 from the ball build.
 
-Cost on Zen 4: 160–210 ns, or 270–370 ns for states near solved, where pivots tie
-more often. Each key takes about 4,200 instructions, spread over scalar loops and
-about 1.4 scalar conjugations (34 ns each), with few cache misses. Making the index
-arithmetic cheaper changed nothing. A SIMD version (stage 1 as two 16-lane gathers,
-conjugation with byte permutes) is the next step if keys matter more.
+### SIMD version
+`symmetry/x86.rs` runs the same selection with AVX-512 F/BW/VL plus VBMI and VBMI2
+(Ice Lake and Zen 4 on), when the kernel tier is AVX-512. It returns exactly the
+same representative, so ball files stay valid. Tests compare it with
+`representative_scalar` on 4,400 states and piece by piece.
+
+- **Poses.** Inverse positions come straight from the state's bytes. The state's
+  own positions come from comparing all 16 bytes with all 16 pieces (four 64-byte
+  compares) and `vpcompressb` of the matches.
+- **Stage 1.** All 32 opposite-pair indices are computed in 16-bit lanes, then a
+  vector minimum and compare give the pivot mask.
+- **Stage 2.** The surviving pivots are compressed into a list, and their 4
+  neighbours' indices are computed with `vpermb` lookups into the 32-byte
+  pose arrays.
+- **Table reads.** In both stages, indices are computed in vector registers but the
+  bytes are read with scalar loads. 16-lane `vpgatherdd` cost about 40% of the key
+  on Zen 4; scalar loads were faster.
+- **Conjugation.** S4 is written as K4 ⋊ S3, with codes `4 s + k` chosen so that A4
+  indices are their own codes. Then `α(p) ∘ o ∘ α(h)⁻¹` is two products of two
+  64-entry `vpermb` lookups each. The renormalization is one SIMD composition.
+
+| Key (Zen 4, one thread) | Scalar | SIMD |
+|---|---|---|
+| random states | 164 ns | 81 ns |
+| 8-move scrambles | 185 ns | 91 ns |
+| states near solved | 270–370 ns | — |
+
+Building the pair-code tables on first use takes about 40 ms (1.1M scalar
+conjugations).
 
 ## Solution mapping
 If twists `P` solve `X`, then `map_twists(P, T)` (each twist conjugated by the

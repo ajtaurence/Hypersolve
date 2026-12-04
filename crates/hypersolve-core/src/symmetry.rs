@@ -44,17 +44,18 @@ struct S4 {
     inv: [u8; 24],
 }
 
+/// The axis permutation with S4 index `i`.
+fn s4_perm(i: u8) -> [u8; 4] {
+    let a = A4::new(i % 12).unwrap().perm();
+    if i < 12 {
+        a
+    } else {
+        a.map(|x| [1, 0, 2, 3][x as usize])
+    }
+}
+
 static S4_TABLES: LazyLock<S4> = LazyLock::new(|| {
-    let perms: Vec<[u8; 4]> = (0..24)
-        .map(|i| {
-            let a = A4::new(i % 12).unwrap().perm();
-            if i < 12 {
-                a
-            } else {
-                [a[0], a[1], a[2], a[3]].map(|x| [1, 0, 2, 3][x as usize])
-            }
-        })
-        .collect();
+    let perms: Vec<[u8; 4]> = (0..24).map(s4_perm).collect();
     let index = |p: [u8; 4]| perms.iter().position(|&q| q == p).unwrap() as u8;
     let mut mul = [[0; 24]; 24];
     let mut inv = [0; 24];
@@ -287,6 +288,9 @@ pub fn invert_sequence(moves: &[Move]) -> Vec<Move> {
     moves.iter().rev().map(|m| m.inverse()).collect()
 }
 
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
 // Fast class representatives.
 //
 // A frame `S` with `S(h) = 15` (pivot `h`) views the puzzle from piece `h`; the 384
@@ -377,8 +381,9 @@ static KEY_TABLES: LazyLock<KeyTables> = LazyLock::new(|| {
         slots[s.index()] = packed;
         by_slots[h][packed as usize] = s.0;
     }
-    let mut opposite = vec![0; 4 * 16 * 144];
-    let mut neighbour = vec![0; 4 * 4 * 16 * 144];
+    // Three bytes of padding, for 32-bit gathers.
+    let mut opposite = vec![0; 4 * 16 * 144 + 3];
+    let mut neighbour = vec![0; 4 * 4 * 16 * 144 + 3];
     let byte = |code: u16, label: u16| {
         assert_eq!(code >> 8, label, "pair code label");
         code as u8
@@ -409,33 +414,21 @@ static KEY_TABLES: LazyLock<KeyTables> = LazyLock::new(|| {
     }
 });
 
-impl Cube {
-    /// A representative of this state's class under all 384 frames and inversion:
-    /// two states get the same representative exactly when they are in the same class.
-    ///
-    /// It picks the frames from class invariants, so it computes only a few images
-    /// instead of 768 (about 0.2 µs against 26 µs for [`Cube::canonical`], which
-    /// picks a different representative).
-    pub fn representative(&self) -> Cube {
-        let t = &*KEY_TABLES;
-        // Where each piece is and its orientation, in the state (z = 0) and in its
-        // inverse (z = 1), which has piece `p` at `h` when the state has `h` at `p`.
-        let mut place = [[0u8; 16]; 2];
-        let mut ori = [[0u8; 16]; 2];
-        for (p, &b) in self.bytes().iter().enumerate() {
-            let (h, o) = (usize::from(b & 15), b >> 4);
-            place[0][h] = p as u8;
-            ori[0][h] = o;
-            place[1][p] = h as u8;
-            ori[1][p] = crate::a4::INV[usize::from(o)];
-        }
+/// Piece positions and orientations for the class key (see [`Cube::poses`]).
+struct Poses {
+    place: [[u8; 16]; 2],
+    ori: [[u8; 16]; 2],
+}
 
-        // Pivots whose opposite piece sits best.
+impl Poses {
+    /// The pivots (bit `16 z + a`) whose opposite piece sits best.
+    fn best_opposites(&self) -> u32 {
+        let t = &*KEY_TABLES;
         let mut best = u8::MAX;
         let mut pivots = 0u32;
         for z in 0..2 {
             for h in 0..16u8 {
-                let (p, o) = (&place[z], &ori[z]);
+                let (p, o) = (&self.place[z], &self.ori[z]);
                 let a = usize::from(h);
                 let c = t.opposite[opposite_index(h, p[a], o[a], p[a ^ 15], o[a ^ 15])];
                 if c < best {
@@ -447,20 +440,86 @@ impl Cube {
                 }
             }
         }
+        pivots
+    }
 
-        // Of those, the ones whose sorted neighbour codes are smallest.
+    /// The codes of pivot `i` (`16 z + a`) and its four neighbours.
+    fn neighbour_codes(&self, i: usize) -> [u8; 4] {
+        let t = &*KEY_TABLES;
+        let (p, o) = (&self.place[i >> 4], &self.ori[i >> 4]);
+        let a = i & 15;
+        std::array::from_fn(|axis| {
+            let b = a ^ 1 << axis;
+            t.neighbour[neighbour_index(a as u8, p[a], o[a], axis, p[b], o[b])]
+        })
+    }
+}
+
+impl Cube {
+    /// A representative of this state's class under all 384 frames and inversion:
+    /// two states get the same representative exactly when they are in the same class.
+    ///
+    /// It picks the frames from class invariants, so it computes only a few images
+    /// instead of 768 (about 0.2 µs against 26 µs for [`Cube::canonical`], which
+    /// picks a different representative). Uses AVX-512 with VBMI when the CPU has it
+    /// and the kernel tier allows it ([`crate::kernels::level`]).
+    #[inline]
+    pub fn representative(&self) -> Cube {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(t) = x86::Tables::get() {
+            // SAFETY: the tables exist only if the CPU has the features.
+            return unsafe { x86::representative(self, t) };
+        }
+        self.representative_scalar()
+    }
+
+    /// [`Cube::representative`] without SIMD (the same result).
+    pub fn representative_scalar(&self) -> Cube {
+        let poses = self.poses();
+        let pivots = poses.best_opposites();
+        self.finish_representative(
+            pivots,
+            |_, i| poses.neighbour_codes(i),
+            |z, f| z.conjugate(Symmetry(f)).0.to_u128(),
+        )
+    }
+
+    /// Where each piece is and its orientation, in the state (z = 0) and in its
+    /// inverse (z = 1), which has piece `p` at `h` when the state has `h` at `p`.
+    fn poses(&self) -> Poses {
+        let mut place = [[0u8; 16]; 2];
+        let mut ori = [[0u8; 16]; 2];
+        for (p, &b) in self.bytes().iter().enumerate() {
+            let (h, o) = (usize::from(b & 15), b >> 4);
+            place[0][h] = p as u8;
+            ori[0][h] = o;
+            place[1][p] = h as u8;
+            ori[1][p] = crate::a4::INV[usize::from(o)];
+        }
+        Poses { place, ori }
+    }
+
+    /// The rest of the selection, from the pivots whose opposite piece sits best
+    /// (bit `16 z + a`). `codes(k, i)` gives the neighbour codes of the `k`-th of
+    /// those pivots, `i`; `image(z, f)` gives the image of `z` under frame `f`.
+    #[inline(always)]
+    fn finish_representative(
+        &self,
+        mut pivots: u32,
+        mut neighbour_codes: impl FnMut(usize, usize) -> [u8; 4],
+        mut image: impl FnMut(&Cube, u16) -> u128,
+    ) -> Cube {
+        let t = &*KEY_TABLES;
+        // Of the pivots, the ones whose sorted neighbour codes are smallest.
         let mut best = [u8::MAX; 4];
         let mut chosen = [(0u8, [0u8; 4]); 32];
         let mut n = 0;
+        let mut k = 0;
         while pivots != 0 {
             let i = pivots.trailing_zeros() as usize;
             pivots &= pivots - 1;
-            let (p, o) = (&place[i >> 4], &ori[i >> 4]);
-            let a = i & 15;
-            let codes: [u8; 4] = std::array::from_fn(|axis| {
-                let b = a ^ 1 << axis;
-                t.neighbour[neighbour_index(a as u8, p[a], o[a], axis, p[b], o[b])]
-            });
+            let codes = neighbour_codes(k, i);
+            k += 1;
             let sorted = sort4(codes);
             if sorted < best {
                 best = sorted;
@@ -489,13 +548,12 @@ impl Cube {
                     let j = best.iter().position(|b| b == c).unwrap();
                     packed |= j << (2 * k);
                 }
-                let f = Symmetry(t.by_slots[h][packed]);
-                key = key.min(z.conjugate(f).0.to_u128());
+                key = key.min(image(&z, t.by_slots[h][packed]));
             } else {
                 for &f in &t.pivot[h] {
                     let s = t.slots[usize::from(f)];
                     if (0..4).all(|k| codes[k] == best[usize::from(s >> (2 * k)) & 3]) {
-                        key = key.min(z.conjugate(Symmetry(f)).0.to_u128());
+                        key = key.min(image(&z, f));
                     }
                 }
             }

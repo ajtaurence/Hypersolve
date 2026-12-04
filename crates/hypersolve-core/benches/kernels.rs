@@ -94,6 +94,13 @@ fn kernels(c: &mut Criterion) {
             }
         })
     });
+    g.bench_function("representative scalar", |b| {
+        b.iter(|| {
+            for c in &states[..16] {
+                black_box(c.representative_scalar());
+            }
+        })
+    });
     g.finish();
 }
 

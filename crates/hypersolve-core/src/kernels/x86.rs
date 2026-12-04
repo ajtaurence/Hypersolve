@@ -74,7 +74,7 @@ const CADD_HI: [u8; 16] = {
 
 #[inline]
 #[target_feature(enable = "ssse3")]
-fn then_x(a: __m128i, b: __m128i) -> __m128i {
+pub(crate) fn then_x(a: __m128i, b: __m128i) -> __m128i {
     let lo = _mm_set1_epi8(0x0f);
     let m03 = _mm_set1_epi8(0x03);
     // SAFETY: the tables are 16 bytes.
