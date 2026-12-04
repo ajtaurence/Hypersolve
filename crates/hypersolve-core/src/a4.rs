@@ -3,16 +3,20 @@
 //! A piece's orientation is a rotation fixing the reference vertex, which permutes the
 //! four axes evenly. A4 has the normal Klein subgroup K4 with quotient C3, and every
 //! element is uniquely `k ∘ c` with `k ∈ K4` and `c` in the cyclic subgroup
-//! `{id, (1 2 3), (1 3 2)}`. The index is `4·c + k`, so the low two bits are the K4
-//! part and the high bits the C3 part.
+//! `{id, (0 1 2), (0 2 1)}` fixing the W axis. The index is `4·c + k`, so the low two
+//! bits are the K4 part and the high bits the C3 part.
+//!
+//! Choosing the complement that fixes W makes "K4 part = 0" mean "the piece's I/O
+//! sticker lies on the W axis" (position frames never move the W axis). Those states
+//! form the subgroup H1, which 44 of the 92 generators preserve.
 
 use std::fmt;
 
 /// Axis permutations of K4, in index order.
 const K4_PERMS: [[u8; 4]; 4] = [[0, 1, 2, 3], [1, 0, 3, 2], [2, 3, 0, 1], [3, 2, 1, 0]];
 
-/// The C3 complement `{id, (1 2 3), (1 3 2)}`, in index order.
-const C3_PERMS: [[u8; 4]; 3] = [[0, 1, 2, 3], [0, 2, 3, 1], [0, 3, 1, 2]];
+/// The C3 complement `{id, (0 1 2), (0 2 1)}` (fixing axis W), in index order.
+const C3_PERMS: [[u8; 4]; 3] = [[0, 1, 2, 3], [1, 2, 0, 3], [2, 0, 1, 3]];
 
 /// `a ∘ b` on axis permutations (apply `b` first).
 const fn compose_perm(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {

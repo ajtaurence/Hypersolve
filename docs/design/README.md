@@ -10,6 +10,7 @@ what hardware, and the decision it led to.
 | [model.md](model.md) | Puzzle model, notation and generator conventions (M1) | implemented |
 | [symmetry.md](symmetry.md) | Frames, inversion, canonical keys, solution mapping (M2) | implemented |
 | [kernels.md](kernels.md) | Kernel layout, dispatch, E1 move-application results (M3) | implemented |
+| [tables.md](tables.md) | Coordinates, BFS tables, fuse filters, file format, bounds (M4) | implemented |
 
 Planned experiments:
 
