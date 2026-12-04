@@ -72,6 +72,8 @@ struct Shared<'a> {
     best: AtomicU8,
     stop: AtomicBool,
     deadline: Option<Instant>,
+    /// Set by another solver to stop this one.
+    external_stop: Option<&'a AtomicBool>,
     target: u8,
     found: Mutex<Option<Vec<Move>>>,
     #[allow(clippy::type_complexity)]
@@ -264,7 +266,10 @@ impl<K: Kernel> Worker<'_, K> {
         }
         if self.nodes & 0xfff == 0 {
             let s = self.shared;
-            if s.stop.load(Ordering::Relaxed) || s.deadline.is_some_and(|d| Instant::now() >= d) {
+            if s.stop.load(Ordering::Relaxed)
+                || s.deadline.is_some_and(|d| Instant::now() >= d)
+                || s.external_stop.is_some_and(|x| x.load(Ordering::Relaxed))
+            {
                 self.stopped = true;
             }
         }
@@ -694,11 +699,39 @@ impl FastSolver {
         options: &FastOptions,
         on_solution: &mut (dyn FnMut(&[Move]) + Send),
     ) -> FastResult {
+        self.run(cube, tasks, options, on_solution, None)
+    }
+
+    /// [`FastSolver::solve_with`], also stopping when `stop` is set.
+    pub(crate) fn solve_until(
+        &self,
+        cube: &Cube,
+        options: &FastOptions,
+        on_solution: &mut (dyn FnMut(&[Move]) + Send),
+        stop: &AtomicBool,
+    ) -> FastResult {
+        if cube.is_solved() {
+            return self.solve_with(cube, options, on_solution);
+        }
+        let images = options.images.unwrap_or(options.threads);
+        let tasks = plan(options.threads, images);
+        self.run(cube, &tasks, options, on_solution, Some(stop))
+    }
+
+    fn run(
+        &self,
+        cube: &Cube,
+        tasks: &[Task],
+        options: &FastOptions,
+        on_solution: &mut (dyn FnMut(&[Move]) + Send),
+        external_stop: Option<&AtomicBool>,
+    ) -> FastResult {
         let start = Instant::now();
         let shared = Shared {
             best: AtomicU8::new(u8::MAX),
             stop: AtomicBool::new(false),
             deadline: options.time_limit.map(|d| start + d),
+            external_stop,
             target: options.target_length.map_or(0, |t| t.min(254) as u8),
             found: Mutex::new(None),
             on_solution: Mutex::new(on_solution),

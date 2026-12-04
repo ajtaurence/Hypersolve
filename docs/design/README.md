@@ -12,7 +12,7 @@ what hardware, and the decision it led to.
 | [kernels.md](kernels.md) | Kernel layout, dispatch, E1 move-application results (M3) | implemented |
 | [tables.md](tables.md) | Coordinates, BFS tables, fuse filters, file format, bounds (M4) | implemented |
 | [fast-solver.md](fast-solver.md) | E2 phase decompositions and the three-phase fast solver (M5) | implemented |
-| [optimal.md](optimal.md) | Optimal and n-shortest solver, lower bounds, E8 reach, E9 class ball (M6) | in progress |
+| [optimal.md](optimal.md) | Optimal and n-shortest solver, bounds from both ends, E8 reach, E9 class ball, E10 thread split (M6) | implemented |
 
 Planned experiments:
 

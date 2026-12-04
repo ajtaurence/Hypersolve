@@ -141,8 +141,12 @@ struct Views<'a> {
 
 struct Shared<'a> {
     stop: AtomicBool,
+    /// Stopped by the time limit or from outside: the current iteration is
+    /// incomplete.
     timed_out: AtomicBool,
     deadline: Option<Instant>,
+    /// Set by another solver to stop this one.
+    external_stop: Option<&'a AtomicBool>,
     wanted: usize,
     found: Mutex<Vec<Vec<Move>>>,
     #[allow(clippy::type_complexity)]
@@ -184,7 +188,9 @@ impl<K: Kernel> Worker<'_, '_, K> {
         if self.nodes >= self.next_check {
             self.next_check = self.nodes + 4096;
             let s = self.shared;
-            if s.deadline.is_some_and(|d| Instant::now() >= d) {
+            if s.deadline.is_some_and(|d| Instant::now() >= d)
+                || s.external_stop.is_some_and(|x| x.load(Ordering::Relaxed))
+            {
                 s.timed_out.store(true, Ordering::Relaxed);
                 s.stop.store(true, Ordering::Relaxed);
             }
@@ -440,11 +446,26 @@ impl OptimalSolver {
         options: &OptimalOptions,
         on_solution: &mut (dyn FnMut(&[Move]) + Send),
     ) -> OptimalResult {
+        self.run(cube, options, on_solution, &mut |_| false, None)
+    }
+
+    /// [`OptimalSolver::solve_with`], also stopping when `stop` is set or when
+    /// `on_lower` returns true. `on_lower(d)` is called before searching depth `d`:
+    /// `d` is then a proven lower bound.
+    pub(crate) fn run(
+        &self,
+        cube: &Cube,
+        options: &OptimalOptions,
+        on_solution: &mut (dyn FnMut(&[Move]) + Send),
+        on_lower: &mut dyn FnMut(usize) -> bool,
+        external_stop: Option<&AtomicBool>,
+    ) -> OptimalResult {
         let start = Instant::now();
         let shared = Shared {
             stop: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
             deadline: options.time_limit.map(|d| start + d),
+            external_stop,
             wanted: options.max_solutions.max(1),
             found: Mutex::new(Vec::new()),
             on_solution: Mutex::new(on_solution),
@@ -456,6 +477,11 @@ impl OptimalSolver {
         let mut nodes = 0;
         let mut d = lower;
         while d <= max_length {
+            // With no solution yet, every shorter length has been ruled out.
+            if shared.found.lock().unwrap().is_empty() && on_lower(usize::from(d)) {
+                shared.timed_out.store(true, Ordering::Relaxed);
+                break;
+            }
             let before = shared.found.lock().unwrap().len();
             nodes += self.iteration(cube, hk, d, options.threads.max(1), v, &shared);
             let found = shared.found.lock().unwrap().len();

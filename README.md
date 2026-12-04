@@ -51,3 +51,18 @@ let bound = solver.solve(&cube, &OptimalOptions {
 ```
 States up to 10 moves from solved are solved optimally in under a second, and random
 states get a proven lower bound of 12 in about 30 s. See `docs/design/optimal.md`.
+
+## Bounds from both ends
+```rust
+use hypersolve::{BoundsOptions, BoundsSolver};
+
+// Both solvers' tables, about 1.26 GB.
+let solver = BoundsSolver::load(&TableStore::default(), BuildOptions::default())?;
+let r = solver.solve_with(&cube, &BoundsOptions::default(), &mut |p| {
+    // Called whenever a bound improves; `p.witness` solves the cube in `p.upper()`.
+    println!("{} ..= {:?} after {:?}", p.lower, p.upper(), p.elapsed);
+});
+// r.lower is proven; r.solution is the best solution found (optimal if r.is_optimal()).
+```
+The fast solver works down from above while the optimal search rules out lengths from
+below; they stop when the bounds meet or the time runs out (10 s by default).

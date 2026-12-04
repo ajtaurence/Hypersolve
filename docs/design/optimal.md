@@ -1,4 +1,4 @@
-# Optimal solver and bounds (M6, E8, E9)
+# Optimal solver and bounds (M6, E8, E9, E10)
 
 Crate `hypersolve`, module `optimal`. Measured on a Ryzen 7 PRO 250 (Zen 4, 8 cores
 / 16 threads, AVX-512, 16 MB L3, 10 GB RAM).
@@ -98,11 +98,43 @@ now needs a class key.
 | classes, r = 6 | 116.5M classes | 522 MB | 15 s |
 | classes, r = 7 | ≈ 7e9 classes | ≈ 33 GB | out of reach |
 
+## E10: bounds from both ends
+
+`BoundsSolver` runs the fast solver and the optimal search at once. The fast solver
+works down from above: every solution is an upper bound, and it keeps looking for
+shorter ones. The optimal search works up from below: each IDA* pass it finishes
+rules out a length. They stop when the bounds meet or on the time limit. Every
+progress event carries the current best solution as a witness for the upper bound.
+
+The two sides suit their ends. For states 14–20 moves out, the fast solver finds
+solutions within a move or two of optimal in seconds, while an IDA* pass there would
+take days; ruling a length out is something only the optimal search can do.
+
+Thread split, 30 s per state, 16 threads (Zen 4). Each cell is lower..upper, and when
+the bounds met, how long that took. "shared" gives both sides all 16 threads; the
+others are fixed splits (fast/optimal).
+
+| State | shared (16/16) | split (8/8) | fast 1/4 (4/12) |
+|---|---|---|---|
+| scramble of 11 | 10..10 in 0.2 s | 10..10 in 0.4 s | 10..10 in 0.3 s |
+| scramble of 12 | 11..11 in 14.1 s | 11..11 in 13.5 s | 11..11 in 9.2 s |
+| random | 11..19 | 11..19 | 11..20 |
+| random | 11..18 | 11..19 | 11..19 |
+| random | 11..19 | 11..19 | 11..20 |
+
+(Other scrambles in the run were shorter than 10 and met at once.) More optimal
+threads meet sooner; more fast threads give a slightly better upper bound. Sharing
+every thread is close to the best of both, so it is the default.
+
+An attempt to stop the optimal side early, once its next pass was predicted not to
+finish before the deadline, gave the fast side no measurable gain and lost the
+11-move meeting above (a pass often finds its solution well before it would finish),
+so it was dropped.
+
 ## Next steps
 - **Fewer keys.** Keys are still most of the time. A cheap admissible bound that
   rejects more leaves before keying would help more than a faster key now.
 - A smaller K4 table: frames acting on the K4 coordinate (the pinned test finds a
   few) could shrink it to fit cache better. This needs a canonicalization per child.
-- `bounds`: combine the fast solver's upper bound with this solver's
-  `max_length = upper - 1` search, which either improves the solution or proves it
-  optimal.
+- Bounds on random states stall at about 11..19: the lower side needs a pass at
+  depth 12 (minutes), the upper side a better fast solver.
