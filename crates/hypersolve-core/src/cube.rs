@@ -64,6 +64,12 @@ impl Cube {
         Cube { bytes }
     };
 
+    /// Wraps raw bytes without checking them. Also used for position actions that are
+    /// not normalized states (e.g. whole-puzzle rotations).
+    pub(crate) const fn from_bytes_unchecked(bytes: [u8; 16]) -> Cube {
+        Cube { bytes }
+    }
+
     pub(crate) fn from_parts_unchecked(pieces: [u8; 16], orientations: [A4; 16]) -> Cube {
         Cube {
             bytes: std::array::from_fn(|p| pieces[p] | orientations[p].index() << 4),

@@ -14,7 +14,7 @@ recorded there; re-verify before relying on them.
   (8 without), and H1 ≤ 22.
 
 ## Test vectors
-| Depth | Full states | Orbits (384 frames × inversion) |
+| Depth | Full states | Classes under the 384 frames (no inversion) |
 |---|---|---|
 | 0 | 1 | 1 |
 | 1 | 92 | 4 |
@@ -23,6 +23,9 @@ recorded there; re-verify before relying on them.
 | 4 | 23,379,007 | 67,883 |
 | 5 | 1,430,914,934 | 3,816,460 |
 | 6 | 87,535,710,056 | 229,117,557 |
+
+Inversion folding roughly halves the class counts (research: 1,911,901 at depth 5;
+our own counts are in [symmetry.md](symmetry.md)).
 
 Known positions: `07bce952da61348:099366966966399` has distance exactly 14.
 

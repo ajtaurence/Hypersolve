@@ -1,5 +1,7 @@
 //! Cross-checks of the fast model against the reference oracle, and known counts.
 
+mod common;
+
 use hypersolve_core::geometry::{Face, SignedPerm};
 use hypersolve_core::moves::{self, MOVE_FACES};
 use hypersolve_core::oracle::Oracle;
@@ -134,24 +136,11 @@ fn random_states() {
     }
 }
 
-/// Number of states at each exact distance from solved, by breadth-first search.
 fn sphere_sizes(max_depth: usize) -> Vec<usize> {
-    let mut sizes = vec![1];
-    let mut previous: Vec<u128> = vec![];
-    let mut current: Vec<u128> = vec![Cube::SOLVED.to_u128()];
-    for _ in 0..max_depth {
-        let mut next: Vec<u128> = Vec::with_capacity(current.len() * N_MOVES);
-        for &s in &current {
-            let c = Cube::from_bytes(s.to_le_bytes()).unwrap();
-            next.extend(Move::all().map(|m| c.apply(m).to_u128()));
-        }
-        next.sort_unstable();
-        next.dedup();
-        next.retain(|s| previous.binary_search(s).is_err() && current.binary_search(s).is_err());
-        sizes.push(next.len());
-        previous = std::mem::replace(&mut current, next);
-    }
-    sizes
+    common::sphere_layers(max_depth)
+        .iter()
+        .map(Vec::len)
+        .collect()
 }
 
 /// Exact sphere sizes from the God's-number research project.

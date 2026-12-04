@@ -155,6 +155,13 @@ impl Twist {
             .1
     }
 
+    /// The twist `s ∘ self ∘ s⁻¹`: the same twist seen through symmetry `s` (which
+    /// may be a reflection, turning clockwise twists anticlockwise).
+    pub fn conjugated(&self, s: SignedPerm) -> Twist {
+        let face = Face::from_vector(s.apply(self.face.vector())).unwrap();
+        Twist::new(face, s.compose(self.rot).compose(s.inverse()), self.layer).unwrap()
+    }
+
     pub fn inverse(&self) -> Twist {
         Twist {
             rot: self.rot.inverse(),

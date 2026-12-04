@@ -13,6 +13,7 @@ pub mod index;
 pub mod moves;
 pub mod notation;
 pub mod oracle;
+pub mod symmetry;
 pub mod twist;
 
 pub use a4::A4;
@@ -21,4 +22,5 @@ pub use geometry::{Face, SignedPerm};
 pub use index::N_STATES;
 pub use moves::{Move, N_MOVES};
 pub use notation::Notation;
+pub use symmetry::Symmetry;
 pub use twist::{Layer, Twist};

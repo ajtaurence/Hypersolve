@@ -8,6 +8,7 @@ what hardware, and the decision it led to.
 |---|---|---|
 | [background.md](background.md) | Facts carried over from the God's-number research | reference |
 | [model.md](model.md) | Puzzle model, notation and generator conventions (M1) | implemented |
+| [symmetry.md](symmetry.md) | Frames, inversion, canonical keys, solution mapping (M2) | implemented |
 
 Planned experiments:
 
