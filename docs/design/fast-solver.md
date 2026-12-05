@@ -462,6 +462,13 @@ nearly always with a value of 9 or more. Only 29,140 of its 11M entries are with
 
 Over 200 states: **19.05** moves at 1 s and 322 Mnodes/s (before: 19.07–19.08, 306).
 
+### Starting with a length cap
+`FastOptions::max_length` prunes from the start as if a solution one move longer had
+already been found. It does not get there sooner: over 40 states, the time to reach
+18 moves or fewer was the same with the cap (14/40 within 3 s, 0.65 s on average when
+reached), because without one the solver is down to about 20 within milliseconds.
+It is for asking only for solutions under a length (nothing is reported above it).
+
 ## Next steps
 - Quality now comes from distinct KI roots per second. Phase 2 is about 70% of the
   time, bound by random probes into the 112 MB descent table; the root check is

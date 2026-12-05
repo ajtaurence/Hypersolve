@@ -186,6 +186,7 @@ impl BoundsSolver {
             images: None,
             time_limit: options.time_limit,
             target_length: None,
+            max_length: None,
         };
         let optimal = OptimalOptions {
             threads: options.optimal_threads.max(1),

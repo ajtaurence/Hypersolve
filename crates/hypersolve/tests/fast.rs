@@ -45,3 +45,44 @@ fn solves_random_and_short_states() {
         assert!(s.len() <= n, "scramble of {n} solved in {}", s.len());
     }
 }
+
+#[test]
+#[ignore = "loads or builds ~360 MB of tables; run with --release -- --ignored"]
+fn max_length_caps_solutions_from_the_start() {
+    let solver =
+        FastSolver::new(FastTables::load(&TableStore::default(), BuildOptions::default()).unwrap());
+    let mut rng = rand::rngs::StdRng::seed_from_u64(2);
+    for _ in 0..5 {
+        let c = Cube::random(&mut rng);
+        let mut reported = Vec::new();
+        let r = solver.solve_with(
+            &c,
+            &FastOptions {
+                time_limit: Some(Duration::from_millis(500)),
+                max_length: Some(21),
+                ..FastOptions::default()
+            },
+            &mut |s| reported.push(s.len()),
+        );
+        // Every solution reported beats the cap, and each beats the last.
+        assert!(reported.iter().all(|&l| l <= 21), "{reported:?}");
+        assert!(reported.windows(2).all(|w| w[1] < w[0]));
+        let s = r.solution.expect("a solution of at most 21 moves");
+        assert!(s.len() <= 21);
+        assert!(c.apply_all(s.iter().copied()).is_solved());
+    }
+    // No random state is 5 moves from solved: nothing is found, and the search ends
+    // at once rather than at the time limit.
+    let c = Cube::random(&mut rng);
+    let r = solver.solve(
+        &c,
+        &FastOptions {
+            time_limit: Some(Duration::from_secs(5)),
+            max_length: Some(5),
+            ..FastOptions::default()
+        },
+    );
+    assert_eq!(r.solution, None);
+    assert!(r.exhausted);
+    assert!(r.elapsed < Duration::from_secs(1));
+}

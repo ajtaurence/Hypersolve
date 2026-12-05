@@ -39,6 +39,11 @@ pub struct FastOptions {
     pub time_limit: Option<Duration>,
     /// Stop as soon as a solution this short or shorter is found.
     pub target_length: Option<usize>,
+    /// Only look for solutions of at most this many moves, from the start: the
+    /// search prunes as if it had already found one of `max_length + 1`. If none
+    /// exists within the solver's three-phase structure, the result has no
+    /// solution (and `exhausted` once every structure is ruled out).
+    pub max_length: Option<usize>,
 }
 
 impl Default for FastOptions {
@@ -48,6 +53,7 @@ impl Default for FastOptions {
             images: None,
             time_limit: Some(Duration::from_secs(1)),
             target_length: None,
+            max_length: None,
         }
     }
 }
@@ -812,7 +818,8 @@ impl FastSolver {
     ) -> FastResult {
         let start = Instant::now();
         let shared = Shared {
-            best: AtomicU8::new(u8::MAX),
+            // `best` is the length to beat; u8::MAX means none yet.
+            best: AtomicU8::new(options.max_length.map_or(u8::MAX, |m| m.min(253) as u8 + 1)),
             stop: AtomicBool::new(false),
             deadline: options.time_limit.map(|d| start + d),
             external_stop,
