@@ -43,6 +43,10 @@ values:
   (`beyond()` counts those entries).
   Mod3 values are decoded incrementally in a search, since a child is within ±1 of its
   parent (`decode_neighbour`), or by descent at a root (`exact_depth`).
+- `near::NearTable` holds only the entries of a table within a small limit, in an
+  open-addressing hash keyed by any value one-to-one with the rank. The fast solver
+  keeps the 29,140 phase-3 entries within 7 this way (512 KB, in L2), keyed by two
+  `pext`s (`fast-solver.md`).
 - Each layer is either **push** or **pull**, chosen by a cost model:
   - Push expands the frontier with atomic AND on the target words. It works from an
     explicit list while the list is under 2^24 entries, else from a table scan.

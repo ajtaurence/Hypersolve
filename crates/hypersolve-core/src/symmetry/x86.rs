@@ -19,14 +19,14 @@ use crate::kernels::x86::then_x;
 pub(super) struct Tables {
     /// Per frame: position map, its inverse, `left` codes by position, `right` codes by
     /// piece.
-    frames: Vec<[[u8; 16]; 4]>,
+    frames: Box<[[[u8; 16]; 4]]>,
     /// `k` part of `s k s⁻¹`, by `4 s + k`.
     act: [u8; 64],
     /// `4 (s₁ s₂)`, by `8 s₁ + s₂`.
     s3mul: [u8; 64],
     /// The renormalizing action for the reference piece at `q` with orientation `o`,
     /// by `12 q + o`.
-    renorm: Vec<Cube>,
+    renorm: Box<[Cube]>,
 }
 
 fn compose(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {

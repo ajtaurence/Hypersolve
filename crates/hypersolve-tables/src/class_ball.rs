@@ -35,7 +35,7 @@ pub struct ClassBall {
     slots: Words,
     buckets: usize,
     radius: u8,
-    layers: Vec<u64>,
+    layers: Box<[u64]>,
 }
 
 impl std::fmt::Debug for ClassBall {
@@ -69,7 +69,7 @@ fn tag_of(key: u64) -> u32 {
 /// into the tagged table once the size is known. A slot holds the key with its low
 /// 3 bits replaced by the distance.
 struct Builder {
-    slots: Vec<AtomicU64>,
+    slots: Box<[AtomicU64]>,
     len: AtomicUsize,
 }
 
@@ -239,7 +239,7 @@ impl ClassBall {
             slots: Words::Owned(words),
             buckets,
             radius,
-            layers: counts,
+            layers: counts.into(),
         }
     }
 
@@ -397,7 +397,7 @@ impl ClassBall {
             slots,
             buckets,
             radius: radius as u8,
-            layers: h.params[3..3 + n_layers].to_vec(),
+            layers: h.params[3..3 + n_layers].into(),
         })
     }
 }

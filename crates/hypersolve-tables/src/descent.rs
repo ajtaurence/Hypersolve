@@ -65,7 +65,7 @@ impl DescentTable {
             }
         });
         DescentTable {
-            masks: Words::Owned(masks),
+            masks: Words::Owned(masks.into()),
             len: n,
         }
     }

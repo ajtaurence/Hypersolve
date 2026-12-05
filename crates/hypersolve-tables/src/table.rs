@@ -89,7 +89,7 @@ impl Encoding {
 
 /// Backing storage: owned, or a memory-mapped file.
 pub(crate) enum Words {
-    Owned(Vec<u64>),
+    Owned(Box<[u64]>),
     Mapped {
         map: Arc<memmap2::Mmap>,
         offset: usize,
@@ -119,7 +119,7 @@ impl Words {
                 offset: 0,
                 len: words.len(),
             },
-            Err(_) => Words::Owned(words.to_vec()),
+            Err(_) => Words::Owned(words.into()),
         }
     }
 
@@ -143,7 +143,7 @@ pub struct DepthTable {
     size: u64,
     words: Words,
     /// Number of entries at each distance.
-    layers: Vec<u64>,
+    layers: Box<[u64]>,
     /// Entries beyond the last layer (a capped [`Encoding::Nibble`] table).
     beyond: u64,
 }
@@ -175,7 +175,7 @@ impl DepthTable {
             encoding,
             size,
             words,
-            layers,
+            layers: layers.into(),
             beyond,
         }
     }
@@ -311,8 +311,8 @@ impl DepthTable {
         DepthTable::from_parts(
             encoding,
             self.size,
-            Words::Owned(words),
-            self.layers.clone(),
+            Words::Owned(words.into()),
+            self.layers.to_vec(),
             self.beyond,
         )
     }
@@ -740,7 +740,7 @@ fn build_with<C: Coordinate, K: Kernel>(
 
     let words: Vec<u64> = words.into_iter().map(AtomicU64::into_inner).collect();
     let beyond = size - reached;
-    DepthTable::from_parts(encoding, size, Words::Owned(words), layers, beyond)
+    DepthTable::from_parts(encoding, size, Words::Owned(words.into()), layers, beyond)
 }
 
 /// Where push finds the current layer.

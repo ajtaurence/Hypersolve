@@ -447,12 +447,24 @@ impl Coordinate for KiOPermITwist {
     }
 }
 
+impl KiOPermITwist {
+    /// The bits the coordinate depends on, packed into 35 bits: the I twists (bits
+    /// 6–7 of positions 0–6) and the O pieces' homes (low 3 bits of positions 8–14).
+    /// One-to-one with [`Coordinate::rank`] on KI, and much cheaper, for hashed
+    /// lookups ([`crate::near::NearTable`]).
+    #[inline(always)]
+    pub fn key_with<K: hypersolve_core::kernels::Kernel>(&self, k: K, c: &Cube) -> u64 {
+        let (lo, hi) = halves(c);
+        k.pext(lo, 0x00c0_c0c0_c0c0_c0c0) | k.pext(hi, 0x0007_0707_0707_0707) << 14
+    }
+}
+
 /// A pattern database coordinate on H1: the ordered positions of a subset of pieces
 /// and their C3 twists, `P(15, k) · 3^k` values. Its distance under the H1 moves is a
 /// lower bound on solving an H1 state with H1 moves. Defined on H1 (K4 parts zero).
 #[derive(Clone, Debug)]
 pub struct H1Pieces {
-    pieces: Vec<u8>,
+    pieces: Box<[u8]>,
     name: String,
     /// `P(15, k)`.
     arrangements: u64,
@@ -474,7 +486,7 @@ impl H1Pieces {
             pieces.iter().map(|p| format!("{p:x}")).collect::<String>()
         );
         H1Pieces {
-            pieces: pieces.to_vec(),
+            pieces: pieces.into(),
             name,
             arrangements: (15 - k + 1..=15).product(),
             pow3: 3u64.pow(k as u32),
@@ -721,6 +733,30 @@ mod tests {
                 "{i}: {v} vs {exact}"
             );
         }
+    }
+
+    #[test]
+    fn o_perm_i_twist_key_is_one_to_one_with_the_rank() {
+        use std::collections::HashMap;
+        struct Key(Cube);
+        impl hypersolve_core::kernels::WithKernel for Key {
+            type Output = u64;
+            fn run<K: hypersolve_core::kernels::Kernel>(self, k: K) -> u64 {
+                KiOPermITwist.key_with(k, &self.0)
+            }
+        }
+        let mut by_key: HashMap<u64, u64> = HashMap::new();
+        let mut by_rank: HashMap<u64, u64> = HashMap::new();
+        for c in random_words(&ki_moves(), 40, 20_000, 11) {
+            let (key, rank) = (
+                KiOPermITwist.key_with(hypersolve_core::kernels::Scalar, &c),
+                KiOPermITwist.rank(&c),
+            );
+            assert_eq!(hypersolve_core::kernels::dispatch(Key(c)), key);
+            assert_eq!(*by_key.entry(key).or_insert(rank), rank);
+            assert_eq!(*by_rank.entry(rank).or_insert(key), key);
+        }
+        assert!(by_key.len() > 10_000);
     }
 
     #[test]

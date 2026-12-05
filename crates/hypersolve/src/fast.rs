@@ -195,10 +195,10 @@ impl<'a> Views<'a> {
 /// Phase-2 moves allowed after a move on each cell (index 0..3 = I, R, U, F; 4 = none),
 /// with their state permutations contiguous for batched application.
 struct MoveLists {
-    h1: [Vec<Move>; 5],
-    h1_cubes: [Vec<Cube>; 5],
+    h1: [Box<[Move]>; 5],
+    h1_cubes: [Box<[Cube]>; 5],
     /// All of `h1_moves()`, in the bit order of the descent masks.
-    h1_all: Vec<Move>,
+    h1_all: Box<[Move]>,
     /// Descent-mask bits allowed after a move on each cell.
     h1_allowed: [u64; 5],
     /// Redundant sequences (see [`SequenceFilter`]): over all moves, whose positions
@@ -212,10 +212,10 @@ struct MoveLists {
 impl MoveLists {
     fn new() -> MoveLists {
         let h1 = h1_moves();
-        let after = |last: usize| -> Vec<Move> {
+        let after = |last: usize| -> Box<[Move]> {
             h1.iter().copied().filter(|&m| face_of(m) != last).collect()
         };
-        let lists: [Vec<Move>; 5] = std::array::from_fn(after);
+        let lists: [Box<[Move]>; 5] = std::array::from_fn(after);
         let cubes = std::array::from_fn(|i| lists[i].iter().map(|m| *m.cube()).collect());
         let h1_allowed = std::array::from_fn(|last| {
             h1.iter()
@@ -232,7 +232,7 @@ impl MoveLists {
             h1_cubes: cubes,
             all_filter: SequenceFilter::new(&Move::all().collect::<Vec<_>>()),
             h1_filter: SequenceFilter::new(&h1),
-            h1_all: h1,
+            h1_all: h1.into(),
             h1_allowed,
             h1_pos,
         }
@@ -249,8 +249,8 @@ struct Worker<'a, K> {
     v: Views<'a>,
     lists: &'a MoveLists,
     shared: &'a Shared<'a>,
-    all: Vec<Move>,
-    ki: Vec<Move>,
+    all: Box<[Move]>,
+    ki: Box<[Move]>,
     path: Vec<Move>,
     original: Cube,
     frame: SignedPerm,
@@ -477,6 +477,10 @@ impl<K: Kernel> Worker<'_, K> {
             let child = self.k.apply(c, m);
             self.nodes += 1;
             self.phase_nodes[1] += 1;
+            if self.root_rejected(&child) {
+                self.phase3_roots += 1;
+                continue;
+            }
             self.path.push(m);
             self.phase3_root(&child);
             self.path.pop();
@@ -539,17 +543,39 @@ impl<K: Kernel> Worker<'_, K> {
     /// first and the large ones (DRAM misses) only while the bound still fits.
     #[inline(always)]
     fn h3_within(&self, c: &Cube, limit: u8) -> Option<u8> {
-        let t = self.v;
-        let a = t.ki_o_it.get(KiOPermITwist.rank(c));
+        let a = self.v.ki_o_it.get(KiOPermITwist.rank(c));
         if a > limit {
             return None;
         }
+        self.h3_within_after(c, a, limit)
+    }
+
+    /// [`Worker::h3_within`] given the O-permutation × I-twist bound `a ≤ limit`.
+    #[inline(always)]
+    fn h3_within_after(&self, c: &Cube, a: u8, limit: u8) -> Option<u8> {
+        let t = self.v;
         let b = a.max(t.ki_perm.get(KiPermutation.rank(c)));
         if b > limit {
             return None;
         }
         let h = b.max(t.ki_i.get(KiIPieces.rank(c)));
         (h <= limit).then_some(h)
+    }
+
+    /// Whether the near table rules out a phase-3 root one move past `path`, inline
+    /// and without a call: almost every root ends here.
+    #[inline(always)]
+    fn root_rejected(&self, c: &Cube) -> bool {
+        let best = self.best();
+        if best == u8::MAX {
+            return false;
+        }
+        let budget = best.saturating_sub(self.path.len() as u8 + 2);
+        let near = &self.t.ki_o_it_near;
+        budget <= near.limit()
+            && near
+                .get(KiOPermITwist.key_with(self.k, c))
+                .is_none_or(|a| a > budget)
     }
 
     /// Through [`Kernel::enter`] so that its rank computations get the kernel's
@@ -572,7 +598,17 @@ impl<K: Kernel> Worker<'_, K> {
         } else {
             best.saturating_sub(used + 1)
         };
-        let Some(h) = self.h3_within(c, budget) else {
+        // Nearly every root is rejected here. With a small budget the first bound
+        // comes from the L2-sized near table instead of the 5.5 MB one.
+        let near = &self.t.ki_o_it_near;
+        let found = if budget <= near.limit() {
+            near.get(KiOPermITwist.key_with(self.k, c))
+                .filter(|&a| a <= budget)
+                .and_then(|a| self.h3_within_after(c, a, budget))
+        } else {
+            self.h3_within(c, budget)
+        };
+        let Some(h) = found else {
             return;
         };
         let base = self.path.len();
@@ -682,7 +718,7 @@ impl WithKernel for Job<'_> {
             lists: self.lists,
             shared: self.shared,
             all: Move::all().collect(),
-            ki: ki_moves(),
+            ki: ki_moves().into(),
             path: Vec::with_capacity(MAX_LEN),
             original: self.original,
             frame,

@@ -339,9 +339,9 @@ struct KeyTables {
     /// The frame with pivot `h` and the given packed slots.
     by_slots: [[u16; 256]; 16],
     /// Pair codes of a piece and its opposite, by [`opposite_index`] (9 KB).
-    opposite: Vec<u8>,
+    opposite: Box<[u8]>,
     /// Pair codes of a piece and a neighbour, by [`neighbour_index`] (36 KB).
-    neighbour: Vec<u8>,
+    neighbour: Box<[u8]>,
 }
 
 /// The exact pair code: over the frames with pivot `a`, the smallest `(label, position,
@@ -436,8 +436,8 @@ static KEY_TABLES: LazyLock<KeyTables> = LazyLock::new(|| {
         pivot,
         slots,
         by_slots,
-        opposite,
-        neighbour,
+        opposite: opposite.into_boxed_slice(),
+        neighbour: neighbour.into_boxed_slice(),
     }
 });
 

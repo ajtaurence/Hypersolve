@@ -414,14 +414,57 @@ roots per 10^4 that sit unusually close to the goal. Shorter solutions will come
 more prefixes per second, or from steering phase 2 toward such roots, not from
 better phase-3 bounds.
 
+## E12: where the solutions come from
+Phase lengths of the final solution after 1 s (100 states, 16 threads, mean 19.14):
+
+| | Optimal for its input | Taken | Excess 0 / 1 / 2 |
+|---|---|---|---|
+| phase 1 | d1 = 6.45 | 6.98 | 49% / 49% / 2% |
+| phase 2 | d2 = 6.53 | 7.16 | 49% / 39% / 12% |
+| phase 3 | | **5.0** | |
+
+A uniform KI state is 16.1 moves from solved (E6), yet the winning KI roots are
+about 5 away. The search is a hunt for the rare roots near solved; phase 3 is
+almost free once one is found. Measured ideas that did not help:
+
+- **Choosing images by phase-1 depth.** Taking the 16 of 48 images with the smallest
+  d1 for the state gave 19.23 against 19.08 with the fixed order (200 states).
+  Shallow images cluster in few phase-1 classes; diversity matters more.
+- **More images than threads.** 32 or 48 workers on 16 threads (each image its own
+  worker): 19.15 and 19.08. No gain.
+- **Optimal repair of windows.** Solving every window of up to 10 moves of the final
+  solution optimally and splicing in shorter ones (`research/e11-perf`, `windows`):
+  18.87 → 18.83 at 0.07 s per state; windows of up to 11: 19.00 → 18.97 at 1.3 s.
+  The solutions are already locally optimal, including across phase boundaries and
+  in their suffixes (so the KI completion is rarely beaten by a general one).
+
+### A near table for phase-3 roots
+Counters at the root check (40 states): budgets are 2–5 for 85% of roots and at most
+7 for 99.6%, and the O-permutation × I-twist table alone rejects 99.98% of roots,
+nearly always with a value of 9 or more. Only 29,140 of its 11M entries are within 7.
+
+| Change | Mnodes/s (100 states, A/B) | Root check share | Mean at 1 s |
+|---|---|---|---|
+| 5.5 MB Nibble table first | 278–288 | 22% | 19.16–19.19 |
+| `NearTable` (entries within 7, hashed by rank, 256 KB) | 236–257 | 22% | same |
+| keyed by two `pext`s instead of the rank | 289–290 | 11% | same |
+| + rejection inline in `phase2_last` (no call) | **308–309** | | 19.13–19.15 |
+
+- The table itself was never the cost: the 5.5 MB table stays in L3. The time was
+  the rank (a Lehmer code over the seven O pieces). A hash needs no dense rank, so
+  `KiOPermITwist::key_with` packs the bits the coordinate depends on (I twists by
+  position, O homes) with two `pext` instructions, one-to-one with the rank.
+- Halving the root check's share at first gained nothing: with two threads per
+  core, the freed cycles went to phase 2, which waits on the 112 MB descent table.
+  Removing the call (trampoline and register spills) for the common rejection is
+  what showed up, about +9%.
+- Budgets above 7 (0.4%) and the inner nodes of phase 3 use the full tables.
+
+Over 200 states: **19.05** moves at 1 s and 322 Mnodes/s (before: 19.07–19.08, 306).
+
 ## Next steps
-- A phase-2 node costs about 130 cycles, with no single dominant cost left (E7:
-  shrinking the mask table would gain at most about 10–20%, and symmetry gives only
-  a factor of 2). More solution quality per second now has to come from the search
-  design, not from node throughput.
-- Stronger KI bounds within the memory budget, such as a permutation × partial-twist
-  table, would shorten phase 3 and prune phase-2 endpoints earlier.
-- With fewer than 48 threads, choose the images by their phase-1 and phase-2 depths
-  for the given state instead of a fixed order.
+- Quality now comes from distinct KI roots per second. Phase 2 is about 70% of the
+  time, bound by random probes into the 112 MB descent table; the root check is
+  about 10%.
 - Optional: give up on a phase-1 path early when its phase-2 endpoints never reach a
   KI state with a low phase-3 bound.

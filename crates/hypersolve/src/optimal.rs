@@ -137,7 +137,7 @@ pub struct OptimalResult {
 #[derive(Debug)]
 pub struct OptimalSolver {
     tables: OptimalTables,
-    all: Vec<Move>,
+    all: Box<[Move]>,
     lists: MoveLists,
     /// Over `all`, whose positions are the move indices.
     filter: SequenceFilter,
@@ -147,13 +147,13 @@ pub struct OptimalSolver {
 /// their state permutations contiguous for batched application.
 #[derive(Debug)]
 struct MoveLists {
-    moves: [Vec<Move>; 5],
-    cubes: [Vec<Cube>; 5],
+    moves: [Box<[Move]>; 5],
+    cubes: [Box<[Cube]>; 5],
 }
 
 impl MoveLists {
     fn new() -> MoveLists {
-        let moves: [Vec<Move>; 5] =
+        let moves: [Box<[Move]>; 5] =
             std::array::from_fn(|last| Move::all().filter(|&m| face_of(m) != last).collect());
         let cubes = std::array::from_fn(|i| moves[i].iter().map(|m| *m.cube()).collect());
         MoveLists { moves, cubes }

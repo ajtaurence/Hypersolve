@@ -1,9 +1,10 @@
 //! The tables the fast solver uses, loaded from (or built into) a [`TableStore`].
 
 use hypersolve_core::Move;
-use hypersolve_tables::coord::K4Orientation;
+use hypersolve_tables::coord::{Coordinate, K4Orientation};
 use hypersolve_tables::descent::DescentTable;
 use hypersolve_tables::file::FileError;
+use hypersolve_tables::near::NearTable;
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::subgroup::{
     HiKiQuotient, KiIPieces, KiOPermITwist, KiPermutation, h1_moves, ki_moves,
@@ -24,7 +25,14 @@ pub struct FastTables {
     pub ki_perm: DepthTable,
     pub ki_i: DepthTable,
     pub ki_o_it: DepthTable,
+    /// The entries of `ki_o_it` within [`NEAR_LIMIT`] (29,140 entries, 512 KB), keyed by `KiOPermITwist::key_with`, for
+    /// the phase-3 root check: it fits in L2, and nearly every probe is a rejection.
+    pub ki_o_it_near: NearTable,
 }
+
+/// Distances kept in [`FastTables::ki_o_it_near`]. Phase-3 roots have budgets of at
+/// most 7 for 99.6% of probes.
+pub const NEAR_LIMIT: u8 = 7;
 
 impl FastTables {
     /// Loads the tables from `store`, building and saving any that are missing.
@@ -33,13 +41,18 @@ impl FastTables {
         let (h1, ki) = (h1_moves(), ki_moves());
         let o = || options;
         let h1_ki = store.depth_table("h1-ki", &HiKiQuotient, &h1, Encoding::Nibble, o())?;
+        let ki_o_it = store.depth_table("ki-o-it", &KiOPermITwist, &ki, Encoding::Nibble, o())?;
         let mut t = FastTables {
             k4: store.depth_table("k4", &K4Orientation, &all, Encoding::Mod3, o())?,
             h1_ki_descent: store.descent_table("h1-ki", &HiKiQuotient, &h1, &h1_ki)?,
             h1_ki,
             ki_perm: store.depth_table("ki-perm", &KiPermutation, &ki, Encoding::Nibble, o())?,
             ki_i: store.depth_table("ki-i", &KiIPieces, &ki, Encoding::Nibble, o())?,
-            ki_o_it: store.depth_table("ki-o-it", &KiOPermITwist, &ki, Encoding::Nibble, o())?,
+            ki_o_it_near: NearTable::new(&ki_o_it, NEAR_LIMIT, |r| {
+                let c = KiOPermITwist.unrank(r);
+                KiOPermITwist.key_with(hypersolve_core::kernels::Scalar, &c)
+            }),
+            ki_o_it,
         };
         // Hot tables of random probes: copy them out of the page cache into huge pages.
         // The K4 table is probed only in phase 1 (0.1% of nodes) and stays mapped.
@@ -64,5 +77,6 @@ impl FastTables {
         .map(|t| t.bytes())
         .sum::<usize>()
             + self.h1_ki_descent.bytes()
+            + self.ki_o_it_near.bytes()
     }
 }

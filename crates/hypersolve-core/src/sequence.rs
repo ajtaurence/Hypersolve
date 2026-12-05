@@ -28,7 +28,7 @@ use crate::{Cube, Move};
 pub struct SequenceFilter {
     n: usize,
     /// Indexed by `prev * (n + 1) + last`, with `n` for "no move".
-    masks: Vec<u128>,
+    masks: Box<[u128]>,
 }
 
 /// The length of the windows checked.
@@ -88,7 +88,10 @@ impl SequenceFilter {
                     .fold(0, |m, c| m | 1 << c);
             }
         }
-        SequenceFilter { n, masks }
+        SequenceFilter {
+            n,
+            masks: masks.into_boxed_slice(),
+        }
     }
 
     /// The number of moves in the list.
@@ -116,19 +119,20 @@ impl SequenceFilter {
     /// moves; carrying one down a search avoids looking them up.
     #[inline(always)]
     pub fn start(&self) -> usize {
-        self.n * (self.n + 1) + self.n
+        self.n << 8 | self.n
     }
 
     /// The moves allowed in `state`.
     #[inline(always)]
     pub fn mask(&self, state: usize) -> u128 {
-        self.masks[state]
+        self.after(state >> 8, state & 0xff)
     }
 
-    /// The state after move `m` (a position) in `state`.
+    /// The state after move `m` (a position) in `state`. (States pack the last two
+    /// positions in two bytes, so this needs no division.)
     #[inline(always)]
     pub fn next(&self, state: usize, m: usize) -> usize {
-        (state % (self.n + 1)) * (self.n + 1) + m
+        (state & 0xff) << 8 | m
     }
 
     /// Whether the whole sequence of positions is allowed.

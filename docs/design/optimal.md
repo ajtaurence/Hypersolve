@@ -211,8 +211,8 @@ so it was dropped.
 - **Fewer DRAM probes.** Each leaf costs at least one probe into the 256 MB K4
   window. A small cache-resident filter that rejects some leaves first would cut
   memory traffic, which now bounds the search.
-- **Depth 12.** At about 62× per level, a depth-12 pass (proving 13 on random
-  states) is now roughly 8 minutes.
+- **Depth 12.** A full depth-12 pass now proves 13 on a random state in 475 s
+  (2.1e9 keyed nodes, 16 threads), about 63× the depth-11 pass.
 - A smaller K4 table: frames acting on the K4 coordinate (the pinned test finds a
   few) could shrink it to fit cache better. This needs a canonicalization per child.
 - Bounds on random states stall at about 12..19 in 30 s: the lower side needs a

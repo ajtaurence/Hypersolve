@@ -14,6 +14,7 @@ pub mod coord;
 pub mod descent;
 pub mod file;
 pub mod filter;
+pub mod near;
 pub mod store;
 pub mod subgroup;
 pub mod table;

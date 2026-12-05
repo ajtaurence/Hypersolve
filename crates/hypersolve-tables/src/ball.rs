@@ -25,7 +25,7 @@ pub struct ExactBall {
     slots: Words,
     mask: usize,
     radius: u8,
-    layers: Vec<u64>,
+    layers: Box<[u64]>,
 }
 
 impl std::fmt::Debug for ExactBall {
@@ -45,7 +45,7 @@ fn slot_of(key: u128, mask: usize) -> usize {
 
 /// A growable table used while building.
 struct Builder {
-    slots: Vec<u128>,
+    slots: Box<[u128]>,
     len: usize,
 }
 
@@ -53,7 +53,7 @@ impl Builder {
     fn with_capacity(n: usize) -> Builder {
         let size = (n * 10 / 7).next_power_of_two().max(16);
         Builder {
-            slots: vec![0; size],
+            slots: vec![0; size].into_boxed_slice(),
             len: 0,
         }
     }
@@ -94,7 +94,7 @@ impl Builder {
     }
 
     fn rehash(&mut self, size: usize) {
-        let old = std::mem::replace(&mut self.slots, vec![0; size]);
+        let old = std::mem::replace(&mut self.slots, vec![0; size].into_boxed_slice());
         let mask = self.slots.len() - 1;
         for s in old.into_iter().filter(|&s| s != 0) {
             let mut i = slot_of(s & LOW120, mask);
@@ -141,7 +141,7 @@ impl ExactBall {
             mask: b.slots.len() - 1,
             slots: Words::Owned(words),
             radius,
-            layers,
+            layers: layers.into(),
         }
     }
 
@@ -282,7 +282,7 @@ impl ExactBall {
             slots,
             mask: n_slots - 1,
             radius: radius as u8,
-            layers: h.params[3..3 + n_layers].to_vec(),
+            layers: h.params[3..3 + n_layers].into(),
         })
     }
 }
