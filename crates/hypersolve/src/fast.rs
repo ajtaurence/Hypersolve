@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use hypersolve_core::kernels::{self, Kernel, WithKernel};
 use hypersolve_core::moves::to_moves;
+use hypersolve_core::sequence::SequenceFilter;
 use hypersolve_core::symmetry::{invert_sequence, unmap_twists};
 use hypersolve_core::{Cube, Move, N_MOVES, SignedPerm, Symmetry};
 use hypersolve_tables::coord::{Coordinate, K4Orientation};
@@ -200,6 +201,12 @@ struct MoveLists {
     h1_all: Vec<Move>,
     /// Descent-mask bits allowed after a move on each cell.
     h1_allowed: [u64; 5],
+    /// Redundant sequences (see [`SequenceFilter`]): over all moves, whose positions
+    /// are the move indices, for phase 1, and over `h1_all` for phase 2.
+    all_filter: SequenceFilter,
+    h1_filter: SequenceFilter,
+    /// Position in `h1_all` of each move (by index), or `u8::MAX`.
+    h1_pos: [u8; N_MOVES],
 }
 
 impl MoveLists {
@@ -216,11 +223,18 @@ impl MoveLists {
                 .filter(|&(_, &m)| face_of(m) != last)
                 .fold(0u64, |a, (j, _)| a | 1 << j)
         });
+        let mut h1_pos = [u8::MAX; N_MOVES];
+        for (j, m) in h1.iter().enumerate() {
+            h1_pos[m.index()] = j as u8;
+        }
         MoveLists {
             h1: lists,
             h1_cubes: cubes,
+            all_filter: SequenceFilter::new(&Move::all().collect::<Vec<_>>()),
+            h1_filter: SequenceFilter::new(&h1),
             h1_all: h1,
             h1_allowed,
+            h1_pos,
         }
     }
 }
@@ -284,6 +298,28 @@ impl<K: Kernel> Worker<'_, K> {
         self.path.last().map_or(usize::MAX, |&m| face_of(m))
     }
 
+    /// The moves (bits by index) phase 1 may take next.
+    #[inline(always)]
+    fn phase1_allowed(&self) -> u128 {
+        let f = &self.lists.all_filter;
+        let p = &self.path;
+        let at = |back: usize| p.len().checked_sub(back).map_or(f.none(), |i| p[i].index());
+        f.after(at(2), at(1))
+    }
+
+    /// The phase-2 moves (bits by position in `h1_all`) allowed in filter state `f`;
+    /// at the start of phase 2, also no move on the cell phase 1 ended on.
+    #[inline(always)]
+    fn phase2_allowed(&self, f: usize, slot: usize) -> u64 {
+        let lists = self.lists;
+        let mask = lists.h1_filter.mask(f) as u64;
+        if f == lists.h1_filter.start() {
+            mask & lists.h1_allowed[slot]
+        } else {
+            mask
+        }
+    }
+
     /// Searches in rounds of increasing *excess*: in round `r`, phase 1 takes `d1 + a`
     /// moves and phase 2 takes its optimum plus `r - a`, for every split `a`. This
     /// spreads the effort over many phase-1 paths instead of exhausting long phase-2
@@ -341,10 +377,10 @@ impl<K: Kernel> Worker<'_, K> {
         if h > left || self.should_stop() {
             return;
         }
-        let last = self.last_face();
+        let allowed = self.phase1_allowed();
         for i in 0..self.all.len() {
             let m = self.all[i];
-            if face_of(m) == last {
+            if allowed >> m.index() & 1 == 0 {
                 continue;
             }
             let child = self.k.apply(c, m);
@@ -370,21 +406,22 @@ impl<K: Kernel> Worker<'_, K> {
         let d2 = self.v.h1_ki.get(x);
         let l2 = d2 + self.excess2;
         if used + l2 < self.best() {
-            self.phase2(c, x, d2, l2);
+            self.phase2(c, x, d2, l2, self.lists.h1_filter.start());
         }
     }
 
-    /// `x` is the H1/KI coordinate of `c` and `h` its exact phase-2 distance.
-    fn phase2(&mut self, c: &Cube, x: u64, h: u8, left: u8) {
+    /// `x` is the H1/KI coordinate of `c`, `h` its exact phase-2 distance, and `f`
+    /// the phase-2 sequence filter's state.
+    fn phase2(&mut self, c: &Cube, x: u64, h: u8, left: u8, f: usize) {
         let k = self.k;
         k.enter(
             #[inline(always)]
-            || self.phase2_body(c, x, h, left),
+            || self.phase2_body(c, x, h, left, f),
         )
     }
 
     #[inline(always)]
-    fn phase2_body(&mut self, c: &Cube, x: u64, h: u8, left: u8) {
+    fn phase2_body(&mut self, c: &Cube, x: u64, h: u8, left: u8, f: usize) {
         self.nodes += 1;
         self.phase_nodes[1] += 1;
         if h == 0 {
@@ -405,10 +442,10 @@ impl<K: Kernel> Worker<'_, K> {
             // (Prefetching the survivors' masks first measured slower: 285 against
             // 350 Mnodes/s; SMT already hides the misses.)
             if h == 1 {
-                self.phase2_last(c, x, slot);
+                self.phase2_last(c, x, slot, f);
                 return;
             }
-            let mut mask = self.t.h1_ki_descent.get(x) & lists.h1_allowed[slot];
+            let mut mask = self.t.h1_ki_descent.get(x) & self.phase2_allowed(f, slot);
             while mask != 0 {
                 let j = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
@@ -416,7 +453,7 @@ impl<K: Kernel> Worker<'_, K> {
                 let child = self.k.apply(c, m);
                 let y = HiKiQuotient.rank_with(self.k, &child);
                 self.path.push(m);
-                self.phase2(&child, y, h - 1, left - 1);
+                self.phase2(&child, y, h - 1, left - 1, lists.h1_filter.next(f, j));
                 self.path.pop();
                 if self.stopped {
                     return;
@@ -424,15 +461,15 @@ impl<K: Kernel> Worker<'_, K> {
             }
             return;
         }
-        self.phase2_slack(c, left, slot);
+        self.phase2_slack(c, left, slot, f);
     }
 
     /// A phase-2 node one move from KI with no slack: its descending moves lead to KI
     /// states, checked here as phase-3 roots (still counted as phase-2 nodes).
     #[inline(always)]
-    fn phase2_last(&mut self, c: &Cube, x: u64, slot: usize) {
+    fn phase2_last(&mut self, c: &Cube, x: u64, slot: usize, f: usize) {
         let lists = self.lists;
-        let mut mask = self.t.h1_ki_descent.get(x) & lists.h1_allowed[slot];
+        let mut mask = self.t.h1_ki_descent.get(x) & self.phase2_allowed(f, slot);
         while mask != 0 {
             let j = mask.trailing_zeros() as usize;
             mask &= mask - 1;
@@ -453,16 +490,16 @@ impl<K: Kernel> Worker<'_, K> {
     /// own trampoline, so that its 1 KiB of child arrays stays off the stack frames of
     /// the hot path.
     #[inline(never)]
-    fn phase2_slack(&mut self, c: &Cube, left: u8, slot: usize) {
+    fn phase2_slack(&mut self, c: &Cube, left: u8, slot: usize, f: usize) {
         let k = self.k;
         k.enter(
             #[inline(always)]
-            || self.phase2_slack_body(c, left, slot),
+            || self.phase2_slack_body(c, left, slot, f),
         )
     }
 
     #[inline(always)]
-    fn phase2_slack_body(&mut self, c: &Cube, left: u8, slot: usize) {
+    fn phase2_slack_body(&mut self, c: &Cube, left: u8, slot: usize, f: usize) {
         // Children may also keep or raise the distance: all children and their ranks
         // in two batched kernel calls (0.7 ns a child with AVX-512, against 4.7 one
         // at a time), then the table lookups.
@@ -473,13 +510,24 @@ impl<K: Kernel> Worker<'_, K> {
         let mut ranks = [0u64; N_H1_MOVES];
         self.k.then_batch(c, cubes, &mut children[..n]);
         HiKiQuotient.rank_batch(self.k, &children[..n], &mut ranks[..n]);
+        let allowed = self.phase2_allowed(f, slot);
         for i in 0..n {
+            let j = usize::from(lists.h1_pos[moves[i].index()]);
+            if allowed >> j & 1 == 0 {
+                continue;
+            }
             let h2 = self.v.h1_ki.get(ranks[i]);
             if h2 >= left {
                 continue;
             }
             self.path.push(moves[i]);
-            self.phase2(&children[i], ranks[i], h2, left - 1);
+            self.phase2(
+                &children[i],
+                ranks[i],
+                h2,
+                left - 1,
+                lists.h1_filter.next(f, j),
+            );
             self.path.pop();
             if self.stopped {
                 return;

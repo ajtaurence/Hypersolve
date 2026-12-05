@@ -115,6 +115,8 @@ phase-1 depth d1 and phase-2 depth d2:
    earlier ones is reported through a callback.
 
 Moves never follow a move on the same cell, including across phase boundaries.
+Within phase 1 and within phase 2, a `SequenceFilter` also removes redundant
+sequences (see E11 below).
 
 **The first ordering was wrong.** Iterating `l2` upward for each phase-1 path spent the
 whole budget extending the first phase-1 path: per worker, phase 1 visited 8 nodes and
@@ -279,6 +281,27 @@ not most of the remaining time. Phase-2 throughput now has no single dominant co
 
 Overall the node rate went from about 2 Mnodes/s (first version) to 31 (features,
 `pext`) to 86 (batching, typed views) to **about 420 Mnodes/s** on 16 threads in short runs (375 sustained).
+
+#### E11: redundant sequences
+Phase 2 enumerates every path of a given length to KI, and many are the same path
+with commuting or otherwise related moves reordered. Over H1's 44 moves, banning
+every window of three moves that equals a shorter or lexicographically smaller
+sequence (`hypersolve_core::sequence::SequenceFilter`; see `optimal.md`, E11) cuts the
+branching factor from 33 to **22.4**: paths of 6 moves drop to 33% and paths of 8 to
+20%. Phase 1 uses the 92-move filter (69 → 61.9). The filter's state (the last two
+moves) is carried down the phase-2 recursion, and at the start of phase 2 the
+same-cell rule against phase 1's last move still applies. A rewritten path can enter
+KI earlier than the original, but that endpoint is still reached by a shorter
+phase 2, so no total length is lost.
+
+| | Mnodes/s (16 threads) | KI roots / phase-2 nodes | Mean at 1 s (200 states) |
+|---|---|---|---|
+| same-cell rule only | 454 | 46% | 19.60 (1000 states) |
+| sequence filter in phases 1 and 2 | 306 | 37% | **19.08** |
+
+The node rate falls because the nodes removed were mostly cheap duplicates; what
+counts is that more distinct KI roots are reached per second. 19.08 at 1 s is what
+the previous version reached in about 3–10 s.
 
 ## Results
 Random states (seeded), 16 threads, one distinct image per thread. The columns are

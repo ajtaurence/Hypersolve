@@ -177,7 +177,7 @@ fn mul(act: __m512i, s3mul: __m512i, x: __m128i, y: __m128i) -> __m128i {
 /// The image of `x` under frame `f`, as [`Cube::conjugate`] computes it.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,bmi1")]
-fn conjugate(t: &Tables, x: &Cube, f: u16) -> Cube {
+pub(super) fn conjugate(t: &Tables, x: &Cube, f: u16) -> Cube {
     let fr = &t.frames[usize::from(f)];
     let (act, s3mul) = (load64(&t.act), load64(&t.s3mul));
     let lo = _mm_set1_epi8(0x0f);
@@ -203,6 +203,14 @@ fn conjugate(t: &Tables, x: &Cube, f: u16) -> Cube {
         );
     }
     c
+}
+
+/// [`conjugate`] of every state in `xs`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,bmi1")]
+pub(super) fn images(t: &Tables, xs: &[Cube], f: u16, out: &mut [Cube]) {
+    for (x, y) in xs.iter().zip(out) {
+        *y = conjugate(t, x, f);
+    }
 }
 
 /// [`Cube::representative`] with vector conjugation.

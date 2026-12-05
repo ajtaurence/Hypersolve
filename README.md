@@ -50,7 +50,7 @@ let bound = solver.solve(&cube, &OptimalOptions {
 }).lower_bound; // proven: the distance is at least this
 ```
 States up to 10 moves from solved are solved optimally in under a second, and random
-states get a proven lower bound of 12 in about 30 s. See `docs/design/optimal.md`.
+states get a proven lower bound of 12 in about 8 s. See `docs/design/optimal.md`.
 
 ## Bounds from both ends
 ```rust

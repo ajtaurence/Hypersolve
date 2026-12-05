@@ -11,8 +11,8 @@ what hardware, and the decision it led to.
 | [symmetry.md](symmetry.md) | Frames, inversion, canonical keys, fast class representatives, solution mapping (M2, M6) | implemented |
 | [kernels.md](kernels.md) | Kernel layout, dispatch, E1 move-application results (M3) | implemented |
 | [tables.md](tables.md) | Coordinates, BFS tables, fuse filters, file format, bounds (M4) | implemented |
-| [fast-solver.md](fast-solver.md) | E2 phase decompositions and the three-phase fast solver (M5) | implemented |
-| [optimal.md](optimal.md) | Optimal and n-shortest solver, bounds from both ends, E8 reach, E9 class ball, E10 thread split (M6) | implemented |
+| [fast-solver.md](fast-solver.md) | E2 phase decompositions, the three-phase fast solver, E11 redundant sequences (M5) | implemented |
+| [optimal.md](optimal.md) | Optimal and n-shortest solver, bounds from both ends, E8 reach, E9 class ball, E10 thread split, E11 symmetry views and redundant sequences (M6) | implemented |
 
 Planned experiments:
 

@@ -19,13 +19,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use hypersolve_core::kernels::{self, Kernel, WithKernel};
+use hypersolve_core::sequence::SequenceFilter;
+use hypersolve_core::symmetry::Symmetry;
 use hypersolve_core::{Cube, Move, N_MOVES};
 use hypersolve_tables::class_ball::{ClassBall, class_key};
 use hypersolve_tables::coord::{C3Orientation, Coordinate, K4Orientation};
 use hypersolve_tables::file::FileError;
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::subgroup::HiKiQuotient;
-use hypersolve_tables::table::{BuildOptions, DepthTable, Encoding, Mod3View, NibbleView};
+use hypersolve_tables::table::{BuildOptions, DepthTable, Encoding, NibbleView, WindowView};
 
 /// Radius of the class ball (116.5M classes, 522 MB; built in about 15 s).
 pub const BALL_RADIUS: u8 = 6;
@@ -33,7 +35,8 @@ pub const BALL_RADIUS: u8 = 6;
 /// Tables for optimal search, all built with the 92 moves; about 790 MB.
 #[derive(Debug)]
 pub struct OptimalTables {
-    /// Distance to H1 (K4 orientation, Mod3).
+    /// Distance to H1 (K4 orientation), as [`Encoding::Window`] from [`K4_BASE`]: no
+    /// context is needed to read it, so it also bounds other symmetry views.
     pub k4: DepthTable,
     /// H1/KI quotient (Nibble).
     pub h1_ki: DepthTable,
@@ -49,7 +52,13 @@ impl OptimalTables {
         let all: Vec<Move> = Move::all().collect();
         let o = || options;
         let mut t = OptimalTables {
-            k4: store.depth_table("k4", &K4Orientation, &all, Encoding::Mod3, o())?,
+            k4: store.depth_table(
+                "k4",
+                &K4Orientation,
+                &all,
+                Encoding::Window { base: K4_BASE },
+                o(),
+            )?,
             h1_ki: store.depth_table("h1-ki-92", &HiKiQuotient, &all, Encoding::Nibble, o())?,
             c3: store.depth_table("c3-92", &C3Orientation, &all, Encoding::Nibble, o())?,
             ball: store.class_ball("stm", BALL_RADIUS)?,
@@ -67,6 +76,24 @@ impl OptimalTables {
         self.k4.bytes() + self.h1_ki.bytes() + self.c3.bytes() + self.ball.bytes()
     }
 }
+
+/// K4 distances are stored from 5 (≤ 5) to 8, the largest. Leaves are tested for
+/// distance ≤ 6 and inner nodes pruned at 8, so nothing below 5 is needed.
+pub const K4_BASE: u8 = 5;
+
+/// Symmetry views tried on leaves after the plain K4 bound, as (inverted, frame),
+/// in the order that rejects the most per probe (E11). Each is a conjugate of the
+/// leaf or of its inverse, so it has the same distance, but its K4 coordinate (the
+/// axis that plays W) differs: together they leave about 1% of leaves for a key.
+const VIEWS: [(bool, u16); 7] = [
+    (false, 16),
+    (true, 16),
+    (true, 64),
+    (false, 64),
+    (true, 0),
+    (false, 288),
+    (true, 288),
+];
 
 /// What to search for and when to stop.
 #[derive(Clone, Debug)]
@@ -112,6 +139,8 @@ pub struct OptimalSolver {
     tables: OptimalTables,
     all: Vec<Move>,
     lists: MoveLists,
+    /// Over `all`, whose positions are the move indices.
+    filter: SequenceFilter,
 }
 
 /// The moves allowed after a move on each cell (0..3 = I, R, U, F; 4 = none), with
@@ -133,7 +162,7 @@ impl MoveLists {
 
 #[derive(Clone, Copy)]
 struct Views<'a> {
-    k4: Mod3View<'a>,
+    k4: WindowView<'a>,
     h1_ki: NibbleView<'a>,
     c3: NibbleView<'a>,
     ball: &'a ClassBall,
@@ -166,11 +195,23 @@ fn face_of(m: Move) -> usize {
     m.index() / 23
 }
 
+/// The moves (bits by index) `filter` allows after `path`.
+#[inline(always)]
+fn allowed_after(filter: &SequenceFilter, path: &[Move]) -> u128 {
+    let at = |back: usize| {
+        path.len()
+            .checked_sub(back)
+            .map_or(filter.none(), |i| path[i].index())
+    };
+    filter.after(at(2), at(1))
+}
+
 struct Worker<'a, 's, K> {
     k: K,
     v: Views<'a>,
     all: &'a [Move],
     lists: &'a MoveLists,
+    filter: &'a SequenceFilter,
     shared: &'a Shared<'s>,
     original: Cube,
     path: Vec<Move>,
@@ -201,6 +242,12 @@ impl<K: Kernel> Worker<'_, '_, K> {
 
     fn last_face(&self) -> usize {
         self.path.last().map_or(usize::MAX, |&m| face_of(m))
+    }
+
+    /// The moves (bits by index) the sequence filter allows next.
+    #[inline(always)]
+    fn allowed(&self) -> u128 {
+        allowed_after(self.filter, &self.path)
     }
 
     #[inline(always)]
@@ -242,23 +289,30 @@ impl<K: Kernel> Worker<'_, '_, K> {
         let n = moves.len();
         let mut children = [Cube::SOLVED; N_MOVES];
         let mut ranks = [0u64; N_MOVES];
+        let allowed = self.allowed();
+        let is_allowed = |i: usize| allowed >> moves[i].index() & 1 == 1;
         k.then_batch(c, cubes, &mut children[..n]);
         for i in 0..n {
-            ranks[i] = K4Orientation.rank_with(k, &children[i]);
-            self.v.k4.prefetch(ranks[i]);
+            if is_allowed(i) {
+                ranks[i] = K4Orientation.rank_with(k, &children[i]);
+                self.v.k4.prefetch(ranks[i]);
+            }
         }
-        // Survivors of the K4 bound.
+        // Survivors of the sequence filter and the K4 bound.
         let mut keep = [(0u8, 0u8); N_MOVES];
         let mut kept = 0;
         for (i, &rank) in ranks[..n].iter().enumerate() {
-            let hk2 = DepthTable::decode_neighbour(hk, self.v.k4.get(rank));
+            if !is_allowed(i) {
+                continue;
+            }
+            let hk2 = self.v.k4.bound(rank);
             if hk2 < left {
                 keep[kept] = (i as u8, hk2);
                 kept += 1;
             }
         }
         if left - 1 <= self.v.ball.radius() {
-            self.leaves(&children, &keep[..kept], left - 1);
+            self.leaves(c, moves, &children, &keep[..kept], left - 1);
             return;
         }
         for &(i, hk2) in &keep[..kept] {
@@ -272,26 +326,74 @@ impl<K: Kernel> Worker<'_, '_, K> {
         }
     }
 
-    /// Children with `left` moves left, inside the ball's radius: the cheap bounds
-    /// first, then the ball, its slots prefetched for all children before any is read.
+    /// Children with `left` moves left, inside the ball's radius, that passed the K4
+    /// bound: then the K4 bound of each symmetry view in [`VIEWS`], then the ball.
+    /// Every stage prefetches its probes for all survivors before reading any.
     #[inline(always)]
-    fn leaves(&mut self, children: &[Cube; N_MOVES], keep: &[(u8, u8)], left: u8) {
-        let mut keys = [(0u8, 0u64); N_MOVES];
+    fn leaves(
+        &mut self,
+        parent: &Cube,
+        moves: &[Move],
+        children: &[Cube; N_MOVES],
+        keep: &[(u8, u8)],
+        left: u8,
+    ) {
+        let k = self.k;
+        // Survivors, as indices into `children`, with their states (or inverses)
+        // packed for batched conjugation.
+        let mut alive = [0u8; N_MOVES];
         let mut n = 0;
-        for &(i, hk) in keep {
-            let c = &children[usize::from(i)];
-            if self.bound(c, hk) <= left {
-                let key = class_key(c);
-                self.v.ball.prefetch_key(key);
-                keys[n] = (i, key);
-                n += 1;
+        for &(i, _) in keep {
+            alive[n] = i;
+            n += 1;
+        }
+        let mut packed = [Cube::SOLVED; N_MOVES];
+        let mut images = [Cube::SOLVED; N_MOVES];
+        let mut inverted_now = None;
+        let parent_inverse = parent.inverse();
+        let mut ranks = [0u64; N_MOVES];
+        for &(inverted, frame) in &VIEWS {
+            if n == 0 {
+                return;
             }
+            if inverted_now != Some(inverted) {
+                for (j, &i) in alive[..n].iter().enumerate() {
+                    let i = usize::from(i);
+                    packed[j] = if inverted {
+                        // (P m)⁻¹ = m⁻¹ P⁻¹.
+                        k.then(moves[i].inverse().cube(), &parent_inverse)
+                    } else {
+                        children[i]
+                    };
+                }
+                inverted_now = Some(inverted);
+            }
+            let s = Symmetry::new(frame).expect("a frame index");
+            Cube::images(&packed[..n], s, &mut images);
+            for j in 0..n {
+                ranks[j] = K4Orientation.rank_with(k, &images[j]);
+                self.v.k4.prefetch(ranks[j]);
+            }
+            let mut m = 0;
+            for j in 0..n {
+                if self.v.k4.within(ranks[j], left) {
+                    alive[m] = alive[j];
+                    packed[m] = packed[j];
+                    m += 1;
+                }
+            }
+            n = m;
+        }
+        let mut keys = [0u64; N_MOVES];
+        for (j, &i) in alive[..n].iter().enumerate() {
+            keys[j] = class_key(&children[usize::from(i)]);
+            self.v.ball.prefetch_key(keys[j]);
         }
         self.nodes += n as u64;
         let lists = self.lists;
         let moves = &lists.moves[self.last_face().min(4)];
-        for &(i, key) in &keys[..n] {
-            if self.v.ball.get_key(key).is_some_and(|d| d <= left) {
+        for (j, &i) in alive[..n].iter().enumerate() {
+            if self.v.ball.get_key(keys[j]).is_some_and(|d| d <= left) {
                 let i = usize::from(i);
                 self.path.push(moves[i]);
                 self.tails(&children[i], left);
@@ -313,10 +415,10 @@ impl<K: Kernel> Worker<'_, '_, K> {
             }
             return;
         }
-        let last = self.last_face();
+        let allowed = self.allowed();
         for i in 0..self.all.len() {
             let m = self.all[i];
-            if face_of(m) == last {
+            if allowed >> m.index() & 1 == 0 {
                 continue;
             }
             let child = self.k.apply(c, m);
@@ -355,6 +457,7 @@ struct Job<'a, 's> {
     v: Views<'a>,
     all: &'a [Move],
     lists: &'a MoveLists,
+    filter: &'a SequenceFilter,
     shared: &'a Shared<'s>,
     original: Cube,
     prefixes: &'a [Prefix],
@@ -371,6 +474,7 @@ impl WithKernel for Job<'_, '_> {
             v: self.v,
             all: self.all,
             lists: self.lists,
+            filter: self.filter,
             shared: self.shared,
             original: self.original,
             path: Vec::with_capacity(64),
@@ -396,6 +500,7 @@ impl OptimalSolver {
             tables,
             all: Move::all().collect(),
             lists: MoveLists::new(),
+            filter: SequenceFilter::new(&Move::all().collect::<Vec<_>>()),
         }
     }
 
@@ -406,7 +511,7 @@ impl OptimalSolver {
     fn views(&self) -> Views<'_> {
         let t = &self.tables;
         Views {
-            k4: t.k4.mod3().expect("K4 is a Mod3 table"),
+            k4: t.k4.window().expect("K4 is a Window table"),
             h1_ki: t.h1_ki.nibble().expect("nibble table"),
             c3: t.c3.nibble().expect("nibble table"),
             ball: &t.ball,
@@ -419,18 +524,11 @@ impl OptimalSolver {
             return usize::from(d);
         }
         let v = self.views();
-        let hk = self.k4_distance(c);
-        let h = hk
-            .max(v.h1_ki.get(HiKiQuotient.rank(c)))
-            .max(v.c3.get(C3Orientation.rank(c)));
+        let h =
+            v.k4.bound(K4Orientation.rank(c))
+                .max(v.h1_ki.get(HiKiQuotient.rank(c)))
+                .max(v.c3.get(C3Orientation.rank(c)));
         usize::from(h.max(self.tables.ball.radius() + 1))
-    }
-
-    fn k4_distance(&self, c: &Cube) -> u8 {
-        self.tables
-            .k4
-            .exact_depth(&K4Orientation, &self.all, K4Orientation.rank(c))
-            .expect("K4 is connected")
     }
 
     /// Searches for the shortest solutions of `cube`.
@@ -472,7 +570,7 @@ impl OptimalSolver {
         };
         let v = self.views();
         let max_length = options.max_length.unwrap_or(64).min(64) as u8;
-        let hk = self.k4_distance(cube);
+        let hk = v.k4.bound(K4Orientation.rank(cube));
         let mut lower = self.lower_bound(cube) as u8;
         let mut nodes = 0;
         let mut d = lower;
@@ -527,14 +625,13 @@ impl OptimalSolver {
             let left = d - level;
             let mut next = Vec::new();
             for p in &prefixes {
-                let last = p.path.last().map_or(usize::MAX, |&m| face_of(m));
+                let allowed = allowed_after(&self.filter, &p.path);
                 for &m in &self.all {
-                    if face_of(m) == last {
+                    if allowed >> m.index() & 1 == 0 {
                         continue;
                     }
                     let state = p.state.apply(m);
-                    let hk2 =
-                        DepthTable::decode_neighbour(p.hk, v.k4.get(K4Orientation.rank(&state)));
+                    let hk2 = v.k4.bound(K4Orientation.rank(&state));
                     if hk2 >= left {
                         continue;
                     }
@@ -558,6 +655,7 @@ impl OptimalSolver {
                         v,
                         all: &self.all,
                         lists: &self.lists,
+                        filter: &self.filter,
                         shared,
                         original: *cube,
                         prefixes: &prefixes,

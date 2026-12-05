@@ -5,6 +5,9 @@
 //!   recovered incrementally (a child's distance is within ±1 of its parent's) or by
 //!   descending to solved ([`DepthTable::exact_depth`]).
 //! - [`Encoding::Nibble`]: 4 bits per entry, the exact distance (up to 14).
+//! - [`Encoding::Window`]: 2 bits per entry, the distance clamped to a window of
+//!   four values. Lookups need no context (unlike Mod3), which suits states that are
+//!   not neighbours of anything already looked up, such as other symmetry views.
 //!
 //! Construction alternates two strategies per layer: *push* (expand the explicit
 //! frontier, setting children with atomic AND) while the frontier is small, then
@@ -29,12 +32,16 @@ pub enum Encoding {
     /// stop after depth 14, so deeper coordinates give *capped* tables whose entries
     /// are still admissible lower bounds.
     Nibble,
+    /// 2 bits: `clamp(distance, base, base + 3) - base`. A value `v > 0` means the
+    /// distance is exactly `base + v` (at least `base + 3` for `v = 3`); `0` means at
+    /// most `base`. Built from a Nibble build, and every entry must be reached.
+    Window { base: u8 },
 }
 
 impl Encoding {
     pub const fn bits(self) -> u32 {
         match self {
-            Encoding::Mod3 => 2,
+            Encoding::Mod3 | Encoding::Window { .. } => 2,
             Encoding::Nibble => 4,
         }
     }
@@ -53,6 +60,10 @@ impl Encoding {
         match self {
             Encoding::Mod3 => depth % 3,
             Encoding::Nibble => depth,
+            Encoding::Window { base } => {
+                let v = depth.saturating_sub(base);
+                if v > 3 { 3 } else { v }
+            }
         }
     }
 
@@ -60,6 +71,7 @@ impl Encoding {
         match self {
             Encoding::Mod3 => 1,
             Encoding::Nibble => 2,
+            Encoding::Window { base } => 3 | u64::from(base) << 8,
         }
     }
 
@@ -67,6 +79,9 @@ impl Encoding {
         match id {
             1 => Some(Encoding::Mod3),
             2 => Some(Encoding::Nibble),
+            id if id & 0xff == 3 && id >> 8 <= 14 => Some(Encoding::Window {
+                base: (id >> 8) as u8,
+            }),
             _ => None,
         }
     }
@@ -238,6 +253,10 @@ impl DepthTable {
                 words: self.words(),
             }
             .get(i),
+            Encoding::Window { .. } => Mod3View {
+                words: self.words(),
+            }
+            .get(i),
         }
     }
 
@@ -255,6 +274,49 @@ impl DepthTable {
         })
     }
 
+    /// A typed view of a [`Encoding::Window`] table.
+    pub fn window(&self) -> Option<WindowView<'_>> {
+        match self.encoding {
+            Encoding::Window { base } => Some(WindowView {
+                words: self.words(),
+                base,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The same distances in [`Encoding::Window`] form. `self` must be an
+    /// [`Encoding::Nibble`] table.
+    pub fn to_window(&self, base: u8) -> DepthTable {
+        let src = self.nibble().expect("to_window needs a Nibble table");
+        let encoding = Encoding::Window { base };
+        let n = self.size.div_ceil(32) as usize;
+        let mut words = vec![0u64; n];
+        let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
+        let chunk = n.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (c, out) in words.chunks_mut(chunk).enumerate() {
+                s.spawn(move || {
+                    for (j, w) in out.iter_mut().enumerate() {
+                        let first = ((c * chunk + j) as u64) * 32;
+                        let mut v = 0u64;
+                        for k in 0..32u64.min(self.size.saturating_sub(first)) {
+                            v |= u64::from(encoding.encode(src.get(first + k))) << (2 * k);
+                        }
+                        *w = v;
+                    }
+                });
+            }
+        });
+        DepthTable::from_parts(
+            encoding,
+            self.size,
+            Words::Owned(words),
+            self.layers.clone(),
+            self.beyond,
+        )
+    }
+
     /// The exact distance of entry `i`. For [`Encoding::Nibble`] this is a lookup; for
     /// [`Encoding::Mod3`] it descends to solved, costing up to `radius × |moves|`
     /// coordinate moves, so use it only at search roots.
@@ -264,6 +326,10 @@ impl DepthTable {
         moves: &[Move],
         mut i: u64,
     ) -> Option<u8> {
+        assert!(
+            !matches!(self.encoding, Encoding::Window { .. }),
+            "exact_depth needs a Mod3 or Nibble table"
+        );
         let v = self.get(i);
         if v == self.encoding.unreached() {
             return None;
@@ -455,6 +521,46 @@ impl Mod3View<'_> {
     }
 }
 
+/// A [`Encoding::Window`] table's entries; see [`NibbleView`].
+#[derive(Copy, Clone, Debug)]
+pub struct WindowView<'a> {
+    words: &'a [u64],
+    base: u8,
+}
+
+impl WindowView<'_> {
+    /// The stored value (see [`Encoding::Window`]).
+    #[inline(always)]
+    pub fn get(self, i: u64) -> u8 {
+        ((self.words[(i >> 5) as usize] >> ((i & 31) * 2)) & 3) as u8
+    }
+
+    /// A lower bound on the distance: exact when it is above the window's base, and
+    /// 0 when the distance is at most the base.
+    #[inline(always)]
+    pub fn bound(self, i: u64) -> u8 {
+        let v = self.get(i);
+        if v == 0 { 0 } else { self.base + v }
+    }
+
+    /// Whether the distance may be at most `d`: `false` proves it is more. Exact for
+    /// `d` from the base to `base + 2`.
+    #[inline(always)]
+    pub fn within(self, i: u64, d: u8) -> bool {
+        self.get(i) <= d.saturating_sub(self.base)
+    }
+
+    pub fn base(self) -> u8 {
+        self.base
+    }
+
+    /// Hints the CPU to load entry `i`.
+    #[inline(always)]
+    pub fn prefetch(self, i: u64) {
+        prefetch_word(&self.words[(i >> 5) as usize]);
+    }
+}
+
 /// Hints the CPU to load the cache line holding `w`.
 #[inline(always)]
 pub(crate) fn prefetch_word(w: &u64) {
@@ -514,6 +620,9 @@ pub fn build<C: Coordinate>(
         fn run<K: Kernel>(self, k: K) -> DepthTable {
             build_with(k, self.coord, self.moves, self.encoding, self.options)
         }
+    }
+    if let Encoding::Window { base } = encoding {
+        return build(coord, moves, Encoding::Nibble, options).to_window(base);
     }
     kernels::dispatch(Job {
         coord,
@@ -828,6 +937,40 @@ mod tests {
             let d = b.get(i);
             assert_eq!(a.get(i), d % 3);
             assert_eq!(a.exact_depth(&IoSeparation, &moves, i), Some(d));
+        }
+    }
+
+    #[test]
+    fn window_bounds_the_distance() {
+        let h1 = stabilizing_moves(&K4Orientation);
+        let exact = build(
+            &C3Orientation,
+            &h1,
+            Encoding::Nibble,
+            BuildOptions::default(),
+        );
+        let base = 4;
+        let w = build(
+            &C3Orientation,
+            &h1,
+            Encoding::Window { base },
+            BuildOptions::default(),
+        );
+        assert_eq!(w.encoding(), Encoding::Window { base });
+        let v = w.window().unwrap();
+        for i in 0..C3Orientation.size() {
+            let d = exact.get(i);
+            let b = v.bound(i);
+            assert!(b <= d);
+            if d > base && d <= base + 3 {
+                assert_eq!(b, d);
+            }
+            for limit in base..=base + 2 {
+                assert_eq!(v.within(i, limit), d <= limit, "entry {i}, limit {limit}");
+            }
+            for limit in 0..15 {
+                assert!(d > limit || v.within(i, limit));
+            }
         }
     }
 

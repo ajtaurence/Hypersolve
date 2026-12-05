@@ -233,6 +233,33 @@ impl Cube {
         )
     }
 
+    /// The conjugate `S X S⁻¹`, renormalized, without its frame: the same state as
+    /// `self.conjugate(s).0`, with vector instructions where available.
+    #[inline]
+    pub fn image(&self, s: Symmetry) -> Cube {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(t) = x86::Tables::get() {
+            // SAFETY: the tables exist only if the CPU has the features.
+            return unsafe { x86::conjugate(t, self, s.0) };
+        }
+        self.conjugate(s).0
+    }
+
+    /// [`Cube::image`] of every state in `xs`, written to the front of `out`. Faster
+    /// per state than separate calls: the vector path can't inline into callers
+    /// compiled without VBMI.
+    pub fn images(xs: &[Cube], s: Symmetry, out: &mut [Cube]) {
+        assert!(out.len() >= xs.len());
+        #[cfg(target_arch = "x86_64")]
+        if let Some(t) = x86::Tables::get() {
+            // SAFETY: the tables exist only if the CPU has the features.
+            return unsafe { x86::images(t, xs, s.0, out) };
+        }
+        for (x, y) in xs.iter().zip(out) {
+            *y = x.conjugate(s).0;
+        }
+    }
+
     /// The canonical representative of this state's class under all 384 frames and
     /// inversion: the conjugate with the smallest [`Cube::to_u128`].
     ///

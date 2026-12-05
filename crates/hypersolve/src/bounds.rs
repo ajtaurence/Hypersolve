@@ -14,7 +14,7 @@
 //! solver finds solutions within a move or two of optimal in seconds, while an IDA*
 //! pass at those depths would take days. Ruling lengths out is something only the
 //! optimal search can do. On random states the bounds do not meet (about 12 and 18
-//! after a minute); for states up to about 12 moves they do.
+//! after 30 s); for states up to about 12 moves they do.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};

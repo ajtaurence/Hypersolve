@@ -1,23 +1,31 @@
-# Optimal solver and bounds (M6, E8, E9, E10)
+# Optimal solver and bounds (M6, E8–E11)
 
 Crate `hypersolve`, module `optimal`. Measured on a Ryzen 7 PRO 250 (Zen 4, 8 cores
 / 16 threads, AVX-512, 16 MB L3, 10 GB RAM).
 
 ## Design
-IDA* over all 92 moves, with no two consecutive moves on one cell (two such moves
-are one move or none).
+IDA* over all 92 moves, pruning redundant sequences with a `SequenceFilter`
+(below): no move after one on the same cell, and no window of three moves that
+equals a shorter or lexicographically smaller sequence.
 
 - **Heuristic.** The largest of three tables built with all 92 moves (the only
   admissible kind; see `background.md`):
 
   | Table | Entries | Size | Max | Typical on random states |
   |---|---|---|---|---|
-  | K4 orientation (distance to H1), Mod3 | 2^30 | 256 MB | 8 | 6–7 |
+  | K4 orientation (distance to H1), Window from 5 | 2^30 | 256 MB | 8 | 6–7 |
   | H1/KI quotient, Nibble | 14.1M | 7 MB | 6 | 5–6 |
   | C3 orientation, Nibble | 4.8M | 2.4 MB | 7 | 5–6 |
 
-  K4 is decoded incrementally from the parent's exact distance. The other two are
-  checked once per node, after the node passes K4.
+  K4 is stored as a 2-bit *window* (`Encoding::Window { base: 5 }`): ≤ 5, 6, 7 or 8.
+  That is all this search needs (leaves test ≤ 6, inner nodes prune at 8), and unlike
+  a Mod3 table it can be read without knowing a neighbour's distance, which the
+  symmetry views below need. The other two tables are checked at inner nodes after
+  K4.
+- **Symmetry views.** A leaf's conjugates, and its inverse's, have the same
+  distance but different K4 coordinates (which axis plays W). After the plain K4
+  test, seven views are tested in turn (E11), and only leaves that pass all of them
+  get a class key.
 - **Class ball.** `hypersolve_tables::class_ball::ClassBall` holds every symmetry
   class (384 frames × inversion) within 6 moves of solved, with its distance:
   116.5M classes, 522 MB, built in 15 s (see `tables.md`).
@@ -31,9 +39,11 @@ are one move or none).
     if it ends solved.
   - It replaced an exact ball of radius 4 (every state, 23.8M, 512 MiB), which
     `ExactBall` still provides and the tests use as an independent oracle.
-- **n-shortest.** Iteration `d` enumerates *every* sequence of exactly `d` moves that
-  solves the state, including tails that aren't geodesic, by stepping to any
-  neighbour whose ball distance is less than the moves left. Results come in order
+- **n-shortest.** Iteration `d` enumerates every sequence of exactly `d` moves that
+  solves the state and that the sequence filter allows, including tails that aren't
+  geodesic, by stepping to any neighbour whose ball distance is less than the moves
+  left. Solutions that differ only by short relations (commuting moves, and other
+  equal windows of up to three moves) appear once. Results come in order
   of length, and the search stops after `max_solutions`.
 - **Lower bounds.** A completed iteration with no solution proves the distance
   exceeds `d`. `OptimalResult::lower_bound` reports this when the time runs out, and
@@ -41,9 +51,10 @@ are one move or none).
 - **Parallelism.** Each iteration is split into subtrees two moves deep (about
   6,000), which threads take from an atomic counter.
 - **Throughput.** Children are generated in one `then_batch`, their K4 ranks computed
-  with `pext`, and their K4 entries prefetched before any is read. Children that are
-  leaves have their ball slots prefetched the same way. All tables are copied into
-  huge pages.
+  with `pext`, and their K4 entries prefetched before any is read. At leaves each
+  view stage conjugates all survivors in one call and prefetches their K4 entries,
+  and the ball slots are prefetched the same way. All tables are copied into huge
+  pages.
 
 ## E8: how far does IDA* reach?
 Scrambles grouped by optimal distance, 16 threads (`bench_optimal`). Nodes count
@@ -60,8 +71,9 @@ expanded nodes and probed leaves:
 
 Nodes grow about 70–100× per move. Random states are about 20 moves from solved
 (`fast-solver.md`), far out of reach: the heuristic stays around 6–7 whatever the
-depth. Random states instead get proven lower bounds: **11 after 10 s and 12 after about 30 s** on
-every sampled state (about 1e9 nodes; with the exact ball, 11 after 10 s). That is weaker than the
+depth. Random states instead get proven lower bounds: 11 after 10 s and 12 after about 30 s on
+every sampled state with the E9 solver (about 1e9 nodes; with the exact ball, 11 after 10 s),
+and **12 after about 8 s** since E11. That is weaker than the
 God's-number research bounds, but it needs no precomputation beyond the tables.
 
 Throughput steps with the exact ball (random states, 10 s, 16 threads):
@@ -98,6 +110,64 @@ now needs a class key.
 | classes, r = 6 | 116.5M classes | 522 MB | 15 s |
 | classes, r = 7 | ≈ 7e9 classes | ≈ 33 GB | out of reach |
 
+## E11: symmetry views and redundant sequences
+
+Counters in the depth-11 pass of a random state (`research/e8-optimal`, `depth`
+binary) showed where the leaves went: 2.1e9 children at the last level, 55% passing
+the K4 test, *none* removed by the H1/KI and C3 tables (their values never exceed 6
+at a leaf), and all of the rest keyed, at 81 ns each, for essentially no ball hits.
+
+**Views.** Distance is invariant under conjugation by the 384 frames and under
+inversion, while the K4 coordinate is not: it depends on which axis plays W. So the
+K4 distance of any conjugate of the leaf, or of its inverse, is also a lower bound.
+Measured on random states (`research/e11-perf`, `views`, `views2`):
+
+| Views | States still ≤ 6 | K4 probes per leaf |
+|---|---|---|
+| the leaf | 48% | 1 |
+| + frame 16 | 26% | 1.48 |
+| + inverse, frames 16, 64 | 10% | 1.89 |
+| + frame 64, inverse | 2.8% | 2.04 |
+| only plain conjugates, any number | 7.5% (4 distinct axes) | |
+| all 768 | 0.7% | |
+
+Plain conjugates level off at the four choices of W; inverted views keep helping.
+Inverted views can't be read from a Mod3 table, whose values need the exact
+distance of a neighbour: `(Pm)⁻¹ = m⁻¹P⁻¹` is a neighbour of `P⁻¹` on the wrong
+side. Hence the Window encoding, which is the same size. Conjugation goes through a
+batched AVX-512 VBMI call (`Cube::images`), since the kernel tier lacks VBMI and a
+single conjugation can't inline into the search; inverses come from the parent's
+with one composition.
+
+**Redundant sequences.** `hypersolve_core::sequence::SequenceFilter` allows a move
+only if every window of up to three moves ending with it is the first sequence a
+breadth-first search (in move order) finds for its state. Rewriting any window
+that fails gives an equal sequence that is shorter, or as long and lexicographically
+smaller, so this terminates, and some allowed sequence reaches every state at its
+distance. At depth 3 it leaves exactly one sequence per state.
+
+| Rule | Branching (92 moves) | Sequences of 5 vs same-cell rule | of 11 |
+|---|---|---|---|
+| no move on the last cell | 69 | 1 | 1 |
+| + commuting pairs in order | | 0.966 | 0.918 |
+| + all equal pairs | 66.8 | 0.880 | 0.726 |
+| windows of three | **61.9** | **0.701** | 0.367 |
+
+The sphere of radius 5 has 1.43e9 states; the filter leaves 1.46e9 sequences. A
+depth-11 pass expands prefixes of 5 moves, so it has 30% fewer leaves.
+
+| Depth-11 pass, random state | Leaves | Keys | Time |
+|---|---|---|---|
+| E9 | 2.1e9 | 1.16e9 | 26–29 s |
+| + views | 2.1e9 | 1.4e7 | 9.5 s |
+| + batched conjugation, inverses from the parent | | | 8.9 s |
+| + sequence filter | 1.66e9 | 9e6 | **7.5 s** |
+
+A depth-10 pass went from 0.32–0.41 s to 0.11–0.13 s. The profile is now the search
+itself at 74% (children, K4 ranks and DRAM probes into the 256 MB K4 table) and
+conjugation at 19%; keys are 3%. Fewer leaves, or a cheaper first filter than a DRAM
+probe, are what is left.
+
 ## E10: bounds from both ends
 
 `BoundsSolver` runs the fast solver and the optimal search at once. The fast solver
@@ -112,7 +182,7 @@ take days; ruling a length out is something only the optimal search can do.
 
 Thread split, 30 s per state, 16 threads (Zen 4). Each cell is lower..upper, and when
 the bounds met, how long that took. "shared" gives both sides all 16 threads; the
-others are fixed splits (fast/optimal).
+others are fixed splits (fast/optimal). Measured before E11, then again after it:
 
 | State | shared (16/16) | split (8/8) | fast 1/4 (4/12) |
 |---|---|---|---|
@@ -121,6 +191,12 @@ others are fixed splits (fast/optimal).
 | random | 11..19 | 11..19 | 11..20 |
 | random | 11..18 | 11..19 | 11..19 |
 | random | 11..19 | 11..19 | 11..20 |
+| *after E11* | | | |
+| scramble of 11 | 10..10 in 0.2 s | 10..10 in 0.1 s | 10..10 in 0.1 s |
+| scramble of 12 | 11..11 in 3.2 s | 11..11 in 3.0 s | 11..11 in 2.2 s |
+| random | 12..19 | 12..19 | 12..20 |
+| random | 12..18 | 12..18 | 12..19 |
+| random | 12..19 | 12..18 | 12..19 |
 
 (Other scrambles in the run were shorter than 10 and met at once.) More optimal
 threads meet sooner; more fast threads give a slightly better upper bound. Sharing
@@ -132,9 +208,12 @@ finish before the deadline, gave the fast side no measurable gain and lost the
 so it was dropped.
 
 ## Next steps
-- **Fewer keys.** Keys are still most of the time. A cheap admissible bound that
-  rejects more leaves before keying would help more than a faster key now.
+- **Fewer DRAM probes.** Each leaf costs at least one probe into the 256 MB K4
+  window. A small cache-resident filter that rejects some leaves first would cut
+  memory traffic, which now bounds the search.
+- **Depth 12.** At about 62× per level, a depth-12 pass (proving 13 on random
+  states) is now roughly 8 minutes.
 - A smaller K4 table: frames acting on the K4 coordinate (the pinned test finds a
   few) could shrink it to fit cache better. This needs a canonicalization per child.
-- Bounds on random states stall at about 11..19: the lower side needs a pass at
-  depth 12 (minutes), the upper side a better fast solver.
+- Bounds on random states stall at about 12..19 in 30 s: the lower side needs a
+  pass at depth 12 (about 8 minutes), the upper side a better fast solver.

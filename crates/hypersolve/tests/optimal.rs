@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use hypersolve::{OptimalOptions, OptimalSolver, OptimalTables};
+use hypersolve_core::sequence::SequenceFilter;
 use hypersolve_core::{Cube, Move};
 use hypersolve_tables::ball::ExactBall;
 use hypersolve_tables::store::TableStore;
@@ -93,21 +94,29 @@ fn optimal_lengths_match_brute_force() {
 
 #[test]
 #[ignore = "loads or builds ~1.3 GB of tables; run with --release -- --ignored"]
-fn n_shortest_lists_every_sequence() {
+fn n_shortest_lists_every_allowed_sequence() {
     let s = solver();
     let mut rng = rand::rngs::StdRng::seed_from_u64(7);
     for n in [2, 3] {
         let c = scramble(&mut rng, n);
         let d = s.solve(&c, &OptimalOptions::default()).solutions[0].len();
-        // All sequences of length d and d + 1 that solve c, by brute force.
+        // All sequences of length d and d + 1 that solve c, by brute force, that the
+        // sequence filter allows (the rest equal one of these up to short relations).
+        let filter = SequenceFilter::new(&Move::all().collect::<Vec<_>>());
         let mut expected = HashSet::new();
+        let mut all_solutions = 0;
         for len in [d, d + 1] {
             sequences(&c, len, &mut Vec::new(), &mut |p, x| {
                 if x.is_solved() {
-                    expected.insert(p.to_vec());
+                    all_solutions += 1;
+                    let ix: Vec<usize> = p.iter().map(|m| m.index()).collect();
+                    if filter.allows(&ix) {
+                        expected.insert(p.to_vec());
+                    }
                 }
             });
         }
+        assert!(expected.len() <= all_solutions);
         let r = s.solve(
             &c,
             &OptimalOptions {

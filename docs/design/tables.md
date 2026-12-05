@@ -33,7 +33,11 @@ is deferred to E2/M5; the pinned test makes any change visible.
 `table::build(coord, moves, encoding, options)` does a parallel BFS over coordinate
 values:
 
-- Encodings: `Mod3` (2 bits, the distance mod 3) or `Nibble` (4 bits, exact up to 14).
+- Encodings: `Mod3` (2 bits, the distance mod 3), `Nibble` (4 bits, exact up to 14),
+  or `Window { base }` (2 bits, the distance clamped to `base..=base + 3`, built by
+  converting a Nibble build). A Window entry can be read without context, unlike
+  Mod3, and is exact inside its window; the optimal solver keeps K4 this way (base
+  5) so it can bound symmetry views of a state (see `optimal.md`, E11).
   A Nibble build stops after depth 14. Entries deeper than that keep the value 15,
   meaning "at least 15", which is still a valid lower bound. Such tables are *capped*
   (`beyond()` counts those entries).

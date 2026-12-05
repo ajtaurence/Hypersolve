@@ -45,8 +45,9 @@ impl TableStore {
 
     fn path(&self, name: &str, fp: u64, encoding: Encoding) -> PathBuf {
         let enc = match encoding {
-            Encoding::Mod3 => "mod3",
-            Encoding::Nibble => "nibble",
+            Encoding::Mod3 => "mod3".to_owned(),
+            Encoding::Nibble => "nibble".to_owned(),
+            Encoding::Window { base } => format!("window{base}"),
         };
         self.dir.join(format!("{name}-{fp:016x}-{enc}.hstab"))
     }

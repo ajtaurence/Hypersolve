@@ -15,6 +15,7 @@ pub mod kernels;
 pub mod moves;
 pub mod notation;
 pub mod oracle;
+pub mod sequence;
 pub mod symmetry;
 pub mod twist;
 
