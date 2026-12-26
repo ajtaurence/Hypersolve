@@ -223,17 +223,17 @@ pub(super) unsafe fn representative(c: &Cube, t: &Tables) -> Cube {
     let poses = poses(c);
     let pivots = best_opposites(&poses);
     let mut codes = [[0u8; 4]; 32];
-    neighbour_codes(&poses, pivots, &mut codes);
+    neighbor_codes(&poses, pivots, &mut codes);
     c.finish_representative(pivots, |k, _| codes[k], |z, f| conjugate(t, z, f).to_u128())
 }
 
-/// [`Poses::neighbour_codes`] for every pivot in `pivots`, in order, four pivots
+/// [`Poses::neighbor_codes`] for every pivot in `pivots`, in order, four pivots
 /// (16 codes) per gather.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2")]
-fn neighbour_codes(p: &Poses, pivots: u32, out: &mut [[u8; 4]; 32]) {
+fn neighbor_codes(p: &Poses, pivots: u32, out: &mut [[u8; 4]; 32]) {
     const PARITY: [u8; 16] = [0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0];
-    let table = &KEY_TABLES.neighbour;
+    let table = &KEY_TABLES.neighbor;
     let wide = |v: &[[u8; 16]; 2]| {
         // SAFETY: 32 readable bytes.
         _mm512_castsi256_si512(unsafe { _mm256_loadu_si256(v.as_ptr().cast()) })
@@ -260,7 +260,7 @@ fn neighbour_codes(p: &Poses, pivots: u32, out: &mut [[u8; 4]; 32]) {
         let (oa, ob) = (lookup(ori, a), lookup(ori, b));
         let par_a = _mm_shuffle_epi8(parity, _mm_and_si128(a, lo));
         let pars = _mm_or_si128(_mm_add_epi8(par_a, par_a), _mm_shuffle_epi8(parity, pa));
-        // `neighbour_index`: (parities << 6 | axis << 4 | pa ^ pb) * 144 + 12 oa + ob.
+        // `neighbor_index`: (parities << 6 | axis << 4 | pa ^ pb) * 144 + 12 oa + ob.
         let high = _mm_or_si128(
             _mm_or_si128(_mm_slli_epi16::<6>(pars), _mm_slli_epi16::<4>(axis)),
             _mm_xor_si128(pa, pb),
@@ -419,13 +419,13 @@ mod tests {
             for mask in [pivots, u32::MAX, 0x8000_0001] {
                 let mut codes = [[0u8; 4]; 32];
                 // SAFETY: as above.
-                unsafe { neighbour_codes(&p, mask, &mut codes) };
+                unsafe { neighbor_codes(&p, mask, &mut codes) };
                 let mut m = mask;
                 let mut k = 0;
                 while m != 0 {
                     let i = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    assert_eq!(codes[k], p.neighbour_codes(i));
+                    assert_eq!(codes[k], p.neighbor_codes(i));
                     k += 1;
                 }
             }

@@ -17,7 +17,7 @@ pub enum Layer {
 
 /// How a cell twist is written: the direction it turns about and whether it is doubled.
 ///
-/// `dir` is the sum of one, two or three neighbouring cell normals; it names a face,
+/// `dir` is the sum of one, two or three neighboring cell normals; it names a face,
 /// edge or corner of the 3D cell, giving a 90°, 180° or 120° clockwise twist.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Direction {

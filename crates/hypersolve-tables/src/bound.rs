@@ -111,7 +111,7 @@ mod tests {
         let mut shells = vec![HashSet::from([Cube::SOLVED.representative()])];
         for d in 1..=radius {
             let mut next = HashSet::new();
-            // Classes include inverses, and the neighbours of X⁻¹ are not those of X.
+            // Classes include inverses, and the neighbors of X⁻¹ are not those of X.
             for c in shells[d - 1].iter().flat_map(|c| [*c, c.inverse()]) {
                 for m in Move::all() {
                     let k = c.apply(m).representative();

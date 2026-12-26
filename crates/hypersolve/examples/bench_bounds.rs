@@ -46,6 +46,7 @@ fn main() {
                     fast_threads: fast,
                     optimal_threads: optimal,
                     time_limit: Some(Duration::from_secs_f64(secs)),
+                    stop: None,
                 },
             );
             let upper = r.upper().map_or("-".to_owned(), |u| u.to_string());

@@ -9,7 +9,7 @@
 //! | 8 | format version (u32) |
 //! | 12 | kind (u32) |
 //! | 16 | name, 64 bytes, zero padded |
-//! | 80 | fingerprint (u64): move set and coordinate behaviour |
+//! | 80 | fingerprint (u64): move set and coordinate behavior |
 //! | 88 | 32 kind-specific parameters (u64 each) |
 //! | 344 | payload length (u64) |
 //! | 352 | payload xxh3 (u64) |

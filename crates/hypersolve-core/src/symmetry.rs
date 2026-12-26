@@ -324,7 +324,7 @@ mod x86;
 // frames are 16 pivots times the 24 axis permutations. Instead of computing all 768
 // images, [`Cube::representative`] ranks the 32 pivots (16 for the state, 16 for its
 // inverse) by invariants of how the pivot piece sits relative to its opposite piece
-// and its four neighbours, then orders the neighbours to fix the axis permutation.
+// and its four neighbors, then orders the neighbors to fix the axis permutation.
 // Only the images under the few frames that survive are computed. Every choice is
 // made from class invariants, so the minimum image is the same for every member of
 // the class.
@@ -333,15 +333,15 @@ mod x86;
 struct KeyTables {
     /// The 24 frames with pivot `h`.
     pivot: [[u16; 24]; 16],
-    /// For each frame with pivot `h`, `j` such that neighbour `h ^ (1 << i)` goes to
+    /// For each frame with pivot `h`, `j` such that neighbor `h ^ (1 << i)` goes to
     /// label `15 ^ (1 << j)`, packed two bits per `i`.
     slots: [u8; N_SYMMETRIES],
     /// The frame with pivot `h` and the given packed slots.
     by_slots: [[u16; 256]; 16],
     /// Pair codes of a piece and its opposite, by [`opposite_index`] (9 KB).
     opposite: Box<[u8]>,
-    /// Pair codes of a piece and a neighbour, by [`neighbour_index`] (36 KB).
-    neighbour: Box<[u8]>,
+    /// Pair codes of a piece and a neighbor, by [`neighbor_index`] (36 KB).
+    neighbor: Box<[u8]>,
 }
 
 /// The exact pair code: over the frames with pivot `a`, the smallest `(label, position,
@@ -367,7 +367,7 @@ fn pair_code_exact(a: u8, pa: u8, oa: u8, b: u8, pb: u8, ob: u8) -> u16 {
 
 // The pair codes depend on the pieces' homes and positions only through the parities
 // of `a` and `pa` and the difference `pa ^ pb` (checked by test). The label in the
-// code is constant (0 for the opposite piece, 7 for a neighbour), so a byte holds the
+// code is constant (0 for the opposite piece, 7 for a neighbor), so a byte holds the
 // rest.
 
 #[inline(always)]
@@ -381,9 +381,9 @@ fn opposite_index(a: u8, pa: u8, oa: u8, pb: u8, ob: u8) -> usize {
     (parities(a, pa) << 4 | usize::from(pa ^ pb)) * 144 + usize::from(oa) * 12 + usize::from(ob)
 }
 
-/// Index into [`KeyTables::neighbour`] for piece `a` and its neighbour `a ^ 1 << axis`.
+/// Index into [`KeyTables::neighbor`] for piece `a` and its neighbor `a ^ 1 << axis`.
 #[inline(always)]
-fn neighbour_index(a: u8, pa: u8, oa: u8, axis: usize, pb: u8, ob: u8) -> usize {
+fn neighbor_index(a: u8, pa: u8, oa: u8, axis: usize, pb: u8, ob: u8) -> usize {
     (parities(a, pa) << 6 | axis << 4 | usize::from(pa ^ pb)) * 144
         + usize::from(oa) * 12
         + usize::from(ob)
@@ -410,7 +410,7 @@ static KEY_TABLES: LazyLock<KeyTables> = LazyLock::new(|| {
     }
     // Three bytes of padding, for 32-bit gathers.
     let mut opposite = vec![0; 4 * 16 * 144 + 3];
-    let mut neighbour = vec![0; 4 * 4 * 16 * 144 + 3];
+    let mut neighbor = vec![0; 4 * 4 * 16 * 144 + 3];
     let byte = |code: u16, label: u16| {
         assert_eq!(code >> 8, label, "pair code label");
         code as u8
@@ -424,7 +424,7 @@ static KEY_TABLES: LazyLock<KeyTables> = LazyLock::new(|| {
                         opposite[opposite_index(a, pa, oa, pb, ob)] =
                             byte(pair_code_exact(a, pa, oa, a ^ 15, pb, ob), 0);
                         for axis in 0..4 {
-                            neighbour[neighbour_index(a, pa, oa, axis, pb, ob)] =
+                            neighbor[neighbor_index(a, pa, oa, axis, pb, ob)] =
                                 byte(pair_code_exact(a, pa, oa, a ^ 1 << axis, pb, ob), 7);
                         }
                     }
@@ -437,7 +437,7 @@ static KEY_TABLES: LazyLock<KeyTables> = LazyLock::new(|| {
         slots,
         by_slots,
         opposite: opposite.into_boxed_slice(),
-        neighbour: neighbour.into_boxed_slice(),
+        neighbor: neighbor.into_boxed_slice(),
     }
 });
 
@@ -470,14 +470,14 @@ impl Poses {
         pivots
     }
 
-    /// The codes of pivot `i` (`16 z + a`) and its four neighbours.
-    fn neighbour_codes(&self, i: usize) -> [u8; 4] {
+    /// The codes of pivot `i` (`16 z + a`) and its four neighbors.
+    fn neighbor_codes(&self, i: usize) -> [u8; 4] {
         let t = &*KEY_TABLES;
         let (p, o) = (&self.place[i >> 4], &self.ori[i >> 4]);
         let a = i & 15;
         std::array::from_fn(|axis| {
             let b = a ^ 1 << axis;
-            t.neighbour[neighbour_index(a as u8, p[a], o[a], axis, p[b], o[b])]
+            t.neighbor[neighbor_index(a as u8, p[a], o[a], axis, p[b], o[b])]
         })
     }
 }
@@ -506,7 +506,7 @@ impl Cube {
         let pivots = poses.best_opposites();
         self.finish_representative(
             pivots,
-            |_, i| poses.neighbour_codes(i),
+            |_, i| poses.neighbor_codes(i),
             |z, f| z.conjugate(Symmetry(f)).0.to_u128(),
         )
     }
@@ -527,17 +527,17 @@ impl Cube {
     }
 
     /// The rest of the selection, from the pivots whose opposite piece sits best
-    /// (bit `16 z + a`). `codes(k, i)` gives the neighbour codes of the `k`-th of
+    /// (bit `16 z + a`). `codes(k, i)` gives the neighbor codes of the `k`-th of
     /// those pivots, `i`; `image(z, f)` gives the image of `z` under frame `f`.
     #[inline(always)]
     fn finish_representative(
         &self,
         mut pivots: u32,
-        mut neighbour_codes: impl FnMut(usize, usize) -> [u8; 4],
+        mut neighbor_codes: impl FnMut(usize, usize) -> [u8; 4],
         mut image: impl FnMut(&Cube, u16) -> u128,
     ) -> Cube {
         let t = &*KEY_TABLES;
-        // Of the pivots, the ones whose sorted neighbour codes are smallest.
+        // Of the pivots, the ones whose sorted neighbor codes are smallest.
         let mut best = [u8::MAX; 4];
         let mut chosen = [(0u8, [0u8; 4]); 32];
         let mut n = 0;
@@ -545,7 +545,7 @@ impl Cube {
         while pivots != 0 {
             let i = pivots.trailing_zeros() as usize;
             pivots &= pivots - 1;
-            let codes = neighbour_codes(k, i);
+            let codes = neighbor_codes(k, i);
             k += 1;
             let sorted = sort4(codes);
             if sorted < best {
@@ -558,7 +558,7 @@ impl Cube {
             }
         }
 
-        // Frames sending the neighbours to labels in sorted order; the smallest image.
+        // Frames sending the neighbors to labels in sorted order; the smallest image.
         let distinct = best[0] < best[1] && best[1] < best[2] && best[2] < best[3];
         let mut inverse = None;
         let mut key = u128::MAX;
@@ -629,7 +629,7 @@ mod key_tests {
             let axis = rng.random_range(0..4);
             assert_eq!(
                 pair_code_exact(a, pa, oa, a ^ 1 << axis, pb, ob),
-                0x700 | u16::from(t.neighbour[neighbour_index(a, pa, oa, axis, pb, ob)]),
+                0x700 | u16::from(t.neighbor[neighbor_index(a, pa, oa, axis, pb, ob)]),
                 "{a} {pa} {oa} {axis} {pb} {ob}"
             );
         }

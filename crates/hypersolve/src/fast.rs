@@ -25,6 +25,7 @@ use hypersolve_tables::subgroup::{
 };
 use hypersolve_tables::table::{DepthTable, Mod3View, NibbleView};
 
+use crate::stop::Stop;
 use crate::tables::FastTables;
 
 /// When to stop searching.
@@ -44,6 +45,8 @@ pub struct FastOptions {
     /// exists within the solver's three-phase structure, the result has no
     /// solution (and `exhausted` once every structure is ruled out).
     pub max_length: Option<usize>,
+    /// Stops the search when set (the best solution so far is returned).
+    pub stop: Option<Stop>,
 }
 
 impl Default for FastOptions {
@@ -54,6 +57,7 @@ impl Default for FastOptions {
             time_limit: Some(Duration::from_secs(1)),
             target_length: None,
             max_length: None,
+            stop: None,
         }
     }
 }
@@ -81,6 +85,8 @@ struct Shared<'a> {
     deadline: Option<Instant>,
     /// Set by another solver to stop this one.
     external_stop: Option<&'a AtomicBool>,
+    /// Set by the caller ([`FastOptions::stop`]).
+    user_stop: Option<&'a AtomicBool>,
     target: u8,
     found: Mutex<Option<Vec<Move>>>,
     #[allow(clippy::type_complexity)]
@@ -289,6 +295,7 @@ impl<K: Kernel> Worker<'_, K> {
             if s.stop.load(Ordering::Relaxed)
                 || s.deadline.is_some_and(|d| Instant::now() >= d)
                 || s.external_stop.is_some_and(|x| x.load(Ordering::Relaxed))
+                || s.user_stop.is_some_and(|x| x.load(Ordering::Relaxed))
             {
                 self.stopped = true;
             }
@@ -390,7 +397,7 @@ impl<K: Kernel> Worker<'_, K> {
                 continue;
             }
             let child = self.k.apply(c, m);
-            let h2 = DepthTable::decode_neighbour(
+            let h2 = DepthTable::decode_neighbor(
                 h,
                 self.v.k4.get(K4Orientation.rank_with(self.k, &child)),
             );
@@ -823,6 +830,7 @@ impl FastSolver {
             stop: AtomicBool::new(false),
             deadline: options.time_limit.map(|d| start + d),
             external_stop,
+            user_stop: options.stop.as_ref().map(Stop::flag),
             target: options.target_length.map_or(0, |t| t.min(254) as u8),
             found: Mutex::new(None),
             on_solution: Mutex::new(on_solution),

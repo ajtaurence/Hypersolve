@@ -81,6 +81,39 @@ impl Oracle {
         frame
     }
 
+    /// The state reached by doing the twists that reach `self`, then those that reach
+    /// `next`. Twists move pieces by where they are, so the piece that `self` leaves
+    /// at position `p` then turns as `next` turns the piece starting at `p`.
+    pub fn then(&self, next: &Oracle) -> Oracle {
+        let mut out = *self;
+        for h in 0..N_POSITIONS as u8 {
+            let p = self.position_of(h);
+            out.pieces[h as usize] = next.pieces[p as usize].compose(self.pieces[h as usize]);
+        }
+        out
+    }
+
+    /// The state reached by the inverse of any sequence reaching `self`, so that
+    /// `self.then(&self.inverse())` is solved exactly.
+    pub fn inverse(&self) -> Oracle {
+        let mut out = *self;
+        for h in 0..N_POSITIONS as u8 {
+            out.pieces[self.position_of(h) as usize] = self.pieces[h as usize].inverse();
+        }
+        out
+    }
+
+    /// `self` seen through symmetry `s` (a rotation or reflection of 4-space): the
+    /// state reached by the sequence reaching `self` with each twist conjugated by `s`.
+    pub fn conjugate(&self, s: SignedPerm) -> Oracle {
+        let mut out = *self;
+        for h in 0..N_POSITIONS as u8 {
+            let image = position_index(s.apply(position_vector(h)));
+            out.pieces[image as usize] = s.compose(self.pieces[h as usize]).compose(s.inverse());
+        }
+        out
+    }
+
     /// Whether the puzzle is solved up to a whole-puzzle rotation.
     pub fn is_solved(&self) -> bool {
         self.pieces.iter().all(|&g| g == self.pieces[0])
@@ -109,5 +142,52 @@ impl Oracle {
                 .compose(position_frame(h).inverse());
         }
         o
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::Face;
+    use crate::twist::{Layer, cell_twists};
+
+    /// A deterministic jumble of twists of every cell and layer choice.
+    fn twists(n: usize, seed: usize) -> Vec<Twist> {
+        let mut all = Vec::new();
+        for f in Face::ALL {
+            for &(rot, _) in cell_twists(f) {
+                for layer in [Layer::This, Layer::Both] {
+                    all.push(Twist::new(f, rot, layer).unwrap());
+                }
+            }
+        }
+        (0..n)
+            .map(|i| all[(i * 37 + seed * 101 + 11) % all.len()])
+            .collect()
+    }
+
+    fn reach(ts: &[Twist]) -> Oracle {
+        let mut o = Oracle::SOLVED;
+        for &t in ts {
+            o.twist(t);
+        }
+        o
+    }
+
+    #[test]
+    fn then_inverse_and_conjugate_match_sequences() {
+        for seed in 0..20 {
+            let (a, b) = (twists(15, seed), twists(9, seed + 50));
+            let (x, y) = (reach(&a), reach(&b));
+            let ab: Vec<Twist> = a.iter().chain(&b).copied().collect();
+            assert_eq!(x.then(&y), reach(&ab));
+            let inv: Vec<Twist> = a.iter().rev().map(Twist::inverse).collect();
+            assert_eq!(x.inverse(), reach(&inv));
+            assert_eq!(x.then(&x.inverse()), Oracle::SOLVED);
+            for &s in SignedPerm::all().iter().step_by(7) {
+                let conj: Vec<Twist> = a.iter().map(|t| t.conjugated(s)).collect();
+                assert_eq!(x.conjugate(s), reach(&conj), "{s:?}");
+            }
+        }
     }
 }

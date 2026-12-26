@@ -137,9 +137,9 @@ fn parallel_chunks(n: usize, f: impl Fn(std::ops::Range<usize>) + Sync) {
     });
 }
 
-/// The classes adjacent to `rep`'s class: neighbours of the representative and of
-/// its inverse (the neighbours of `X⁻¹` are not those of `X`).
-fn neighbours(rep: &Cube, moves: &[Move], mut f: impl FnMut(Cube)) {
+/// The classes adjacent to `rep`'s class: neighbors of the representative and of
+/// its inverse (the neighbors of `X⁻¹` are not those of `X`).
+fn neighbors(rep: &Cube, moves: &[Move], mut f: impl FnMut(Cube)) {
     for c in [*rep, rep.inverse()] {
         for &m in moves {
             f(c.apply(m).representative());
@@ -162,7 +162,7 @@ impl ClassBall {
                 let mut out = Vec::new();
                 for &x in &frontier[r] {
                     let c = Cube::from_bytes(x.to_le_bytes()).unwrap();
-                    neighbours(&c, &moves, |n| out.push(n.to_u128()));
+                    neighbors(&c, &moves, |n| out.push(n.to_u128()));
                 }
                 parts.lock().unwrap().push(out);
             });
@@ -202,7 +202,7 @@ impl ClassBall {
                 let mut n = 0;
                 for &x in &last[r] {
                     let c = Cube::from_bytes(x.to_le_bytes()).unwrap();
-                    neighbours(&c, &moves, |c| {
+                    neighbors(&c, &moves, |c| {
                         n += usize::from(builder.insert(key(c.to_u128()), radius));
                     });
                 }
@@ -437,7 +437,7 @@ mod tests {
         let exact = ExactBall::build(&all, 3);
         let ball = ClassBall::build(3);
         assert_eq!(ball.layers(), [1, 4, 39, 850]);
-        // Every state of the exact ball has its distance; their neighbours outside
+        // Every state of the exact ball has its distance; their neighbors outside
         // the exact ball are outside this one too (barring a tag collision).
         let mut c = Cube::SOLVED;
         let mut x = 7u64;

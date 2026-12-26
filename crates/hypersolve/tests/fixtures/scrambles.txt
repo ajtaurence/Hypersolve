@@ -1,0 +1,9 @@
+# Scrambles that must keep verifying: `seed index moves`, moves in standard notation.
+# The seed and index pin the derivation (scramble::target); the moves pin verify and
+# the notation. Generated with `cargo run --release --example scramble -- SEED...`.
+# Never edit an existing line: published seeds depend on it.
+00 688633713192315888325273869 IL FRI UFO FDLO RUFO FU2 UBLO RU2 FURO RUI UB RO2 FULI UR2 IUL RB FD IF2 FURO RF2
+0123456789abcdef0123456789abcdef 2418273962738455043403117722 UR2 IDFR RU2 UF FULI IFL UBRO FR IUL URI FR IU2 UF2 RB FRI IF2 RF UF2 FURO
+ffffffffffffffffffffffffffffffff 3328244635738149003334353680 UR RU FR2 IR2 UFO IL UO2 FUO RDBI UF2 FUO IUF FR2 ID UBLI FI RDFO IDBL FU2 UFRI
+6879706572736f6c7665 1400149871099259676091108994 UF2 RDBI IFL FDRI URO IB RO UFL IFR FRO UFO FO2 IFR RFI UFLI RU2 FU2 RD UO RU
+c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00 3102434222547490550704310302 IF FRO RUB IUF FD RFO FI IUFR UF2 RI UFR FI RUF UFL IUFR UO2 RO IUL UO2

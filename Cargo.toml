@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/hypersolve-core", "crates/hypersolve-tables", "crates/hypersolve"]
+members = [
+    "crates/hypersolve-core",
+    "crates/hypersolve-tables",
+    "crates/hypersolve",
+    "crates/hypersolve-app",
+]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +18,7 @@ repository = "https://github.com/ajtaurence/Hypersolve"
 [workspace.dependencies]
 hypersolve-core = { path = "crates/hypersolve-core" }
 hypersolve-tables = { path = "crates/hypersolve-tables" }
+hypersolve = { path = "crates/hypersolve" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

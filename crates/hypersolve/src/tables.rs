@@ -44,7 +44,7 @@ impl FastTables {
         let ki_o_it = store.depth_table("ki-o-it", &KiOPermITwist, &ki, Encoding::Nibble, o())?;
         let mut t = FastTables {
             k4: store.depth_table("k4", &K4Orientation, &all, Encoding::Mod3, o())?,
-            h1_ki_descent: store.descent_table("h1-ki", &HiKiQuotient, &h1, &h1_ki)?,
+            h1_ki_descent: store.descent_table("h1-ki", &HiKiQuotient, &h1, &h1_ki, o())?,
             h1_ki,
             ki_perm: store.depth_table("ki-perm", &KiPermutation, &ki, Encoding::Nibble, o())?,
             ki_i: store.depth_table("ki-i", &KiIPieces, &ki, Encoding::Nibble, o())?,

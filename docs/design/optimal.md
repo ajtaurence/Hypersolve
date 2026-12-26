@@ -19,7 +19,7 @@ equals a shorter or lexicographically smaller sequence.
 
   K4 is stored as a 2-bit *window* (`Encoding::Window { base: 5 }`): ≤ 5, 6, 7 or 8.
   That is all this search needs (leaves test ≤ 6, inner nodes prune at 8), and unlike
-  a Mod3 table it can be read without knowing a neighbour's distance, which the
+  a Mod3 table it can be read without knowing a neighbor's distance, which the
   symmetry views below need. The other two tables are checked at inner nodes after
   K4.
 - **Symmetry views.** A leaf's conjugates, and its inverse's, have the same
@@ -41,7 +41,7 @@ equals a shorter or lexicographically smaller sequence.
     `ExactBall` still provides and the tests use as an independent oracle.
 - **n-shortest.** Iteration `d` enumerates every sequence of exactly `d` moves that
   solves the state and that the sequence filter allows, including tails that aren't
-  geodesic, by stepping to any neighbour whose ball distance is less than the moves
+  geodesic, by stepping to any neighbor whose ball distance is less than the moves
   left. Solutions that differ only by short relations (commuting moves, and other
   equal windows of up to three moves) appear once. Results come in order
   of length, and the search stops after `max_solutions`.
@@ -82,7 +82,7 @@ Throughput steps with the exact ball (random states, 10 s, 16 threads):
 |---|---|
 | first version (one child at a time) | 7.9e7 |
 | batched children, prefetched K4 and ball probes, K4 in huge pages, ball at 71% load | 1.2e8 |
-| division-free `decode_neighbour` (its `rem_euclid` was 40% of the time) | **1.46e8** |
+| division-free `decode_neighbor` (its `rem_euclid` was 40% of the time) | **1.46e8** |
 
 With the exact ball the remaining cost was mostly the K4 lookup itself (25%). It is
 a probe into a 256 MB distance table, not a move table: children are computed
@@ -133,7 +133,7 @@ Measured on random states (`research/e11-perf`, `views`, `views2`):
 
 Plain conjugates level off at the four choices of W; inverted views keep helping.
 Inverted views can't be read from a Mod3 table, whose values need the exact
-distance of a neighbour: `(Pm)⁻¹ = m⁻¹P⁻¹` is a neighbour of `P⁻¹` on the wrong
+distance of a neighbor: `(Pm)⁻¹ = m⁻¹P⁻¹` is a neighbor of `P⁻¹` on the wrong
 side. Hence the Window encoding, which is the same size. Conjugation goes through a
 batched AVX-512 VBMI call (`Cube::images`), since the kernel tier lacks VBMI and a
 single conjugation can't inline into the search; inverses come from the parent's

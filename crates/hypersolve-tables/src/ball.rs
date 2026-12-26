@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(ball.get(&Cube::SOLVED), Some(0));
         let mut c = Cube::SOLVED;
         // A random walk: the ball's distance never exceeds the walk length, and
-        // neighbours differ by at most one.
+        // neighbors differ by at most one.
         for (i, m) in all.iter().cycle().step_by(37).take(6).enumerate() {
             let next = c.apply(*m);
             match (ball.get(&c), ball.get(&next)) {

@@ -32,15 +32,15 @@ of the class ball (`tables.md`, `optimal.md`).
   position, orientation)` of `b` over the 24 images with pivot `a`. It is a class
   invariant of the pair. It depends only on the parities of `a` and of its position,
   on the difference of the two positions and on the two orientations (tested). So it
-  is tabulated for `b` opposite `a` (9 KB) and for `b` a neighbour of `a` (36 KB),
+  is tabulated for `b` opposite `a` (9 KB) and for `b` a neighbor of `a` (36 KB),
   one byte a code.
   - The first attempt left out the parities and failed: position frames are
     translations composed with a swap of x and y for odd positions.
 - **Selection.**
   1. Keep the pivots whose opposite code is smallest (about 4.7 of 32).
-  2. Of those, keep the ones whose sorted four neighbour codes are smallest (about
+  2. Of those, keep the ones whose sorted four neighbor codes are smallest (about
      1.1).
-  3. Take the axis permutations that send the neighbours to labels in sorted code
+  3. Take the axis permutations that send the neighbors to labels in sorted code
      order. When the four codes are distinct there is exactly one, from a table.
   4. Conjugate by those frames and keep the smallest image (about 1.4 conjugations).
 - **Why it is canonical.** Every step chooses frames from class invariants, so the
@@ -61,7 +61,7 @@ same representative, so ball files stay valid. Tests compare it with
 - **Stage 1.** All 32 opposite-pair indices are computed in 16-bit lanes, then a
   vector minimum and compare give the pivot mask.
 - **Stage 2.** The surviving pivots are compressed into a list, and their 4
-  neighbours' indices are computed with `vpermb` lookups into the 32-byte
+  neighbors' indices are computed with `vpermb` lookups into the 32-byte
   pose arrays.
 - **Table reads.** In both stages, indices are computed in vector registers but the
   bytes are read with scalar loads. 16-lane `vpgatherdd` cost about 40% of the key

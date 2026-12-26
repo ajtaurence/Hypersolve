@@ -12,6 +12,7 @@ what hardware, and the decision it led to.
 | [kernels.md](kernels.md) | Kernel layout, dispatch, E1 move-application results (M3) | implemented |
 | [tables.md](tables.md) | Coordinates, BFS tables, fuse filters, file format, bounds (M4) | implemented |
 | [fast-solver.md](fast-solver.md) | E2 phase decompositions, the three-phase fast solver, E11 redundant sequences (M5) | implemented |
+| [app.md](app.md) | The desktop app: values, the node graph, node catalog, inspector (M8) | design |
 | [optimal.md](optimal.md) | Optimal and n-shortest solver, bounds from both ends, E8 reach, E9 class ball, E10 thread split, E11 symmetry views and redundant sequences (M6) | implemented |
 
 Planned experiments:

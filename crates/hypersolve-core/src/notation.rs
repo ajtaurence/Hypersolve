@@ -1,13 +1,20 @@
 //! Twist notation: hypercubing.xyz standard notation and MC4D log notation.
 //!
-//! Standard notation is `[{layers}]` + cell + 1–3 neighbouring cells + `[2]` + `[']`,
+//! Standard notation is `[{layers}]` + cell + 1–3 neighboring cells + `[2]` + `[']`,
 //! e.g. `RU`, `{2}RU'`, `{1-2}IF2`, `RUFO`. MC4D notation is `sticker,amount,mask`.
+//!
+//! Whole-puzzle rotations are written as rotations in a plane: `xy` turns the
+//! positive x side (R) to the positive y side (U), `xy2` is the half turn, and `yx`
+//! is the inverse of `xy`. A rotation that isn't in one plane (such as a third turn
+//! about a corner) is written as two, e.g. `xy zx`. The cell form (`{1-2}RU`) is
+//! still accepted as input.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-use crate::geometry::{Axis, Face, Vec4, cell_rotation};
+use crate::geometry::{Axis, Face, SignedPerm, Vec4, cell_rotation};
 use crate::twist::{Direction, Layer, PRINT_ORDER, Twist};
 
 /// A twist notation.
@@ -116,7 +123,105 @@ fn direction_faces(dir: Vec4) -> impl Iterator<Item = Face> {
         .map(move |a| Face::from_axis(Axis::ALL[a], dir[a] > 0))
 }
 
+/// The axis letters of plane rotations.
+const AXIS_LETTERS: [char; 4] = ['x', 'y', 'z', 'w'];
+
+/// The rotation turning +`a` to +`b` (a quarter turn), or both to their negatives.
+fn plane_rotation(a: usize, b: usize, half: bool) -> SignedPerm {
+    let mut perm = [0, 1, 2, 3];
+    let neg = if half {
+        (1 << a) | (1 << b)
+    } else {
+        perm[a] = b as u8;
+        perm[b] = a as u8;
+        1 << b
+    };
+    SignedPerm::new(perm, neg).expect("a permutation")
+}
+
+/// Every plane rotation by name: quarter turns `ab` (both orders), then half turns
+/// `ab2`.
+fn plane_rotations() -> Vec<(String, SignedPerm)> {
+    let mut out = Vec::new();
+    for half in [false, true] {
+        for (a, &la) in AXIS_LETTERS.iter().enumerate() {
+            for (b, &lb) in AXIS_LETTERS.iter().enumerate() {
+                if a == b || (half && b < a) {
+                    continue;
+                }
+                let mut name: String = [la, lb].into_iter().collect();
+                if half {
+                    name.push('2');
+                }
+                out.push((name, plane_rotation(a, b, half)));
+            }
+        }
+    }
+    out
+}
+
+/// How a whole-puzzle rotation is written: as few plane rotations as make it
+/// (one if it is in a plane), the first such in [`plane_rotations`] order. Any of
+/// the 192 rotations can be written; one that fixes a cell takes at most two.
+pub fn format_rotation(r: SignedPerm) -> String {
+    static NAMES: LazyLock<HashMap<SignedPerm, String>> = LazyLock::new(|| {
+        let planes = plane_rotations();
+        let mut names = HashMap::from([(SignedPerm::IDENTITY, String::new())]);
+        let mut frontier = vec![SignedPerm::IDENTITY];
+        // Breadth first, so each rotation gets a shortest spelling.
+        while !frontier.is_empty() {
+            let mut next = Vec::new();
+            for r in frontier {
+                for (name, p) in &planes {
+                    let q = p.compose(r);
+                    if !names.contains_key(&q) {
+                        let prefix = &names[&r];
+                        let spelled = if prefix.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{prefix} {name}")
+                        };
+                        names.insert(q, spelled);
+                        next.push(q);
+                    }
+                }
+            }
+            frontier = next;
+        }
+        names
+    });
+    NAMES.get(&r).cloned().unwrap_or_default()
+}
+
+/// A plane rotation token (`xy`, `zw2`, `yx'`), if `s` is one.
+fn parse_plane_rotation(s: &str) -> Option<Result<Twist, ParseTwistError>> {
+    let mut chars = s.chars();
+    let axis = |c: Option<char>| c.and_then(|c| AXIS_LETTERS.iter().position(|&l| l == c));
+    let (a, b) = (axis(chars.next())?, axis(chars.next())?);
+    let rest: String = chars.collect();
+    let (half, inverse) = match rest.as_str() {
+        "" => (false, false),
+        "'" => (false, true),
+        "2" | "2'" => (true, false),
+        _ => return Some(Err(ParseTwistError::UnexpectedSuffix(s.into()))),
+    };
+    if a == b {
+        return Some(Err(ParseTwistError::InvalidDirection(s.into())));
+    }
+    let r = plane_rotation(a, b, half);
+    let r = if inverse { r.inverse() } else { r };
+    // Stored as a both-layer twist of a cell on an axis the rotation leaves alone.
+    let fixed = (0..4)
+        .find(|&i| i != a && i != b)
+        .expect("two axes are fixed");
+    let face = Face::from_axis(Axis::ALL[fixed], true);
+    Some(Twist::new(face, r, Layer::Both).ok_or_else(|| ParseTwistError::DoesNothing(s.into())))
+}
+
 fn format_standard(t: &Twist) -> String {
+    if t.is_rotation() {
+        return format_rotation(t.rotation());
+    }
     let mut s = String::new();
     if t.layer() == Layer::Both {
         s.push_str("{1-2}");
@@ -131,6 +236,9 @@ fn format_standard(t: &Twist) -> String {
 }
 
 fn parse_standard(s: &str) -> Result<Twist, ParseTwistError> {
+    if let Some(r) = parse_plane_rotation(s) {
+        return r;
+    }
     let err_layers = || ParseTwistError::InvalidLayers(s.into());
     let (layer, rest) = match s.strip_prefix('{') {
         Some(rest) => {
@@ -200,7 +308,7 @@ fn mc4d_slots() -> &'static [Option<(Face, Vec4)>] {
                 }
             }
         }
-        // Corners, then edges, then centres, then the core.
+        // Corners, then edges, then centers, then the core.
         coords.sort_by_key(|c| std::cmp::Reverse(c.iter().map(|x| x * x).sum::<i8>()));
         ORDER
             .into_iter()
@@ -288,7 +396,9 @@ mod tests {
         assert_eq!(t("IR").to_string(), "IR");
         assert_eq!(t("{2}IR").to_string(), "OL");
         assert_eq!(t("RF").to_string(), "RF");
-        assert_eq!(t("{1-2}RF").to_string(), "{1-2}RF");
+        // Whole-puzzle rotations, as plane rotations: R about F fixes x and z.
+        assert_eq!(t("{1-2}RF").to_string(), "yw");
+        assert_eq!(t("{1-2}RF2").to_string(), "yw2");
         assert_eq!(t("RUFO").to_string(), "RUFO");
         assert_eq!(t("BURI").to_string(), "BURI");
         assert_eq!(t("RU2").to_string(), "RU2");
@@ -332,7 +442,46 @@ mod tests {
     #[test]
     fn standard_round_trips() {
         for tw in all_twists() {
-            assert_eq!(t(&tw.to_string()), tw);
+            let text = tw.to_string();
+            if tw.is_rotation() && text.contains(' ') {
+                // Two plane rotations making the one rotation.
+                let parts = parse_sequence(&text).unwrap();
+                let total = parts[1].rotation().compose(parts[0].rotation());
+                assert_eq!(total, tw.rotation(), "{text}");
+            } else {
+                assert_eq!(t(&text), tw, "{text}");
+            }
+        }
+    }
+
+    /// `ab` turns +a to +b, so `xy` takes the R cell to U; `ba` and `ab'` undo it.
+    #[test]
+    fn plane_rotations_follow_hypercubing_xyz() {
+        let xy = t("xy").rotation();
+        assert_eq!(xy.apply(Face::R.vector()), Face::U.vector());
+        assert_eq!(xy.apply(Face::U.vector()), Face::L.vector());
+        assert_eq!(xy.apply(Face::O.vector()), Face::O.vector());
+        assert_eq!(t("yx"), t("xy").inverse());
+        assert_eq!(t("xy'"), t("yx"));
+        assert_eq!(t("yw").rotation().apply(Face::U.vector()), Face::O.vector());
+        assert_eq!(
+            t("xw2").rotation().apply(Face::O.vector()),
+            Face::I.vector()
+        );
+        assert_eq!(t("xw2"), t("wx2"));
+        // Every rotation has a name of at most two plane rotations, and only single
+        // plane rotations get one token.
+        let rotations: std::collections::HashSet<Twist> = all_twists()
+            .into_iter()
+            .filter(Twist::is_rotation)
+            .collect();
+        let single = rotations
+            .iter()
+            .filter(|r| !r.to_string().contains(' '))
+            .count();
+        assert_eq!(single, 12 + 6);
+        for bad in ["xx", "xy3", "xyz", "x"] {
+            assert!(bad.parse::<Twist>().is_err(), "{bad} should not parse");
         }
     }
 

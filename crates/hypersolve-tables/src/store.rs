@@ -64,12 +64,14 @@ impl TableStore {
     ) -> Result<DepthTable, FileError> {
         let fp = fingerprint(coord, moves);
         let path = self.path(name, fp, encoding);
+        options.report(name, false);
         match DepthTable::load(&path, name, fp, self.verify) {
             Ok(t) if t.encoding() == encoding => return Ok(t),
             Ok(_) => {}
             Err(FileError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {} // stale or corrupt: rebuild below
         }
+        options.report(name, true);
         let table = build(coord, moves, encoding, options);
         table.save(&path, name, fp)?;
         Ok(table)
@@ -85,12 +87,16 @@ impl TableStore {
         coord: &C,
         moves: &[Move],
         depth: &DepthTable,
+        options: BuildOptions<'_>,
     ) -> Result<DescentTable, FileError> {
         let fp = fingerprint(coord, moves);
+        let file = format!("{name}-descent");
+        options.report(&file, false);
         let path = self.dir.join(format!("{name}-{fp:016x}-descent.hstab"));
         if let Ok(t) = DescentTable::load(&path, name, fp, self.verify) {
             return Ok(t);
         }
+        options.report(&file, true);
         let table = DescentTable::build(coord, moves, depth);
         table.save(&path, name, fp)?;
         Ok(table)
@@ -103,13 +109,17 @@ impl TableStore {
         name: &str,
         moves: &[Move],
         radius: u8,
+        options: BuildOptions<'_>,
     ) -> Result<ExactBall, FileError> {
+        let file = format!("{name}-r{radius}-ball");
+        options.report(&file, false);
         let path = self.dir.join(format!("{name}-r{radius}-ball.hstab"));
         if let Ok(b) = ExactBall::load(&path, name, moves, self.verify)
             && b.radius() == radius
         {
             return Ok(b);
         }
+        options.report(&file, true);
         let ball = ExactBall::build(moves, radius);
         ball.save(&path, name, moves)?;
         Ok(ball)
@@ -117,13 +127,21 @@ impl TableStore {
 
     /// The symmetry-reduced ball of `radius` under all 92 moves: loaded if a valid
     /// file exists, otherwise built and saved.
-    pub fn class_ball(&self, name: &str, radius: u8) -> Result<ClassBall, FileError> {
+    pub fn class_ball(
+        &self,
+        name: &str,
+        radius: u8,
+        options: BuildOptions<'_>,
+    ) -> Result<ClassBall, FileError> {
+        let file = format!("{name}-r{radius}-classes");
+        options.report(&file, false);
         let path = self.dir.join(format!("{name}-r{radius}-classes.hstab"));
         if let Ok(b) = ClassBall::load(&path, name, self.verify)
             && b.radius() == radius
         {
             return Ok(b);
         }
+        options.report(&file, true);
         let ball = ClassBall::build(radius);
         ball.save(&path, name)?;
         Ok(ball)
@@ -146,24 +164,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hstab-store-test-{}", std::process::id()));
         let store = TableStore::new(&dir);
         let moves: Vec<Move> = Move::all().collect();
-        let built = store
-            .depth_table(
-                "io",
-                &IoSeparation,
-                &moves,
-                Encoding::Nibble,
-                BuildOptions::default(),
-            )
-            .unwrap();
-        let loaded = store
-            .depth_table(
-                "io",
-                &IoSeparation,
-                &moves,
-                Encoding::Nibble,
-                BuildOptions::default(),
-            )
-            .unwrap();
+        let events = std::sync::Mutex::new(Vec::new());
+        let on_table = |e: crate::table::TableEvent<'_>| {
+            events.lock().unwrap().push((e.name.to_owned(), e.building));
+        };
+        let options = BuildOptions {
+            on_table: Some(&on_table),
+            ..BuildOptions::default()
+        };
+        let io = |options| {
+            store
+                .depth_table("io", &IoSeparation, &moves, Encoding::Nibble, options)
+                .unwrap()
+        };
+        let built = io(options);
+        let loaded = io(options);
+        assert_eq!(
+            *events.lock().unwrap(),
+            [("io", false), ("io", true), ("io", false)].map(|(n, b)| (n.to_owned(), b))
+        );
         assert_eq!(built.words(), loaded.words());
         assert_eq!(built.layers(), loaded.layers());
 

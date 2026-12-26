@@ -7,12 +7,12 @@
 //! - [`Encoding::Nibble`]: 4 bits per entry, the exact distance (up to 14).
 //! - [`Encoding::Window`]: 2 bits per entry, the distance clamped to a window of
 //!   four values. Lookups need no context (unlike Mod3), which suits states that are
-//!   not neighbours of anything already looked up, such as other symmetry views.
+//!   not neighbors of anything already looked up, such as other symmetry views.
 //!
 //! Construction alternates two strategies per layer: *push* (expand the explicit
 //! frontier, setting children with atomic AND) while the frontier is small, then
 //! *pull* (each thread scans its own block of unvisited entries and checks whether any
-//! neighbour is in the current layer), which needs no frontier list and no atomics on
+//! neighbor is in the current layer), which needs no frontier list and no atomics on
 //! writes. Pull relies on the move set being closed under inverses.
 
 use std::sync::Arc;
@@ -347,23 +347,23 @@ impl DepthTable {
                 .iter()
                 .map(|&m| coord.rank(&rep.apply(m)))
                 .find(|&j| self.get(j) == want)
-                .expect("every reached entry but solved has a neighbour one step closer");
+                .expect("every reached entry but solved has a neighbor one step closer");
             v = want;
             depth += 1;
         }
         Some(depth)
     }
 
-    /// Decodes a [`Encoding::Mod3`] value of a neighbour of an entry at exact distance
-    /// `parent`: the neighbour is at `parent - 1`, `parent` or `parent + 1`.
+    /// Decodes a [`Encoding::Mod3`] value of a neighbor of an entry at exact distance
+    /// `parent`: the neighbor is at `parent - 1`, `parent` or `parent + 1`.
     ///
     /// Branch- and division-free: a 16-entry table indexed by `parent mod 3` and
     /// `value` (the `rem_euclid` form compiled to divisions and was 40% of the optimal
     /// solver's time).
     #[inline(always)]
-    pub fn decode_neighbour(parent: u8, value: u8) -> u8 {
+    pub fn decode_neighbor(parent: u8, value: u8) -> u8 {
         // Entry (p, v): the change in distance, as a wrapping u8, when the parent's
-        // distance is p mod 3 and the neighbour's stored value is v.
+        // distance is p mod 3 and the neighbor's stored value is v.
         const DELTA: [u8; 16] = {
             let mut t = [0u8; 16];
             let mut p = 0;
@@ -582,6 +582,25 @@ pub struct BuildOptions<'a> {
     pub threads: usize,
     /// Called after each layer with (distance, entries at that distance).
     pub progress: Option<&'a (dyn Fn(u8, u64) + Sync)>,
+    /// Called by [`TableStore`](crate::store::TableStore) as it starts on each table.
+    pub on_table: Option<&'a (dyn Fn(TableEvent<'_>) + Sync)>,
+}
+
+/// A [`TableStore`](crate::store::TableStore) starting on a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableEvent<'a> {
+    /// The file name of the table.
+    pub name: &'a str,
+    /// Built because no valid file was found (it is then saved), rather than loaded.
+    pub building: bool,
+}
+
+impl BuildOptions<'_> {
+    pub(crate) fn report(&self, name: &str, building: bool) {
+        if let Some(f) = self.on_table {
+            f(TableEvent { name, building });
+        }
+    }
 }
 
 impl std::fmt::Debug for BuildOptions<'_> {
@@ -597,6 +616,7 @@ impl Default for BuildOptions<'_> {
         BuildOptions {
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             progress: None,
+            on_table: None,
         }
     }
 }
@@ -711,7 +731,7 @@ fn build_with<C: Coordinate, K: Kernel>(
         let layer = layers[depth as usize];
         let unreached = size - reached;
 
-        // Push expands every entry of the layer; pull checks neighbours of every
+        // Push expands every entry of the layer; pull checks neighbors of every
         // unreached entry until one is in the layer (about size/layer tries each).
         let m = moves.len() as f64;
         let push_cost = layer as f64 * m;
@@ -748,7 +768,7 @@ fn build_with<C: Coordinate, K: Kernel>(
 enum Source<'a> {
     List(&'a [u64]),
     /// Every entry whose value is `current`. With [`Encoding::Mod3`] this includes
-    /// entries three layers back, whose neighbours are all reached; expanding them is
+    /// entries three layers back, whose neighbors are all reached; expanding them is
     /// wasted but harmless.
     Scan {
         current: u8,
@@ -983,7 +1003,7 @@ mod tests {
             Encoding::Nibble,
             BuildOptions {
                 threads: 1,
-                progress: None,
+                ..BuildOptions::default()
             },
         );
         let many = build(
@@ -996,10 +1016,10 @@ mod tests {
     }
 
     #[test]
-    fn decode_neighbour() {
+    fn decode_neighbor() {
         for parent in 1..20u8 {
             for d in [parent - 1, parent, parent + 1] {
-                assert_eq!(DepthTable::decode_neighbour(parent, d % 3), d);
+                assert_eq!(DepthTable::decode_neighbor(parent, d % 3), d);
             }
         }
     }

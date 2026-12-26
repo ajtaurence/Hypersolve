@@ -66,6 +66,7 @@ fn main() {
         time_limit: Some(Duration::from_secs_f64(secs)),
         target_length: None,
         max_length: None,
+        stop: None,
     };
     let mut hist = [0u32; 64];
     let mut first_hist = [0u32; 64];

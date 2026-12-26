@@ -9,7 +9,7 @@ positive. Position 0 is RUFI, position 15 is LDBO (the reference piece). Faces:
 R/L = ±X, U/D = ±Y, F/B = ±Z, O/I = ±W.
 
 ## Twists
-A twist of the cell with normal `n` about direction `d` (sum of 1–3 neighbouring
+A twist of the cell with normal `n` about direction `d` (sum of 1–3 neighboring
 normals) is the clockwise 90°/180°/120° rotation about `d`, where clockwise is
 taken in the cell's 3-space oriented so `(b1, b2, b3)` is right-handed when
 `det(b1, b2, b3, n) = -1`. This reproduces the previous implementation's

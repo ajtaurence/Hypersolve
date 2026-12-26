@@ -29,6 +29,8 @@ use hypersolve_tables::store::TableStore;
 use hypersolve_tables::subgroup::HiKiQuotient;
 use hypersolve_tables::table::{BuildOptions, DepthTable, Encoding, NibbleView, WindowView};
 
+use crate::stop::Stop;
+
 /// Radius of the class ball (116.5M classes, 522 MB; built in about 15 s).
 pub const BALL_RADIUS: u8 = 6;
 
@@ -61,7 +63,7 @@ impl OptimalTables {
             )?,
             h1_ki: store.depth_table("h1-ki-92", &HiKiQuotient, &all, Encoding::Nibble, o())?,
             c3: store.depth_table("c3-92", &C3Orientation, &all, Encoding::Nibble, o())?,
-            ball: store.class_ball("stm", BALL_RADIUS)?,
+            ball: store.class_ball("stm", BALL_RADIUS, o())?,
         };
         // Every table is probed at random; huge pages avoid a TLB miss per probe.
         t.k4.make_resident();
@@ -105,6 +107,8 @@ pub struct OptimalOptions {
     /// Do not search for solutions longer than this.
     pub max_length: Option<usize>,
     pub time_limit: Option<Duration>,
+    /// Stops the search when set, as if out of time.
+    pub stop: Option<Stop>,
 }
 
 impl Default for OptimalOptions {
@@ -114,6 +118,7 @@ impl Default for OptimalOptions {
             max_solutions: 1,
             max_length: None,
             time_limit: None,
+            stop: None,
         }
     }
 }
@@ -176,6 +181,8 @@ struct Shared<'a> {
     deadline: Option<Instant>,
     /// Set by another solver to stop this one.
     external_stop: Option<&'a AtomicBool>,
+    /// Set by the caller ([`OptimalOptions::stop`]).
+    user_stop: Option<&'a AtomicBool>,
     wanted: usize,
     found: Mutex<Vec<Vec<Move>>>,
     #[allow(clippy::type_complexity)]
@@ -231,6 +238,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
             let s = self.shared;
             if s.deadline.is_some_and(|d| Instant::now() >= d)
                 || s.external_stop.is_some_and(|x| x.load(Ordering::Relaxed))
+                || s.user_stop.is_some_and(|x| x.load(Ordering::Relaxed))
             {
                 s.timed_out.store(true, Ordering::Relaxed);
                 s.stop.store(true, Ordering::Relaxed);
@@ -547,6 +555,27 @@ impl OptimalSolver {
         self.run(cube, options, on_solution, &mut |_| false, None)
     }
 
+    /// Like [`OptimalSolver::solve_with`], also calling `on_depth(d)` before searching
+    /// depth `d`: `d` is then a proven lower bound, so a caller can show progress.
+    pub fn solve_with_progress(
+        &self,
+        cube: &Cube,
+        options: &OptimalOptions,
+        on_solution: &mut (dyn FnMut(&[Move]) + Send),
+        on_depth: &mut dyn FnMut(usize),
+    ) -> OptimalResult {
+        self.run(
+            cube,
+            options,
+            on_solution,
+            &mut |d| {
+                on_depth(d);
+                false
+            },
+            None,
+        )
+    }
+
     /// [`OptimalSolver::solve_with`], also stopping when `stop` is set or when
     /// `on_lower` returns true. `on_lower(d)` is called before searching depth `d`:
     /// `d` is then a proven lower bound.
@@ -564,6 +593,7 @@ impl OptimalSolver {
             timed_out: AtomicBool::new(false),
             deadline: options.time_limit.map(|d| start + d),
             external_stop,
+            user_stop: options.stop.as_ref().map(Stop::flag),
             wanted: options.max_solutions.max(1),
             found: Mutex::new(Vec::new()),
             on_solution: Mutex::new(on_solution),

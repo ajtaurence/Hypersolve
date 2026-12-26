@@ -69,7 +69,9 @@ fn scramble(rng: &mut impl Rng, n: usize) -> Cube {
 fn optimal_lengths_match_brute_force() {
     let s = solver();
     let all: Vec<Move> = Move::all().collect();
-    let exact = TableStore::default().exact_ball("stm", &all, 4).unwrap();
+    let exact = TableStore::default()
+        .exact_ball("stm", &all, 4, BuildOptions::default())
+        .unwrap();
     let options = OptimalOptions::default();
     let r = s.solve(&Cube::SOLVED, &options);
     assert_eq!(r.solutions, vec![Vec::<Move>::new()]);

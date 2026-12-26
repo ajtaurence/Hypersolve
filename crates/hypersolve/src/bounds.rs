@@ -27,6 +27,7 @@ use hypersolve_tables::table::BuildOptions;
 
 use crate::fast::{FastOptions, FastSolver};
 use crate::optimal::{OptimalOptions, OptimalSolver, OptimalTables};
+use crate::stop::Stop;
 use crate::tables::FastTables;
 
 /// How to run a bounds search.
@@ -39,6 +40,8 @@ pub struct BoundsOptions {
     /// Stop after this long; `None` to run until the bounds meet (which, for a
     /// random state, is never).
     pub time_limit: Option<Duration>,
+    /// Stops the search when set (the bounds so far are returned).
+    pub stop: Option<Stop>,
 }
 
 impl Default for BoundsOptions {
@@ -48,6 +51,7 @@ impl Default for BoundsOptions {
             fast_threads: threads,
             optimal_threads: threads,
             time_limit: Some(Duration::from_secs(10)),
+            stop: None,
         }
     }
 }
@@ -187,12 +191,14 @@ impl BoundsSolver {
             time_limit: options.time_limit,
             target_length: None,
             max_length: None,
+            stop: options.stop.clone(),
         };
         let optimal = OptimalOptions {
             threads: options.optimal_threads.max(1),
             max_solutions: 1,
             max_length: None,
             time_limit: options.time_limit,
+            stop: options.stop.clone(),
         };
         std::thread::scope(|s| {
             let c = &control;

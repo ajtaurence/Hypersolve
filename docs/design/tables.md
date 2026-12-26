@@ -42,7 +42,7 @@ values:
   meaning "at least 15", which is still a valid lower bound. Such tables are *capped*
   (`beyond()` counts those entries).
   Mod3 values are decoded incrementally in a search, since a child is within ±1 of its
-  parent (`decode_neighbour`), or by descent at a root (`exact_depth`).
+  parent (`decode_neighbor`), or by descent at a root (`exact_depth`).
 - `near::NearTable` holds only the entries of a table within a small limit, in an
   open-addressing hash keyed by any value one-to-one with the rank. The fast solver
   keeps the 29,140 phase-3 entries within 7 this way (512 KB, in L2), keyed by two
@@ -50,7 +50,7 @@ values:
 - Each layer is either **push** or **pull**, chosen by a cost model:
   - Push expands the frontier with atomic AND on the target words. It works from an
     explicit list while the list is under 2^24 entries, else from a table scan.
-  - Pull lets each thread scan its own words for unreached entries with a neighbour
+  - Pull lets each thread scan its own words for unreached entries with a neighbor
     in the current layer. It needs no atomics and no list.
   - The cost model compares `layer·m` (push) with `unreached·min(m, size/layer)`
     (pull).
@@ -82,7 +82,7 @@ copying.
 - Keys are the class (frames × inversion) representative
   (`Cube::representative`, about 0.2 µs) hashed to 64 bits.
 - When building balls by class, expand both X and X⁻¹. Classes include inverses, and
-  the neighbours of X⁻¹ are not conjugates of the neighbours of X. Expanding X alone
+  the neighbors of X⁻¹ are not conjugates of the neighbors of X. Expanding X alone
   gave 711 classes at depth 3 instead of 850.
 
 | Filter | Bits/key | Measured FP | Probe, 1M keys (cached) | Probe, 64M keys (DRAM) |
@@ -111,7 +111,7 @@ moves (frames × inversion), with its distance. The optimal solver uses radius 6
 - **Build.** Exact sorted layers up to radius − 1. The last layer goes into a
   concurrent table of whole 64-bit hashes, sized from the growth of the earlier
   layers. That table is then compacted into tagged slots, one distance at a time.
-  Neighbours of a class are those of its representative and of the
+  Neighbors of a class are those of its representative and of the
   representative's inverse.
 - **Probes.** About 20 ns when cached, and 140 ns from DRAM if not prefetched. The
   solver prefetches every leaf's bucket before reading any.
