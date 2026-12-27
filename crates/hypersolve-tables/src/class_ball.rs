@@ -14,20 +14,30 @@
 //!   `2^-29` per slot compared. Searches must verify what they find (the optimal
 //!   solver checks every solution it completes), and a miss is always a proof.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 
 use hypersolve_core::{Cube, Move};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::file::{FileError, Header, Kind, N_PARAMS, open, write};
-use crate::filter::hash128;
 use crate::table::Words;
 
 /// Slots per bucket (64 bytes).
 const BUCKET: usize = 16;
 /// Largest radius whose distances fit in a slot.
 pub const MAX_RADIUS: u8 = 7;
+
+/// Classes at each distance from solved. All but the last are counted; the last is
+/// extrapolated from the growth of the layers (22, 40, 56, 60, then about 61 times).
+const LAYERS: [u64; MAX_RADIUS as usize + 1] =
+    [1, 4, 39, 850, 34_255, 1_911_901, 114_576_766, 7_000_000_000];
+
+/// Buckets for the ball of `radius`, at most 85% full.
+fn buckets_for(radius: u8) -> usize {
+    let len: u64 = LAYERS[..=radius as usize].iter().sum();
+    (len as usize * 20).div_ceil(17 * BUCKET)
+}
 
 /// The classes within a radius of solved and their distances.
 pub struct ClassBall {
@@ -48,6 +58,12 @@ impl std::fmt::Debug for ClassBall {
     }
 }
 
+/// A state's 64-bit key.
+#[inline]
+fn hash128(x: u128) -> u64 {
+    xxh3_64(&x.to_le_bytes())
+}
+
 /// The key of a state's class: a hash of its representative.
 #[inline(always)]
 pub fn class_key(c: &Cube) -> u64 {
@@ -61,60 +77,8 @@ fn bucket_of(key: u64, buckets: usize) -> usize {
 
 #[inline(always)]
 fn tag_of(key: u64) -> u32 {
-    // Bits 3..32: the builder keeps the distance in bits 0..3.
+    // Bits 3..32, independent of the bits that choose the bucket.
     (key as u32 >> 3).max(1)
-}
-
-/// A concurrent table of whole keys used while building, so it can be compacted
-/// into the tagged table once the size is known. A slot holds the key with its low
-/// 3 bits replaced by the distance.
-struct Builder {
-    slots: Box<[AtomicU64]>,
-    len: AtomicUsize,
-}
-
-impl Builder {
-    fn new(capacity: usize) -> Builder {
-        Builder {
-            slots: (0..capacity.max(64)).map(|_| AtomicU64::new(0)).collect(),
-            len: AtomicUsize::new(0),
-        }
-    }
-
-    /// Inserts `key` at `distance` unless present; returns whether it was new.
-    fn insert(&self, key: u64, distance: u8) -> bool {
-        let high = (key & !7).max(8);
-        let n = self.slots.len();
-        let mut i = (((key >> 32) * n as u64) >> 32) as usize;
-        loop {
-            let s = self.slots[i].load(Ordering::Relaxed);
-            if s == 0 {
-                match self.slots[i].compare_exchange(
-                    0,
-                    high | u64::from(distance),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        let len = self.len.fetch_add(1, Ordering::Relaxed) + 1;
-                        assert!(
-                            len * 20 < n * 19,
-                            "class ball build table full: the size estimate was too small"
-                        );
-                        return true;
-                    }
-                    Err(_) => continue,
-                }
-            }
-            if s & !7 == high {
-                return false;
-            }
-            i += 1;
-            if i == n {
-                i = 0;
-            }
-        }
-    }
 }
 
 /// Runs `f` on chunks of `0..n` on all cores.
@@ -176,65 +140,38 @@ impl ClassBall {
             layers.push(next);
         }
 
-        // The last layer goes straight into a concurrent table, sized from the
-        // growth so far.
-        let last = layers.last().unwrap();
-        let generated = last.len() * 2 * moves.len();
-        let estimate = if layers.len() >= 2 {
-            let prev = layers[layers.len() - 2].len();
-            ((last.len() as f64).powi(2) / prev as f64 * 1.4) as usize
-        } else {
-            generated
+        // Everything goes straight into the tagged table, in order of distance, so
+        // that a slot always has the least distance of the classes it stands for.
+        // Counts can miss the rare classes that share a slot.
+        let buckets = buckets_for(radius);
+        let mut words = vec![0u64; buckets * BUCKET / 2].into_boxed_slice();
+        let slots = as_slots(&mut words);
+        let total = AtomicUsize::new(0);
+        let mut counts = Vec::new();
+        let mut layer = |d: u8, n: usize, insert: &(dyn Fn(usize) -> usize + Sync)| {
+            let before = total.load(Ordering::Relaxed);
+            parallel_chunks(n, |r| {
+                let new: usize = r.map(insert).sum();
+                let len = total.fetch_add(new, Ordering::Relaxed) + new;
+                assert!(
+                    len * 20 < slots.len() * 19,
+                    "class ball full at distance {d}: the size estimate was too small"
+                );
+            });
+            counts.push((total.load(Ordering::Relaxed) - before) as u64);
         };
-        let stored: usize = layers.iter().map(Vec::len).sum();
-        let capacity = (stored + estimate.min(generated)) * 10 / 9 + 1024;
-        let builder = Builder::new(capacity);
-        let key = |x: u128| hash128(x);
-        for (d, layer) in layers.iter().enumerate() {
-            for &x in layer {
-                builder.insert(key(x), d as u8);
-            }
+        let insert = |c: u128, d| usize::from(insert_tagged(slots, buckets, hash128(c), d));
+        for (d, l) in layers.iter().enumerate() {
+            layer(d as u8, l.len(), &|i| insert(l[i], d as u8));
         }
-        let mut counts: Vec<u64> = layers.iter().map(|l| l.len() as u64).collect();
-        if radius > 0 {
-            let new = AtomicUsize::new(0);
-            parallel_chunks(last.len(), |r| {
-                let mut n = 0;
-                for &x in &last[r] {
-                    let c = Cube::from_bytes(x.to_le_bytes()).unwrap();
-                    neighbors(&c, &moves, |c| {
-                        n += usize::from(builder.insert(key(c.to_u128()), radius));
-                    });
-                }
-                new.fetch_add(n, Ordering::Relaxed);
-            });
-            counts.push(new.into_inner() as u64);
-        }
-        drop(layers);
-
-        // Compact into tagged slots at most 85% full, in order of distance.
-        let len = builder.len.load(Ordering::Relaxed);
-        let buckets = (len * 20).div_ceil(17 * BUCKET).max(1);
-        let slots: Vec<AtomicU32> = (0..buckets * BUCKET).map(|_| AtomicU32::new(0)).collect();
-        let source = &builder.slots;
-        for d in 0..=radius {
-            parallel_chunks(source.len(), |r| {
-                for s in &source[r] {
-                    let s = s.load(Ordering::Relaxed);
-                    if s != 0 && s & 7 == u64::from(d) {
-                        insert_tagged(&slots, buckets, s, d);
-                    }
-                }
+        if let (Some(last), true) = (layers.last(), radius > 0) {
+            layer(radius, last.len(), &|i| {
+                let c = Cube::from_bytes(last[i].to_le_bytes()).unwrap();
+                let mut new = 0;
+                neighbors(&c, &moves, |n| new += insert(n.to_u128(), radius));
+                new
             });
         }
-        drop(builder);
-        let words = slots
-            .chunks(2)
-            .map(|p| {
-                u64::from(p[0].load(Ordering::Relaxed))
-                    | u64::from(p[1].load(Ordering::Relaxed)) << 32
-            })
-            .collect();
         ClassBall {
             slots: Words::Owned(words),
             buckets,
@@ -283,6 +220,11 @@ impl ClassBall {
 
     pub fn radius(&self) -> u8 {
         self.radius
+    }
+
+    /// Bytes of the table of `radius` (an estimate for [`MAX_RADIUS`]).
+    pub fn bytes_for(radius: u8) -> usize {
+        buckets_for(radius) * BUCKET * 4
     }
 
     /// Number of classes at each distance.
@@ -345,13 +287,16 @@ impl ClassBall {
             payload_len: 0,
             payload_hash: 0,
         };
-        let bytes: Vec<u8> = self
-            .slots
-            .as_slice()
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        write(path, header, &[&bytes])
+        let words = self.slots.as_slice();
+        let swapped: Vec<u8>;
+        let bytes: &[u8] = if cfg!(target_endian = "little") {
+            // SAFETY: u64 slices are valid byte slices of 8× the length.
+            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }
+        } else {
+            swapped = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            &swapped
+        };
+        write(path, header, &[bytes])
     }
 
     /// Opens a file written by [`ClassBall::save`] for the same `name`.
@@ -402,22 +347,36 @@ impl ClassBall {
     }
 }
 
-/// Inserts a builder slot into the tagged table unless its tag is already in the
-/// chain.
-fn insert_tagged(slots: &[AtomicU32], buckets: usize, key: u64, distance: u8) {
+/// The words' 32-bit halves, for filling from many threads.
+fn as_slots(words: &mut [u64]) -> &[AtomicU32] {
+    // SAFETY: the slice is borrowed mutably, so nothing else reads it meanwhile; a
+    // u64 is two u32s, less strictly aligned, and AtomicU32 has u32's layout.
+    unsafe {
+        std::slice::from_raw_parts(
+            words.as_mut_ptr().cast::<AtomicU32>().cast_const(),
+            words.len() * 2,
+        )
+    }
+}
+
+/// Inserts a class unless its tag is already in the chain; returns whether it did.
+fn insert_tagged(slots: &[AtomicU32], buckets: usize, key: u64, distance: u8) -> bool {
     let tag = tag_of(key);
     let value = tag << 3 | u32::from(distance);
     let mut i = bucket_of(key, buckets) * BUCKET;
     loop {
-        let s = slots[i].load(Ordering::Relaxed);
-        if s == 0 {
-            match slots[i].compare_exchange(0, value, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => return,
-                Err(_) => continue,
-            }
-        }
+        // Low half first, whatever the byte order: see `get_key`.
+        let slot = &slots[if cfg!(target_endian = "little") {
+            i
+        } else {
+            i ^ 1
+        }];
+        let s = match slot.compare_exchange(0, value, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(s) => s,
+        };
         if s >> 3 == tag {
-            return;
+            return false;
         }
         i += 1;
         if i == slots.len() {
@@ -430,6 +389,25 @@ fn insert_tagged(slots: &[AtomicU32], buckets: usize, key: u64, distance: u8) {
 mod tests {
     use super::*;
     use crate::ball::ExactBall;
+
+    /// The sizes that tables are made with. Radius 6 takes 15 s in release.
+    #[test]
+    #[ignore = "slow without optimizations"]
+    fn layer_sizes_are_right() {
+        for radius in [0, 1, 5, 6] {
+            let start = std::time::Instant::now();
+            let ball = ClassBall::build(radius);
+            println!("{radius}: {:?}, {} bytes", start.elapsed(), ball.bytes());
+            assert_eq!(ball.bytes(), ClassBall::bytes_for(radius));
+            for (&got, want) in ball.layers().iter().zip(LAYERS) {
+                // A few classes can share a slot.
+                assert!(
+                    got <= want && want - got <= want / 1_000_000 + 1,
+                    "{got} {want}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn class_ball_agrees_with_the_exact_ball() {

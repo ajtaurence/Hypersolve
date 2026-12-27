@@ -5,6 +5,31 @@ use eframe::egui;
 /// Sections of (title, [(what, how)]).
 const SECTIONS: &[(&str, &[(&str, &str)])] = &[
     (
+        "Finding paths",
+        &[
+            (
+                "From and To",
+                "Click one to edit it: type or paste twists, or turn the puzzle. The twists follow a solved, painted or random start.",
+            ),
+            (
+                "Find paths",
+                "Looks for twists that lead from one to the other. With To solved, that solves From.",
+            ),
+            (
+                "Distance",
+                "The length of the shortest path. The solver lowers the top of the range and the exhaustive search raises the bottom. When they meet, the path is optimal. For far apart states that can take too long to happen.",
+            ),
+            (
+                "Shorten",
+                "Looks for fewer twists that do the same: From becomes their start and To their end.",
+            ),
+            (
+                "Results",
+                "Click a path to play it. Continue from here makes the state shown the new From.",
+            ),
+        ],
+    ),
+    (
         "Puzzle",
         &[
             (
@@ -29,68 +54,6 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "Recorded rotations",
                 "Turning the camera, by dragging or Ctrl-click, records the nearest whole-puzzle rotation. Until your next twist it keeps updating, and turning back removes it. Double-click resets the view without recording.",
             ),
-            (
-                "",
-                "Only a Sequence input's view can be twisted. A View node just plays.",
-            ),
-        ],
-    ),
-    (
-        "Graph",
-        &[
-            ("Add a node", "Right-click empty space."),
-            ("Remove or duplicate", "Right-click the node."),
-            ("Connect", "Drag from an output pin to an input pin."),
-            (
-                "Pin colors",
-                "Blue: state. Orange: sequence. Purple: symmetry. Gray: any.",
-            ),
-            (
-                "Unconnected inputs",
-                "A state defaults to solved, a sequence to empty. A Transform uses the symmetry in its settings.",
-            ),
-            (
-                "Select",
-                "Click a node to edit its settings on the right. Inputs, View and Info also show in the middle.",
-            ),
-            ("Pan and zoom", "Drag empty space; Ctrl+scroll to zoom."),
-        ],
-    ),
-    (
-        "Nodes",
-        &[
-            (
-                "Sequence input",
-                "Twists typed in its settings or made in its view. Wire a state into it to see them on that state; it doesn't change the output.",
-            ),
-            (
-                "Paint input",
-                "A state copied from a real puzzle, sticker by sticker.",
-            ),
-            (
-                "Symmetry input",
-                "One of the 384 rotations and reflections of 4D space.",
-            ),
-            ("Apply", "Plays a sequence on a state."),
-            ("Invert", "Inverts a state, sequence or symmetry."),
-            (
-                "Transform",
-                "Applies a symmetry to a state, sequence or symmetry: s · x · s⁻¹.",
-            ),
-            (
-                "Combine",
-                "Composes two symmetries: first, then the second.",
-            ),
-            (
-                "Simplify",
-                "Rewrites a sequence in the solver's moves, merging and canceling twists.",
-            ),
-            (
-                "Solve",
-                "Fast finds a short solution and keeps improving it until the time limit. Optimal finds the shortest and proves it, which can take minutes. Click a solution in its settings to output it.",
-            ),
-            ("View", "Shows a state, or a sequence played on it."),
-            ("Info", "Shows facts about a state, sequence or symmetry."),
         ],
     ),
     (
@@ -121,7 +84,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Play", "Space."),
             (
                 "Edit",
-                "In a Sequence input, twists go in at the caret. Backspace and Delete remove twists, or the selection.",
+                "In From and To, twists go in at the caret. Backspace and Delete remove twists, or the selection.",
             ),
             ("Undo", "Ctrl+Z, and Ctrl+Shift+Z to redo."),
             ("Select and copy", "Shift-click or Shift-drag, then Ctrl+C."),

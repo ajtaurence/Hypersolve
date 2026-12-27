@@ -1,4 +1,4 @@
-//! The paint editor, shown in the middle for a Paint input node: a palette, the
+//! The paint editor, shown in the middle for a painted end of the problem: a palette, the
 //! painted puzzle, and how far the painting is from a state.
 
 use eframe::egui::{self, Color32, RichText, Stroke, vec2};
@@ -6,7 +6,7 @@ use hypersolve_core::Face;
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::stickers::Painting;
 
-use crate::graph::model::deduced;
+use crate::problem::deduced;
 use crate::render::geometry::{Camera, Projection, Style};
 use crate::render::paint::{Brush, PaintSettings, PaintView};
 use crate::render::widget::Controls;

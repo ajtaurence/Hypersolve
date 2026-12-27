@@ -3,13 +3,16 @@ name = "hypersolve-app"
 description = "A desktop app for exploring and solving the 2^4 Rubik's cube."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# What egui needs.
+rust-version = "1.95"
 license-file.workspace = true
 repository.workspace = true
 
 [[bin]]
 name = "hypersolve"
 path = "src/main.rs"
+# The library `hypersolve` would be documented in the same place.
+doc = false
 
 [dependencies]
 hypersolve.workspace = true
@@ -18,9 +21,9 @@ hypersolve-tables.workspace = true
 eframe = { version = "0.38", features = ["persistence"] }
 # The icons used (⚙, ▶, ⏮ …) come with egui then, rather than from system fonts.
 egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
-egui-snarl = { path = "../../vendor/egui-snarl", features = ["serde"] }
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
+sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 
 [dev-dependencies]
 ron = "0.12"

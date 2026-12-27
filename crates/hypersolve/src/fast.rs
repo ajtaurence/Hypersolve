@@ -102,7 +102,7 @@ pub struct Image {
 }
 
 /// Which of the 24 search classes a frame belongs to. Frames in one class give
-/// identical sets of phase-1 paths and phase-2 endpoints (measured in E5; see
+/// identical sets of phase-1 paths and phase-2 endpoints (measured; see
 /// docs/design/fast-solver.md). The class is fixed by the slot holding `w`, the sign
 /// there, and the slot holding `z`; the phase-1 class is the slot of `w` alone.
 pub fn image_class(s: Symmetry) -> usize {

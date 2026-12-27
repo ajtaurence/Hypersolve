@@ -3,7 +3,7 @@
 //! IDA* over all 92 moves. Above the ball's radius the heuristic is the largest of
 //! three tables built with all 92 moves (so admissible): the K4 orientation (distance
 //! to H1), the H1/KI quotient and the C3 orientation. A node with at most the ball's
-//! radius left is decided by the ball (every symmetry class within 6 moves), and its
+//! radius left is decided by the ball (every symmetry class within its radius), and its
 //! solutions are completed by walking down the ball's distances.
 //!
 //! Iteration `d` finds every move sequence of exactly `d` moves that solves the state,
@@ -12,7 +12,7 @@
 //! next shortest. An iteration that completes without a solution proves that the
 //! distance exceeds `d`.
 //!
-//! Reach on this hardware: see docs/design/optimal.md (E8, E9).
+//! Reach on this hardware: see docs/design/optimal.md.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,8 +31,33 @@ use hypersolve_tables::table::{BuildOptions, DepthTable, Encoding, NibbleView, W
 
 use crate::stop::Stop;
 
-/// Radius of the class ball (116.5M classes, 522 MB; built in about 15 s).
+/// Radius of the class ball by default (116.5M classes, 548 MB).
 pub const BALL_RADIUS: u8 = 6;
+
+/// Radii to choose from. Below 4 there is nothing left to save.
+pub const BALL_RADII: std::ops::RangeInclusive<u8> = 4..=7;
+
+/// Which tables to load, trading memory for speed. The results are the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptimalConfig {
+    /// Radius of the class ball, in [`BALL_RADII`]. The search stops this many moves
+    /// short, so each step up searches many fewer nodes, but takes about 60 times the
+    /// memory ([`ClassBall::bytes_for`]): 9 MB for 5, 548 MB for 6, and about 33 GB
+    /// for 7 (and a little more while building it).
+    pub ball_radius: u8,
+    /// Copy the tables into memory (in huge pages, which are faster to probe).
+    /// Otherwise they stay mapped from disk, in memory the OS can take back.
+    pub resident: bool,
+}
+
+impl Default for OptimalConfig {
+    fn default() -> Self {
+        OptimalConfig {
+            ball_radius: BALL_RADIUS,
+            resident: true,
+        }
+    }
+}
 
 /// Tables for optimal search, all built with the 92 moves; about 790 MB.
 #[derive(Debug)]
@@ -44,13 +69,22 @@ pub struct OptimalTables {
     pub h1_ki: DepthTable,
     /// C3 orientation (Nibble).
     pub c3: DepthTable,
-    /// Every symmetry class within [`BALL_RADIUS`].
+    /// Every symmetry class within a radius ([`OptimalConfig::ball_radius`]).
     pub ball: ClassBall,
 }
 
 impl OptimalTables {
     /// Loads the tables from `store`, building and saving any that are missing.
     pub fn load(store: &TableStore, options: BuildOptions<'_>) -> Result<OptimalTables, FileError> {
+        OptimalTables::load_with(store, options, OptimalConfig::default())
+    }
+
+    /// Like [`OptimalTables::load`], with a choice of tables.
+    pub fn load_with(
+        store: &TableStore,
+        options: BuildOptions<'_>,
+        config: OptimalConfig,
+    ) -> Result<OptimalTables, FileError> {
         let all: Vec<Move> = Move::all().collect();
         let o = || options;
         let mut t = OptimalTables {
@@ -63,13 +97,21 @@ impl OptimalTables {
             )?,
             h1_ki: store.depth_table("h1-ki-92", &HiKiQuotient, &all, Encoding::Nibble, o())?,
             c3: store.depth_table("c3-92", &C3Orientation, &all, Encoding::Nibble, o())?,
-            ball: store.class_ball("stm", BALL_RADIUS, o())?,
+            ball: store.class_ball(
+                "stm",
+                config
+                    .ball_radius
+                    .clamp(*BALL_RADII.start(), *BALL_RADII.end()),
+                o(),
+            )?,
         };
         // Every table is probed at random; huge pages avoid a TLB miss per probe.
-        t.k4.make_resident();
-        t.h1_ki.make_resident();
-        t.c3.make_resident();
-        t.ball.make_resident();
+        if config.resident {
+            t.k4.make_resident();
+            t.h1_ki.make_resident();
+            t.c3.make_resident();
+            t.ball.make_resident();
+        }
         Ok(t)
     }
 
@@ -80,11 +122,11 @@ impl OptimalTables {
 }
 
 /// K4 distances are stored from 5 (≤ 5) to 8, the largest. Leaves are tested for
-/// distance ≤ 6 and inner nodes pruned at 8, so nothing below 5 is needed.
+/// distance ≤ 7 and inner nodes pruned at 8, so nothing below 5 is needed.
 pub const K4_BASE: u8 = 5;
 
 /// Symmetry views tried on leaves after the plain K4 bound, as (inverted, frame),
-/// in the order that rejects the most per probe (E11). Each is a conjugate of the
+/// in the order that rejects the most per probe. Each is a conjugate of the
 /// leaf or of its inverse, so it has the same distance, but its K4 coordinate (the
 /// axis that plays W) differs: together they leave about 1% of leaves for a key.
 const VIEWS: [(bool, u16); 7] = [
@@ -417,6 +459,11 @@ impl<K: Kernel> Worker<'_, '_, K> {
     /// distance at most `left`. The ball can rarely place a state too close (a tag
     /// collision), so the end is checked rather than trusted.
     fn tails(&mut self, c: &Cube, left: u8) {
+        // Near solved the whole search happens here, so it must watch the clock too.
+        self.nodes += 1;
+        if self.should_stop() {
+            return;
+        }
         if left == 0 {
             if c.is_solved() {
                 self.report();

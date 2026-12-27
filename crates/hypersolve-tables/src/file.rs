@@ -36,12 +36,11 @@ pub const N_PARAMS: usize = 32;
 const NAME_LEN: usize = 64;
 const HASHED_LEN: usize = 360;
 
-/// What a file holds.
+/// What a file holds. (2 was a kind that no longer exists.)
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Kind {
     DepthTable = 1,
-    FuseFilter = 2,
     DescentTable = 3,
     ExactBall = 4,
     ClassBall = 5,
@@ -153,7 +152,6 @@ fn decode_header(b: &[u8]) -> Result<Header, FileError> {
     }
     let kind = match u32::from_le_bytes(b[12..16].try_into().unwrap()) {
         1 => Kind::DepthTable,
-        2 => Kind::FuseFilter,
         3 => Kind::DescentTable,
         4 => Kind::ExactBall,
         5 => Kind::ClassBall,

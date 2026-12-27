@@ -6,7 +6,7 @@
 //! - Click or drag along the line to jump the puzzle there.
 //! - Shift-click or Shift-drag selects a stretch of twists, for copying.
 //! - Transport buttons and keys step, jump to the ends, and play.
-//! - For a Sequence input, the twists can be edited: Backspace and Delete remove
+//! - For an end of the problem, the twists can be edited: Backspace and Delete remove
 //!   twists (or the selection), and the view's twists go in at the caret.
 
 use std::ops::Range;

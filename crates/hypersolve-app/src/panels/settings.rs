@@ -2,11 +2,14 @@
 //! the puzzle stays usable while trying them out.
 
 use eframe::egui;
+use hypersolve::BALL_RADII;
 use hypersolve_core::Face;
+use hypersolve_tables::class_ball::ClassBall;
 
 use crate::app::Settings;
 use crate::render::geometry::{COLORS, Camera, Projection, Style};
 use crate::render::widget::Controls;
+use crate::search::{self, SolverSettings};
 
 /// A titled grid of labeled rows; returns whether its Defaults button was clicked.
 fn section(ui: &mut egui::Ui, title: &str, rows: impl FnOnce(&mut egui::Ui)) -> bool {
@@ -26,11 +29,11 @@ fn section(ui: &mut egui::Ui, title: &str, rows: impl FnOnce(&mut egui::Ui)) -> 
 }
 
 fn row(ui: &mut egui::Ui, label: &str, help: &str, widget: impl egui::Widget) {
-    let label = ui.label(label);
+    let mut label = ui.label(label);
     if !help.is_empty() {
-        label.on_hover_text(help);
+        label = label.on_hover_text(help);
     }
-    ui.add(widget);
+    ui.add(widget).labelled_by(label.id);
     ui.end_row();
 }
 
@@ -49,11 +52,193 @@ const CELL_NAMES: [&str; 8] = [
     "I (in)",
 ];
 
-pub fn ui(ui: &mut egui::Ui, s: &mut Settings) {
-    appearance(ui, &mut s.projection, &mut s.style);
-    animation(ui, &mut s.controls);
-    mouse(ui, &mut s.controls);
-    camera(ui, &mut s.camera);
+/// The window's pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Search,
+    View,
+}
+
+pub fn ui(ui: &mut egui::Ui, s: &mut Settings, page: &mut Page) {
+    ui.horizontal(|ui| {
+        ui.selectable_value(page, Page::Search, "Search");
+        ui.selectable_value(page, Page::View, "View");
+    });
+    ui.separator();
+    match page {
+        Page::Search => searching(ui, &mut s.solver),
+        Page::View => {
+            appearance(ui, &mut s.projection, &mut s.style);
+            animation(ui, &mut s.controls);
+            mouse(ui, &mut s.controls);
+            camera(ui, &mut s.camera);
+        }
+    }
+}
+
+/// Sizes of the solver's tables, and of the lower bound search's besides the
+/// distance table.
+const SOLVER_BYTES: usize = 494_000_000;
+const BOUND_BYTES: usize = 278_000_000;
+
+/// How fast the search is with a distance table, relative to the default (6).
+/// Measured by `bench_tables`; 7 is an extrapolation.
+fn speed(radius: u8) -> &'static str {
+    match radius {
+        4 => "1/70",
+        5 => "1/17",
+        6 => "1",
+        _ => "about 10",
+    }
+}
+
+fn size(bytes: usize) -> String {
+    match bytes {
+        0..1_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
+        1_000_000..1_000_000_000 => format!("{:.0} MB", bytes as f64 / 1e6),
+        1_000_000_000..10_000_000_000 => format!("{:.1} GB", bytes as f64 / 1e9),
+        _ => format!("{:.0} GB", bytes as f64 / 1e9),
+    }
+}
+
+/// Memory for building a table: the largest needs the layer before its last as well.
+fn needed(radius: u8) -> u64 {
+    ClassBall::bytes_for(radius) as u64 * 11 / 10
+}
+
+fn distance_tables(ui: &mut egui::Ui, radius: &mut u8) {
+    ui.label("Distance table").on_hover_text(
+        "Holds the distance of every state this close to solved. The search ends where the table begins.",
+    );
+    egui::Grid::new("distance tables")
+        .num_columns(3)
+        .spacing([16.0, 4.0])
+        .show(ui, |ui| {
+            for title in ["Up to", "Size", "Speed"] {
+                ui.weak(title);
+            }
+            ui.end_row();
+            for r in BALL_RADII {
+                let memory = search::memory();
+                let fits = memory == 0 || needed(r) < memory;
+                let bytes = ClassBall::bytes_for(r);
+                ui.add_enabled_ui(fits, |ui| {
+                    ui.radio_value(radius, r, format!("{r} twists"))
+                        .on_disabled_hover_text(format!(
+                            "Needs about {} of memory. This computer has {}.",
+                            size(needed(r) as usize),
+                            size(memory as usize)
+                        ));
+                });
+                let estimate = if r == 7 { "about " } else { "" };
+                ui.add_enabled(fits, egui::Label::new(format!("{estimate}{}", size(bytes))));
+                ui.add_enabled(fits, egui::Label::new(format!("{}×", speed(r))));
+                ui.end_row();
+            }
+        });
+    ui.end_row();
+}
+
+/// A thread count (or the like) that is automatic unless set.
+fn auto(ui: &mut egui::Ui, label: &str, help: &str, value: &mut Option<usize>, max: usize) {
+    let mut label = ui.label(label);
+    if !help.is_empty() {
+        label = label.on_hover_text(help);
+    }
+    ui.horizontal(|ui| {
+        let mut on = value.is_none();
+        if ui.checkbox(&mut on, "Auto").changed() {
+            *value = (!on).then_some(max);
+        }
+        if let Some(n) = value {
+            ui.add(egui::DragValue::new(n).range(1..=max))
+                .labelled_by(label.id);
+        }
+    });
+    ui.end_row();
+}
+
+fn searching(ui: &mut egui::Ui, s: &mut SolverSettings) {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let d = SolverSettings::default();
+    let reset = section(ui, "Solver", |ui| {
+        row(
+            ui,
+            "Enabled",
+            "Finds a path quickly, then shorter ones",
+            egui::Checkbox::without_text(&mut s.fast),
+        );
+        auto(ui, "Threads", "", &mut s.fast_threads, cpus);
+        auto(
+            ui,
+            "Symmetries",
+            "How many rotated, mirrored or inverted versions of the problem to search at once",
+            &mut s.images,
+            48,
+        );
+        ui.label("Tables");
+        ui.label(size(SOLVER_BYTES));
+        ui.end_row();
+    });
+    if reset {
+        (s.fast, s.fast_threads, s.images) = (d.fast, d.fast_threads, d.images);
+    }
+
+    let reset = section(ui, "Exhaustive lower bound search", |ui| {
+        row(
+            ui,
+            "Enabled",
+            "Rules out every path of 1 twist, then 2, and so on. The first one it finds is optimal.",
+            egui::Checkbox::without_text(&mut s.optimal),
+        );
+        auto(ui, "Threads", "", &mut s.optimal_threads, cpus);
+        distance_tables(ui, &mut s.ball_radius);
+        ui.label("Other tables");
+        ui.label(size(BOUND_BYTES));
+        ui.end_row();
+    });
+    if reset {
+        (s.optimal, s.optimal_threads, s.ball_radius) =
+            (d.optimal, d.optimal_threads, d.ball_radius);
+    }
+
+    let (fast, optimal) = search::loaded_bytes();
+    let reset = section(ui, "Tables", |ui| {
+        row(
+            ui,
+            "Keep in memory",
+            "Otherwise they are read from disk as needed, which is up to 5% slower if there is memory to cache them and much slower if not",
+            egui::Checkbox::without_text(&mut s.resident),
+        );
+        row(
+            ui,
+            "Load at startup",
+            "",
+            egui::Checkbox::without_text(&mut s.preload),
+        );
+        ui.label("Loaded");
+        ui.horizontal(|ui| {
+            let loaded = fast + optimal;
+            ui.label(size(loaded));
+            if ui
+                .add_enabled(loaded > 0, egui::Button::new("Unload"))
+                .clicked()
+            {
+                search::unload();
+            }
+        });
+        ui.end_row();
+        let label = ui.label("Folder");
+        let default = SolverSettings::default().folder().display().to_string();
+        ui.add(egui::TextEdit::singleline(&mut s.folder).hint_text(default))
+            .labelled_by(label.id);
+        ui.end_row();
+    });
+    if reset {
+        (s.resident, s.preload) = (d.resident, d.preload);
+        s.folder = d.folder;
+    }
 }
 
 fn appearance(ui: &mut egui::Ui, p: &mut Projection, st: &mut Style) {
@@ -84,8 +269,9 @@ fn appearance(ui: &mut egui::Ui, p: &mut Projection, st: &mut Style) {
 
     let reset = section(ui, "Colors", |ui| {
         for face in Face::ALL {
-            ui.label(CELL_NAMES[face as usize]);
-            ui.color_edit_button_srgba(&mut st.colors[face as usize]);
+            let label = ui.label(CELL_NAMES[face as usize]);
+            ui.color_edit_button_srgba(&mut st.colors[face as usize])
+                .labelled_by(label.id);
             ui.end_row();
         }
     });

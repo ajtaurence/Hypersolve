@@ -17,7 +17,9 @@ pub mod tables;
 
 pub use bounds::{BoundsOptions, BoundsResult, BoundsSolver, Progress};
 pub use fast::{FastOptions, FastResult, FastSolver};
-pub use optimal::{OptimalOptions, OptimalResult, OptimalSolver, OptimalTables};
+pub use optimal::{
+    BALL_RADII, OptimalConfig, OptimalOptions, OptimalResult, OptimalSolver, OptimalTables,
+};
 pub use scramble::Scramble;
 pub use stop::Stop;
 pub use tables::FastTables;

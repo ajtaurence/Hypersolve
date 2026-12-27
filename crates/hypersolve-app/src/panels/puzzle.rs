@@ -1,4 +1,4 @@
-//! The text box for a Sequence input's twists, in the node's settings.
+//! The text box for an end's twists.
 
 use eframe::egui;
 use hypersolve_core::Twist;
@@ -16,7 +16,7 @@ pub struct SequenceEditor {
 }
 
 impl SequenceEditor {
-    /// Edits `twists` as text; returns whether they changed.
+    /// Edits `twists` as text; returns whether the box has the keyboard.
     pub fn ui(&mut self, ui: &mut egui::Ui, id: egui::Id, twists: &mut Vec<Twist>) -> bool {
         // Changed elsewhere (the view, undo): show the new twists, unless typing.
         let typing = ui.memory(|m| m.has_focus(id));
@@ -25,21 +25,18 @@ impl SequenceEditor {
             self.synced = Some(twists.clone());
             self.error = None;
         }
-        let edit = egui::TextEdit::multiline(&mut self.text)
+        let edit = egui::TextEdit::singleline(&mut self.text)
             .id(id)
-            .hint_text("e.g. RU {2}IF2 xw")
+            .hint_text("Type or paste twists, e.g. RU IF2 xw")
             .font(egui::TextStyle::Monospace)
-            .desired_rows(2)
             .desired_width(f32::INFINITY);
         let response = ui.add(edit);
-        let mut changed = false;
         if response.changed() {
             match parse_sequence(&self.text) {
                 Ok(parsed) => {
                     self.error = None;
                     if parsed != *twists {
-                        *twists = parsed.clone();
-                        changed = true;
+                        twists.clone_from(&parsed);
                     }
                     self.synced = Some(parsed);
                 }
@@ -53,6 +50,6 @@ impl SequenceEditor {
         if let Some(e) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }
-        changed
+        response.has_focus()
     }
 }

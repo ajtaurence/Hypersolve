@@ -128,9 +128,12 @@ fn lehmer(a: &[u8]) -> (u64, bool) {
     let n = a.len();
     let (mut r, mut parity, mut seen) = (0u64, false, 0u32);
     for (k, &x) in a.iter().enumerate() {
-        let d = u64::from(x) - u64::from((seen & ((1 << x) - 1)).count_ones());
-        seen |= 1 << x;
-        r = r * (n - k) as u64 + d;
+        // Wrapping, because table fingerprints also rank states outside the subgroup,
+        // whose values aren't permutations (and mean nothing, but must not change).
+        let bit = 1u32.wrapping_shl(u32::from(x));
+        let d = u64::from(x).wrapping_sub(u64::from((seen & (bit - 1)).count_ones()));
+        seen |= bit;
+        r = r.wrapping_mul((n - k) as u64).wrapping_add(d);
         parity ^= d & 1 == 1;
     }
     (r, parity)

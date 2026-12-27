@@ -161,7 +161,7 @@ fn plane_rotations() -> Vec<(String, SignedPerm)> {
 }
 
 /// How a whole-puzzle rotation is written: as few plane rotations as make it
-/// (one if it is in a plane), the first such in [`plane_rotations`] order. Any of
+/// (one if it is in a plane), the first such in `plane_rotations` order. Any of
 /// the 192 rotations can be written; one that fixes a cell takes at most two.
 pub fn format_rotation(r: SignedPerm) -> String {
     static NAMES: LazyLock<HashMap<SignedPerm, String>> = LazyLock::new(|| {

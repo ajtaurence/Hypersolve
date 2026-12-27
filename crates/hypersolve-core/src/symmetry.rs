@@ -273,14 +273,6 @@ impl Cube {
             .unwrap()
     }
 
-    /// The canonical representative under the 24 automorphisms only (no inversion).
-    pub fn canonical_automorphic(&self) -> Cube {
-        Symmetry::automorphisms()
-            .map(|s| self.conjugate(s).0)
-            .min_by_key(Cube::to_u128)
-            .unwrap()
-    }
-
     /// All 768 symmetric images (with repetitions when the state is symmetric).
     pub fn symmetric_images(&self) -> impl Iterator<Item = Cube> + '_ {
         let inv = self.inverse();

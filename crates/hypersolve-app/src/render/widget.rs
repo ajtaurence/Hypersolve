@@ -9,7 +9,7 @@
 //! - Twists from anywhere (the gizmo, buttons, typed sequences, undo) animate in
 //!   turn.
 //!
-//! **Camera turns are recorded as whole-puzzle rotations**, in a Sequence input's
+//! **Camera turns are recorded as whole-puzzle rotations**, in an end's
 //! view. Once the camera has turned nearer to another of the 192 orientations than
 //! the one recorded (counting from the default camera), that rotation is recorded
 //! at the caret and the camera is turned back by it, so nothing on screen jumps.
@@ -33,7 +33,7 @@ use hypersolve_core::{Face, Layer, SignedPerm, Twist};
 use serde::{Deserialize, Serialize};
 
 use super::geometry::{
-    Camera, Motion, Projection, Projector, Quad, Style, pick, project, project_with, sticker_cell,
+    Camera, Motion, Projection, Projector, Quad, Style, pick, project, sticker_cell,
 };
 use super::gizmo::{self, Element};
 use crate::state::Session;
@@ -142,12 +142,7 @@ pub struct ViewSettings<'a> {
     pub controls: &'a Controls,
     /// Whether clicks twist the puzzle; otherwise it is only shown, with no gizmo.
     pub editable: bool,
-    /// Draw every sticker the same gray: only the twists matter.
-    pub gray: bool,
 }
-
-/// Stickers when drawn without colors.
-const GRAY: Color32 = Color32::from_gray(150);
 
 /// What the pointer is over.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -291,6 +286,15 @@ impl PuzzleView {
         }
     }
 
+    /// Forgets the camera's turn so far, so that it isn't recorded in what is shown
+    /// next: the puzzle is shown the way up that suits the camera best.
+    pub fn settle(&mut self, camera: &Camera) {
+        self.finish_all();
+        self.live = None;
+        self.base = nearest_rotation(camera, SignedPerm::IDENTITY).inverse();
+        self.shown_base = self.base;
+    }
+
     /// What is under `p`: the shown gizmo first, then the stickers.
     fn target(&self, p: Pos2) -> Option<Target> {
         if let Some(cell) = self.cell
@@ -335,7 +339,6 @@ impl PuzzleView {
             style,
             controls,
             editable,
-            gray,
         } = view;
         self.sync(session);
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -421,11 +424,7 @@ impl PuzzleView {
         if motion.is_some() {
             ui.ctx().request_repaint();
         }
-        self.quads = if gray {
-            project_with(&drawn, motion, camera, projection, style, rect, &|_| GRAY)
-        } else {
-            project(&drawn, motion, camera, projection, style, rect)
-        };
+        self.quads = project(&drawn, motion, camera, projection, style, rect);
         let painter = ui.painter_at(rect);
         painter.extend(shapes(&self.quads, style));
 

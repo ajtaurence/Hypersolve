@@ -182,3 +182,56 @@ fn timed_out_search_gives_a_sound_lower_bound() {
     assert!(r.finished && r.solutions.is_empty());
     assert_eq!(r.lower_bound, d);
 }
+
+/// Listing thousands of solutions close to solved stops on time too.
+#[test]
+#[ignore = "loads 0.8 GB of solver tables"]
+fn time_limit_holds_near_solved() {
+    let tables = OptimalTables::load(&TableStore::default(), BuildOptions::default()).unwrap();
+    let options = OptimalOptions {
+        max_solutions: 10_000_000,
+        time_limit: Some(std::time::Duration::from_millis(300)),
+        ..OptimalOptions::default()
+    };
+    let c = scramble(&mut rand::rngs::StdRng::seed_from_u64(5), 4);
+    let r = OptimalSolver::new(tables).solve(&c, &options);
+    assert!(!r.finished && !r.solutions.is_empty());
+    assert!(r.elapsed.as_millis() < 600, "{:?}", r.elapsed);
+}
+
+/// Smaller balls, and tables mapped from disk, change the speed but not the answers.
+#[test]
+#[ignore = "loads 0.8 GB of solver tables"]
+fn table_choices_agree() {
+    use hypersolve::OptimalConfig;
+    let store = TableStore::default();
+    let load = |ball_radius, resident| {
+        let config = OptimalConfig {
+            ball_radius,
+            resident,
+        };
+        OptimalSolver::new(
+            OptimalTables::load_with(&store, BuildOptions::default(), config).unwrap(),
+        )
+    };
+    let solvers = [load(6, true), load(5, true), load(5, false), load(4, true)];
+    let mut rng = rand::rngs::StdRng::seed_from_u64(77);
+    let options = OptimalOptions {
+        max_solutions: 5,
+        ..OptimalOptions::default()
+    };
+    for n in 0..9 {
+        let c = scramble(&mut rng, n);
+        let lengths: Vec<Vec<usize>> = solvers
+            .iter()
+            .map(|s| {
+                s.solve(&c, &options)
+                    .solutions
+                    .iter()
+                    .map(Vec::len)
+                    .collect()
+            })
+            .collect();
+        assert!(lengths.iter().all(|l| *l == lengths[0]), "{n}: {lengths:?}");
+    }
+}

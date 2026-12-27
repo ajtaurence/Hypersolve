@@ -11,13 +11,11 @@ repository.workspace = true
 rand = "0.9"
 
 [dev-dependencies]
-rand = "0.9"
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]
 name = "kernels"
 harness = false
-
 
 [lints]
 workspace = true

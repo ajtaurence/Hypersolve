@@ -37,6 +37,17 @@ pub const NEAR_LIMIT: u8 = 7;
 impl FastTables {
     /// Loads the tables from `store`, building and saving any that are missing.
     pub fn load(store: &TableStore, options: BuildOptions<'_>) -> Result<FastTables, FileError> {
+        FastTables::load_with(store, options, true)
+    }
+
+    /// Like [`FastTables::load`]. Unless `resident`, the tables stay mapped from
+    /// disk, in memory the OS can take back, instead of being copied into huge pages
+    /// (which are faster to probe).
+    pub fn load_with(
+        store: &TableStore,
+        options: BuildOptions<'_>,
+        resident: bool,
+    ) -> Result<FastTables, FileError> {
         let all: Vec<Move> = Move::all().collect();
         let (h1, ki) = (h1_moves(), ki_moves());
         let o = || options;
@@ -56,10 +67,12 @@ impl FastTables {
         };
         // Hot tables of random probes: copy them out of the page cache into huge pages.
         // The K4 table is probed only in phase 1 (0.1% of nodes) and stays mapped.
-        t.h1_ki.make_resident();
-        t.h1_ki_descent.make_resident();
-        for x in [&mut t.ki_perm, &mut t.ki_i, &mut t.ki_o_it] {
-            x.make_resident();
+        if resident {
+            t.h1_ki.make_resident();
+            t.h1_ki_descent.make_resident();
+            for x in [&mut t.ki_perm, &mut t.ki_i, &mut t.ki_o_it] {
+                x.make_resident();
+            }
         }
         Ok(t)
     }

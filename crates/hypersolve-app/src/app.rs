@@ -1,18 +1,18 @@
-//! The window: the selected node's view in the middle, the inspector on the right,
-//! and the node graph along the bottom.
+//! The window: the two ends of the problem along the top, the puzzle and its timeline
+//! in the middle, and the search on the right.
 
 use eframe::egui;
-use egui_snarl::ui::{SnarlWidget, get_selected_nodes};
-use egui_snarl::{NodeId, Snarl};
+use hypersolve_core::{Move, Twist};
 use serde::{Deserialize, Serialize};
 
-use crate::graph::model::Node;
-use crate::graph::viewer::Viewer;
-use crate::graph::{self, Scene};
+use crate::panels::ends::{self, End, Ends};
+use crate::panels::facts::Details;
 use crate::panels::paint::{PaintPanel, ViewParts};
-use crate::panels::{inspector::Inspector, timeline::Timeline};
+use crate::panels::{results, settings, timeline::Timeline};
+use crate::problem::{Base, Problem};
 use crate::render::geometry::{Camera, Projection, Style};
 use crate::render::widget::{Controls, PuzzleView, ViewSettings};
+use crate::search::{self, Limits, Search, SolverSettings};
 use crate::state::Session;
 
 /// Settings kept between runs.
@@ -23,39 +23,48 @@ pub struct Settings {
     pub projection: Projection,
     pub style: Style,
     pub controls: Controls,
+    pub solver: SolverSettings,
+    pub limits: Limits,
 }
 
-const GRAPH_KEY: &str = "graph";
+const PROBLEM_KEY: &str = "problem";
 
-fn graph_id() -> egui::Id {
-    egui::Id::unique("hypersolve graph")
+/// What the puzzle in the middle shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    /// An end, being edited.
+    End(End),
+    /// A path from one end to the other, being played.
+    Path,
 }
 
 pub struct App {
     settings: Settings,
-    graph: Snarl<Node>,
-    /// The node shown in the main view (an input being edited, a View or an Info),
-    /// and its view's session.
-    viewing: Option<NodeId>,
-    /// The node whose settings are on the right, and the graph's selection last
-    /// frame (the view and settings change only when it does).
-    selected: Option<NodeId>,
-    last_selection: Option<NodeId>,
+    problem: Problem,
+    shown: Shown,
+    /// Painting the shown end's start, rather than twisting it.
+    painting: bool,
+    /// The shown twists, and the end's twists as last copied between it and the
+    /// session, to tell which side changed.
     session: Session,
-    /// A viewed Sequence input's twists as last copied between it and the session,
-    /// to tell which side changed.
-    synced: Vec<hypersolve_core::Twist>,
+    synced: Vec<Twist>,
+    search: Option<Search>,
+    /// The path chosen from the list; the shortest until one is.
+    picked: Option<Vec<Move>>,
+    ends: Ends,
     timeline: Timeline,
     view: PuzzleView,
-    inspector: Inspector,
     paint: PaintPanel,
+    details: Details,
+    details_of: Option<End>,
     help: bool,
     settings_open: bool,
+    settings_page: settings::Page,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> App {
-        crate::solver::set_context(&cc.egui_ctx);
+        search::set_context(&cc.egui_ctx);
         // Arrows (←, →) aren't in the default proportional font: fall back to Hack.
         let mut fonts = egui::FontDefinitions::default();
         if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
@@ -63,25 +72,157 @@ impl App {
         }
         cc.egui_ctx.set_fonts(fonts);
         let storage = cc.storage;
-        App {
+        let mut app = App {
             settings: storage
                 .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
                 .unwrap_or_default(),
-            graph: storage
-                .and_then(|s| eframe::get_value(s, GRAPH_KEY))
-                .unwrap_or_else(graph::starter),
-            viewing: None,
-            selected: None,
-            last_selection: None,
+            problem: storage
+                .and_then(|s| eframe::get_value(s, PROBLEM_KEY))
+                .unwrap_or_default(),
+            shown: Shown::End(End::From),
+            painting: false,
             session: Session::default(),
             synced: Vec::new(),
+            search: None,
+            picked: None,
+            ends: Ends::default(),
             timeline: Timeline::default(),
             view: PuzzleView::default(),
-            inspector: Inspector::default(),
             paint: PaintPanel::default(),
+            details: Details::default(),
+            details_of: None,
             help: false,
             settings_open: false,
+            settings_page: settings::Page::default(),
+        };
+        if app.settings.solver.preload {
+            search::preload(&app.settings.solver);
         }
+        app.show(Shown::End(End::From));
+        app
+    }
+
+    /// Shows an end or the path, with a fresh session.
+    fn show(&mut self, what: Shown) {
+        self.shown = what;
+        self.timeline = Timeline::default();
+        self.session = Session::default();
+        self.synced.clear();
+        match what {
+            Shown::End(end) => {
+                let e = end.of(&self.problem);
+                // Paint first; twisting needs a finished painting anyway.
+                self.painting = e.base == Base::Painted && e.start().is_err();
+                if let Ok(start) = e.start() {
+                    self.session = Session::starting_at(start, e.base.name());
+                    self.session.set_timeline(&e.twists);
+                }
+                self.synced.clone_from(&e.twists);
+                self.view.settle(&self.settings.camera);
+            }
+            Shown::Path => self.load_path(),
+        }
+        self.session.take_animation();
+    }
+
+    /// Puts the shown path in the session, at its start.
+    fn load_path(&mut self) {
+        if let (Ok(from), Some(path)) = (self.problem.from.state(), self.path()) {
+            self.session = Session::starting_at(from, "From");
+            self.session.set_history(&path, 0);
+            self.session.take_animation();
+        }
+    }
+
+    /// The path chosen, or the shortest found, as twists.
+    fn path(&self) -> Option<Vec<Twist>> {
+        let moves = match &self.picked {
+            Some(m) => m.clone(),
+            None => self.search.as_ref()?.status().paths.first()?.clone(),
+        };
+        self.problem.path(&moves).ok()
+    }
+
+    fn find(&mut self) {
+        let Ok(cube) = self.problem.cube() else {
+            return;
+        };
+        let s = &self.settings;
+        // Stop the old search before starting the new one.
+        self.search = None;
+        self.search = Some(Search::start(cube, &s.solver, &s.limits));
+        self.picked = None;
+        self.show(Shown::Path);
+    }
+
+    /// Whether the shown twists can be edited.
+    fn editable(&self) -> bool {
+        matches!(self.shown, Shown::End(_)) && !self.painting && self.start_error().is_none()
+    }
+
+    /// Why the shown end has no state to twist, if it hasn't.
+    fn start_error(&self) -> Option<String> {
+        match self.shown {
+            Shown::End(end) => end.of(&self.problem).start().err(),
+            Shown::Path => None,
+        }
+    }
+
+    /// Brings the session in line with the problem and search, which may have changed
+    /// since last frame.
+    fn sync(&mut self) {
+        // Results answer the problem they were found for, however it is held.
+        if let Some(s) = &self.search
+            && self.problem.cube() != Ok(s.cube)
+        {
+            self.search = None;
+            self.picked = None;
+            if self.shown == Shown::Path {
+                self.show(Shown::End(End::From));
+            }
+        }
+        match self.shown {
+            Shown::End(end) => {
+                let e = end.of(&self.problem);
+                if let Ok(start) = e.start() {
+                    self.session.set_start(start, e.base.name());
+                    if e.twists != self.synced {
+                        // Changed outside the view: an edit that can be undone.
+                        self.session.edit_to(&e.twists);
+                        self.synced.clone_from(&e.twists);
+                    }
+                } else {
+                    self.painting = true;
+                }
+                self.painting &= e.base == Base::Painted;
+            }
+            Shown::Path => {
+                // A shorter path arrived.
+                if self.path().is_some_and(|p| p != self.session.timeline()) {
+                    self.load_path();
+                }
+            }
+        }
+    }
+
+    /// Writes edits made in the view, timeline or by keys back into the end.
+    fn write_back(&mut self) {
+        if let Shown::End(end) = self.shown
+            && self.editable()
+            && self.session.timeline() != self.synced
+        {
+            self.synced = self.session.timeline().to_vec();
+            end.of_mut(&mut self.problem)
+                .twists
+                .clone_from(&self.synced);
+        }
+    }
+
+    /// Continues from the path's current step: it becomes From.
+    fn use_step_as_from(&mut self) {
+        let done = self.session.twists().to_vec();
+        self.problem.from.twists.extend(done);
+        self.show(Shown::End(End::From));
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -101,107 +242,52 @@ impl App {
             {
                 self.help = !self.help;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let puzzle = matches!(self.scene(), Some(Ok(_)));
-                if let Some(n) = self.viewing.and_then(|n| self.graph.get_node(n)) {
-                    if puzzle && self.session.is_solved() {
-                        ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Solved");
-                        ui.separator();
-                    }
-                    ui.label(format!("Viewing: {}", n.title()));
-                }
-            });
         });
     }
 
-    /// Shows `node` in the main view, with a fresh session.
-    fn view_node(&mut self, node: NodeId) {
-        if Some(node) == self.viewing {
-            return;
-        }
-        self.viewing = Some(node);
-        self.session = Session::default();
-        self.timeline = Timeline::default();
-        if let Some(Ok(scene)) = self.scene() {
-            self.session = Session::starting_at(scene.start, scene.start_label);
-            self.session.set_timeline(&scene.twists);
-            self.session.take_animation();
-            self.synced = scene.twists;
-        }
-    }
-
-    /// Brings the view's session in line with the viewed node, which may have
-    /// changed (or gone) since last frame.
-    fn sync_view(&mut self) {
-        if self
-            .viewing
-            .is_some_and(|n| self.graph.get_node(n).is_none())
-        {
-            self.viewing = None;
-        }
-        if self
-            .selected
-            .is_some_and(|n| self.graph.get_node(n).is_none())
-        {
-            self.selected = None;
-        }
-        if let Some(Ok(scene)) = self.scene() {
-            self.session.set_start(scene.start, &scene.start_label);
-            if !scene.editable {
-                // Keep the timeline's position unless the sequence changed.
-                self.session.set_timeline(&scene.twists);
-            } else if scene.twists != self.synced {
-                // Typed into the node: an edit that can be undone.
-                self.session.edit_to(&scene.twists);
-                self.synced = scene.twists;
+    /// The line above the puzzle: what it shows, and what can be done with it.
+    fn caption(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            match self.shown {
+                Shown::End(end) => {
+                    ui.strong(end.name());
+                    if end.of(&self.problem).base == Base::Painted {
+                        ui.separator();
+                        ui.selectable_value(&mut self.painting, true, "Paint");
+                        ui.add_enabled_ui(self.start_error().is_none(), |ui| {
+                            ui.selectable_value(&mut self.painting, false, "Twist");
+                        });
+                    }
+                }
+                Shown::Path => {
+                    let n = self
+                        .session
+                        .timeline()
+                        .iter()
+                        .filter(|t| !t.is_rotation())
+                        .count();
+                    ui.strong(format!("Path, {n} twist{}", if n == 1 { "" } else { "s" }));
+                    if self.path().is_some() {
+                        if ui.button("Copy").clicked() {
+                            ui.ctx()
+                                .copy_text(crate::state::format_twists(self.session.timeline()));
+                        }
+                        if ui
+                            .button("Continue from here")
+                            .on_hover_text("Make the state shown the new From")
+                            .clicked()
+                        {
+                            self.use_step_as_from();
+                        }
+                    }
+                }
             }
-        }
-    }
-
-    /// Whether the viewed node's twists can be edited in the view.
-    fn editable(&self) -> bool {
-        matches!(
-            self.viewing.and_then(|n| self.graph.get_node(n)),
-            Some(Node::SequenceInput { .. })
-        )
-    }
-
-    /// Whether the viewed node is painted rather than twisted.
-    fn painting(&self) -> bool {
-        matches!(
-            self.viewing.and_then(|n| self.graph.get_node(n)),
-            Some(Node::PaintInput { .. })
-        )
-    }
-
-    /// The puzzle scene of the viewed node, if it shows a puzzle.
-    fn scene(&self) -> Option<Result<Scene, String>> {
-        self.viewing
-            .filter(|&n| {
-                matches!(
-                    self.graph.get_node(n),
-                    Some(Node::SequenceInput { .. } | Node::View { .. })
-                )
-            })
-            .map(|n| graph::scene(&self.graph, n))
-    }
-
-    /// The viewed node, if it is an Info node.
-    fn info(&self) -> Option<NodeId> {
-        self.viewing
-            .filter(|&n| matches!(self.graph.get_node(n), Some(Node::Info)))
-    }
-
-    /// Writes a Sequence input's edits (from the view, timeline or keys) back into
-    /// the node.
-    fn write_back(&mut self) {
-        let Some(n) = self.viewing else { return };
-        if let Some(Node::SequenceInput { twists, .. }) = self.graph.get_node_mut(n)
-            && self.session.timeline() != self.synced
-        {
-            self.synced = self.session.timeline().to_vec();
-            *twists = self.synced.clone();
-        }
+            if !self.painting && self.session.is_solved() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Solved");
+                });
+            }
+        });
     }
 
     fn shortcuts(&mut self, ui: &egui::Ui) {
@@ -209,7 +295,10 @@ impl App {
         if ui.input_mut(|i| i.consume_key(M::NONE, Key::F1)) {
             self.help = !self.help;
         }
-        if ui.ctx().egui_wants_keyboard_input() || !matches!(self.scene(), Some(Ok(_))) {
+        if ui.input_mut(|i| i.consume_key(M::COMMAND, Key::Enter)) {
+            self.find();
+        }
+        if ui.ctx().egui_wants_keyboard_input() || self.painting {
             return;
         }
         let editable = self.editable();
@@ -273,118 +362,98 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.shortcuts(ui);
+        // Edits made by keys count before the ends are drawn (and may be typed in).
+        self.write_back();
 
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-        egui::Panel::bottom("graph")
-            .resizable(true)
-            .default_size(340.0)
-            .min_size(120.0)
+        let shown = match self.shown {
+            Shown::End(end) => Some(end),
+            Shown::Path => None,
+        };
+        let action = egui::Panel::top("ends")
             .show(ui, |ui| {
-                let mut viewer = Viewer::new(&self.graph, self.viewing, ui.visuals());
-                SnarlWidget::new()
-                    .id(graph_id())
-                    .style(crate::graph::viewer::style())
-                    .show(&mut self.graph, &mut viewer, ui);
-            });
-        // A newly selected node gets the settings panel, and the view if it has one.
-        let selection = get_selected_nodes(graph_id(), &ctx).last().copied();
-        if selection != self.last_selection {
-            self.last_selection = selection;
-            self.selected = selection;
-            if let Some(n) = selection
-                && graph::has_view(&self.graph[n])
-            {
-                self.view_node(n);
+                ui.add_space(4.0);
+                let a = self.ends.ui(ui, &mut self.problem, shown);
+                ui.add_space(4.0);
+                a
+            })
+            .inner;
+        match action {
+            Some(ends::Action::Show(end)) => self.show(Shown::End(end)),
+            Some(ends::Action::Swap) => {
+                self.problem.swap();
+                self.show(Shown::End(End::From));
             }
+            Some(ends::Action::Shorten(end)) => {
+                self.problem = Problem::shorten(end.of(&self.problem));
+                self.find();
+            }
+            Some(ends::Action::Details(end)) => self.details_of = Some(end),
+            None => {}
         }
-        self.sync_view();
-        // Searches of removed Solve nodes stop.
-        let graph = &self.graph;
-        crate::solver::retain(|n| matches!(graph.get_node(n), Some(Node::Solve { .. })));
-        let mut added = None;
-        egui::Panel::right("settings")
+
+        let action = egui::Panel::right("search")
             .resizable(true)
             .default_size(300.0)
+            .min_size(230.0)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    added = self.inspector.settings(ui, &mut self.graph, self.selected);
-                });
-            });
-        if let Some(n) = added {
-            self.view_node(n);
-        }
-
-        if self.painting() {
-            let node = self.viewing.and_then(|n| self.graph.get_node_mut(n));
-            if let Some(Node::PaintInput {
-                painting,
-                live_fill,
-            }) = node
-            {
-                let s = &mut self.settings;
-                egui::CentralPanel::default().show(ui, |ui| {
-                    self.paint.ui(
-                        ui,
-                        painting,
-                        live_fill,
-                        ViewParts {
-                            camera: &mut s.camera,
-                            projection: &s.projection,
-                            style: &s.style,
-                            controls: &s.controls,
-                        },
-                    );
-                });
+                results::ui(
+                    ui,
+                    &self.problem,
+                    &mut self.settings.limits,
+                    self.search.as_ref(),
+                    self.picked.as_deref(),
+                )
+            })
+            .inner;
+        match action {
+            Some(results::Action::Find) => self.find(),
+            Some(results::Action::Stop) => {
+                if let Some(s) = &self.search {
+                    s.stop();
+                }
             }
-            self.windows(&ctx);
-            return;
+            Some(results::Action::Pick(m)) => {
+                self.picked = Some(m);
+                self.show(Shown::Path);
+            }
+            None => {}
         }
-        if let Some(info) = self.info() {
-            egui::CentralPanel::default().show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.inspector.facts(ui, &self.graph, info);
-                });
-            });
-            self.windows(&ctx);
-            return;
-        }
+        self.sync();
 
-        let scene = self.scene();
-        let editable = matches!(&scene, Some(Ok(s)) if s.editable);
-        let gray = matches!(&scene, Some(Ok(s)) if s.gray);
+        let editable = self.editable();
         self.timeline.editable = editable;
-        // A timeline only when there are twists to play or edit.
-        if matches!(&scene, Some(Ok(s)) if s.editable || !s.twists.is_empty()) {
+        if !self.painting && (editable || !self.session.timeline().is_empty()) {
             egui::Panel::bottom("timeline")
                 .resizable(false)
                 .show(ui, |ui| self.timeline.ui(ui, &mut self.session));
         }
-        egui::CentralPanel::default().show(ui, |ui| match &scene {
-            None => {
-                ui.centered_and_justified(|ui| {
-                    ui.weak(
-                        "Click a Sequence input, Paint input, View or Info node in the graph \
-                         below to see it here.",
-                    );
-                });
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.caption(ui);
+            let s = &mut self.settings;
+            if let (Shown::End(end), true) = (self.shown, self.painting) {
+                let e = end.of_mut(&mut self.problem);
+                self.paint.ui(
+                    ui,
+                    &mut e.painting,
+                    &mut e.live_fill,
+                    ViewParts {
+                        camera: &mut s.camera,
+                        projection: &s.projection,
+                        style: &s.style,
+                        controls: &s.controls,
+                    },
+                );
+                return;
             }
-            Some(Err(e)) => {
-                ui.centered_and_justified(|ui| {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
-                });
-            }
-            Some(Ok(_)) => {
-                let s = &mut self.settings;
-                let view = ViewSettings {
-                    camera: &mut s.camera,
-                    projection: &s.projection,
-                    style: &s.style,
-                    controls: &s.controls,
-                    editable,
-                    gray,
-                };
-                self.view.ui(ui, &mut self.session, view);
-            }
+            let view = ViewSettings {
+                camera: &mut s.camera,
+                projection: &s.projection,
+                style: &s.style,
+                controls: &s.controls,
+                editable,
+            };
+            self.view.ui(ui, &mut self.session, view);
         });
         self.timeline
             .tick(&ctx, &mut self.session, self.view.is_idle());
@@ -394,57 +463,51 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
-        eframe::set_value(storage, GRAPH_KEY, &self.graph);
-    }
-}
-
-/// Helpers for `screens.rs`, standing in for clicks.
-#[cfg(test)]
-impl App {
-    /// Selects (and views, if it has a view) the first node titled `title`.
-    pub fn show_node(&mut self, title: &str) {
-        let (n, node) = self
-            .graph
-            .node_ids()
-            .find(|(_, n)| n.title() == title)
-            .expect("a node with that title");
-        let viewable = graph::has_view(node);
-        self.selected = Some(n);
-        if viewable {
-            self.view_node(n);
-        }
-    }
-
-    /// Adds a node from the catalog below the others, and shows it.
-    pub fn add_and_show(&mut self, catalog: &[crate::graph::model::CatalogEntry], title: &str) {
-        let (_, _, make) = catalog
-            .iter()
-            .find(|(t, _, _)| *t == title)
-            .expect("in the catalog");
-        let n = self.graph.insert_node(egui::pos2(0.0, 230.0), make());
-        self.selected = Some(n);
-        if graph::has_view(&self.graph[n]) {
-            self.view_node(n);
-        }
-    }
-
-    pub fn open_windows(&mut self) {
-        self.help = true;
-        self.settings_open = true;
+        eframe::set_value(storage, PROBLEM_KEY, &self.problem);
     }
 }
 
 impl App {
-    /// The Settings and Help windows.
+    /// The Settings, Details and Help windows.
     fn windows(&mut self, ctx: &egui::Context) {
         egui::Window::new("Settings")
             .collapsible(false)
             .open(&mut self.settings_open)
-            .default_width(380.0)
+            .default_width(420.0)
+            .default_height(600.0)
             .vscroll(true)
             .show(ctx, |ui| {
-                crate::panels::settings::ui(ui, &mut self.settings)
+                settings::ui(ui, &mut self.settings, &mut self.settings_page)
             });
+        if let Some(end) = self.details_of {
+            let mut open = true;
+            egui::Window::new(format!("Details of {}", end.name()))
+                .id(egui::Id::unique("details window"))
+                .collapsible(false)
+                .open(&mut open)
+                .show(ctx, |ui| self.details.ui(ui, end.of(&self.problem)));
+            if !open {
+                self.details_of = None;
+            }
+        }
         crate::panels::help::window(ctx, &mut self.help);
+    }
+}
+
+/// Helpers for `screens.rs`.
+#[cfg(test)]
+impl App {
+    pub fn problem(&mut self) -> &mut Problem {
+        &mut self.problem
+    }
+
+    pub fn searching(&self) -> bool {
+        self.search
+            .as_ref()
+            .is_some_and(|s| s.status().is_running())
+    }
+
+    pub fn settings(&mut self) -> &mut Settings {
+        &mut self.settings
     }
 }

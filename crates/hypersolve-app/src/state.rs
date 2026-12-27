@@ -368,12 +368,6 @@ pub fn format_twists(twists: &[Twist]) -> String {
     Notation::Standard.format_sequence(twists)
 }
 
-/// Generators in the one display notation.
-pub fn format_moves(moves: &[Move]) -> String {
-    let twists: Vec<Twist> = moves.iter().map(|m| m.twist()).collect();
-    format_twists(&twists)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

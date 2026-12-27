@@ -6,7 +6,6 @@ members = [
     "crates/hypersolve",
     "crates/hypersolve-app",
 ]
-exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
