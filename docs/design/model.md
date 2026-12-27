@@ -1,4 +1,4 @@
-# Puzzle model (M1)
+# Puzzle model
 
 Conventions in `crates/hypersolve-core`. Everything is derived from one formula,
 `geometry::cell_rotation`, and checked against the slow `oracle::Oracle`.
@@ -12,12 +12,11 @@ R/L = ±X, U/D = ±Y, F/B = ±Z, O/I = ±W.
 A twist of the cell with normal `n` about direction `d` (sum of 1–3 neighboring
 normals) is the clockwise 90°/180°/120° rotation about `d`, where clockwise is
 taken in the cell's 3-space oriented so `(b1, b2, b3)` is right-handed when
-`det(b1, b2, b3, n) = -1`. This reproduces the previous implementation's
-conventions (`RU` maps +W→+Z; `RUFO` = `RO` then `RU`), including its O-cell
-reversal, without special cases.
+`det(b1, b2, b3, n) = -1`. So `RU` maps +W to +Z, and `RUFO` is `RO` then
+`RU`, with no special case for the O cell.
 
-`Twist` is stored in a normal form: `{2}X d` becomes a twist of the opposite cell
-(this fixes the old `{2}` formatting bug), and `{1-2}` rotations live on the first
+`Twist` is stored in a normal form: `{2}X d` becomes a twist of the opposite cell,
+and `{1-2}` rotations live on the first
 of R, U, F, O whose axis they fix. Equal twists compare equal.
 
 ## State
@@ -53,10 +52,3 @@ by the inverse twist of the opposite cell. Any frame is at most two `{1-2}` twis
   (all cells and layers) reduce to generators + frame exactly.
 - Standard and MC4D notation round-trip for every twist.
 
-## Differences from the old implementation
-- MC4D output still writes face half turns as two quarter turns, but a scramble is
-  now checked by comparing states, not tokens.
-- The `Cube` display string (`15 hex : 15 base-12`) uses this crate's A4 encoding;
-  it is not the research project's key format.
-- Scramble *sequences* (solve a random state, invert) wait for the M5 solver;
-  `Cube::random` and `Cube::from_index` are in place.

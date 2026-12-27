@@ -1,4 +1,4 @@
-# Tables, filters and bounds (M4)
+# Tables
 
 Crate `hypersolve-tables`. Measured on a Ryzen (Zen 4, 16 threads, AVX-512),
 about 10 GB RAM.
@@ -9,6 +9,9 @@ table under a move set only if it is *well defined* there: the child's coordinat
 depends only on the parent's coordinate and the move. `coord::check_well_defined`
 tests this on random states. The move set must also be closed under inverses
 (pull steps search backwards).
+
+A table's distances are lower bounds only in searches over the moves it was built
+with, or fewer. Optimal search needs tables built with all 92.
 
 | Coordinate | Size | Meaning |
 |---|---|---|
@@ -26,8 +29,8 @@ All three are well defined under all 92 moves.
 with rank(X^S) a function of rank(X). Only **6, 8 and 6** of the 384 frames act on
 K4, C3 and IO. Renormalization (re-fixing LDBO) moves piece homes, so per-position
 coordinates are scrambled by most frames. Sym-reduced tables therefore need
-coordinates designed around the frames that preserve the phase's subgroup. That work
-is deferred to E2/M5; the pinned test makes any change visible.
+coordinates designed around the frames that preserve the phase's subgroup. A pinned
+test makes any change visible.
 
 ## Distance tables
 `table::build(coord, moves, encoding, options)` does a parallel BFS over coordinate
@@ -37,7 +40,7 @@ values:
   or `Window { base }` (2 bits, the distance clamped to `base..=base + 3`, built by
   converting a Nibble build). A Window entry can be read without context, unlike
   Mod3, and is exact inside its window; the optimal solver keeps K4 this way (base
-  5) so it can bound symmetry views of a state (see `optimal.md`, E11).
+  5) so it can bound symmetry views of a state (see `optimal.md`).
   A Nibble build stops after depth 14. Entries deeper than that keep the value 15,
   meaning "at least 15", which is still a valid lower bound. Such tables are *capped*
   (`beyond()` counts those entries).
@@ -72,32 +75,10 @@ These are `Copy` slices with constant shifts. The generic `get` branches on the
 encoding and re-derives the storage on every call, and costs 4.7 ns per random
 probe against 3.3 ns for a view.
 
-## Ball filters
-`filter::FuseFilter` wraps xorf binary fuse filters (8- or 16-bit fingerprints) over
-distinct u64 keys. It can be built in memory or memory-mapped from a file without
-copying.
-
-- A `BallBound` returns radius + 1 on a miss and 0 on a hit. It is sound because a
-  filter has no false negatives.
-- Keys are the class (frames × inversion) representative
-  (`Cube::representative`, about 0.2 µs) hashed to 64 bits.
-- When building balls by class, expand both X and X⁻¹. Classes include inverses, and
-  the neighbors of X⁻¹ are not conjugates of the neighbors of X. Expanding X alone
-  gave 711 classes at depth 3 instead of 850.
-
-| Filter | Bits/key | Measured FP | Probe, 1M keys (cached) | Probe, 64M keys (DRAM) |
-|---|---|---|---|---|
-| W8 | ≈ 9 | < 0.6% | 4.5 ns | 32 ns |
-| W16 | ≈ 18 | < 0.01% | 5.7 ns | 33 ns |
-
-The DRAM figures are for *independent* probes, which the out-of-order core overlaps.
-A dependent chain of probes pays full latency (the research measured about 787 ns
-with page misses). So searches should batch frontier probes.
-
 ## Class ball
 `class_ball::ClassBall` holds every class within a radius of solved under the 92
 moves (frames × inversion), with its distance. The optimal solver uses radius 6:
-116.5M classes, 522 MB, built in 15 s (1.85 GB peak). File kind 5, `{name}-r{radius}-classes.hstab`.
+116.5M classes, 548 MB, built in 8.5 s. File kind 5, `{name}-r{radius}-classes.hstab`.
 
 - **Slots.** 32 bits: a 29-bit tag from the hash of the representative and the
   distance in 3 bits. Buckets are 16 slots (one cache line), placed by the hash's
@@ -108,25 +89,17 @@ moves (frames × inversion), with its distance. The optimal solver uses radius 6
   reported inside with probability about 2⁻²⁹ per slot compared. So a miss is
   proof, and a hit must be verified (the optimal solver checks that each tail ends
   solved).
-- **Build.** Exact sorted layers up to radius − 1. The last layer goes into a
-  concurrent table of whole 64-bit hashes, sized from the growth of the earlier
-  layers. That table is then compacted into tagged slots, one distance at a time.
-  Neighbors of a class are those of its representative and of the
-  representative's inverse.
+- **Build.** Exact sorted layers up to radius − 1. All layers go
+  straight into the tagged slots, one distance at a time and the last one as it is
+  generated, so building needs little more memory than the table. Its size comes from
+  the known layer counts.
+  Neighbors of a class are those of its representative *and* of the representative's
+  inverse: the neighbors of X⁻¹ are not conjugates of those of X, and expanding X
+  alone gave 711 classes at depth 3 instead of 850.
 - **Probes.** About 20 ns when cached, and 140 ns from DRAM if not prefetched. The
   solver prefetches every leaf's bucket before reading any.
-- **Radius 7** would hold about 7e9 classes (33 GB), so it is out of reach.
-
-## Lower bounds
-`bound::LowerBound` is the one interface for heuristics:
-
-- `TableBound` gives the coordinate distance. Nibble tables are a direct lookup; Mod3
-  tables need a descent and are for roots only.
-- `Max` takes the largest of several bounds.
-- `BallBound` is the ball filter above.
-
-A table built over restricted moves is admissible only in searches over those same
-moves. Optimal search needs tables built with all 92.
+- **Radius 7** would hold about 7e9 classes (33 GB). It is supported, taking about 36 GB
+  and 10 minutes to build by extrapolation, but has never been built.
 
 ## File format
 A file is a 4096-byte header followed by a payload, so the payload is page-aligned

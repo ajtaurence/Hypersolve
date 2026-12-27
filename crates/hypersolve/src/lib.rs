@@ -23,3 +23,8 @@ pub use optimal::{
 pub use scramble::Scramble;
 pub use stop::Stop;
 pub use tables::FastTables;
+
+/// Compiles the examples in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct Readme;

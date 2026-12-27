@@ -1,4 +1,4 @@
-# Symmetry (M2)
+# Symmetry
 
 Implemented in `crates/hypersolve-core/src/symmetry.rs`, tested in
 `tests/symmetry.rs`.
@@ -20,7 +20,7 @@ the double coset `Rot·X·Rot`, which is why all of the following preserve it.
   renormalized frames, but the 768 images `conj(X, S)` and `conj(X⁻¹, S)` still form
   a closed class (tested), so `Cube::canonical` is a class invariant.
 
-## Fast class representatives (M6)
+## Fast class representatives
 `Cube::representative` gives every member of a class the same state from the class.
 It differs from `canonical`, but costs about 0.2 µs instead of 26 µs. It is the key
 of the class ball (`tables.md`, `optimal.md`).
@@ -104,12 +104,3 @@ Frame-only counts match the research project exactly; every symmetric image of e
 state at depth ≤ 4 lies at the same depth. Conjugation matches the oracle for all
 384 frames.
 
-## Baseline speed (scalar, Zen 4, `research/m2-sym-baseline`)
-| Operation | Time |
-|---|---|
-| apply move | 15.4 ns |
-| conjugate | 40.9 ns |
-| canonical (brute force, 768 conjugations) | 31.1 µs |
-
-M3 targets: single-digit ns moves; a canonical key near the research project's
-pivot-signature method (≈ 88 ns AVX-512, ≈ 150 ns scalar).

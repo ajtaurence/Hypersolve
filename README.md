@@ -1,68 +1,142 @@
 # Hypersolve
 
-A highly optimized library (and, later, CLI) for solving the 2^4 Rubik's cube
-in the slice-turn metric (STM).
+A fast solver for the [2<sup>4</sup> Rubik's cube](https://hypercubing.xyz/puzzles/2x2x2x2/),
+as a desktop app and a Rust library.
 
-> **Status:** ground-up rewrite in progress on the `rewrite` branch. The
-> previous implementation is preserved at the `legacy-v1` tag.
+![The app, showing an 8-twist scramble solved in 6 twists](docs/images/app.png)
 
-## Goals
-- True random-state scrambles.
-- Fast near-optimal solving, multi-threaded.
-- Optimal and n-shortest solutions; upper and lower bounds on optimal length.
-- Algorithm search over equivalence classes of states (e.g. orientation only).
-- AVX-512, SSSE3 and portable scalar kernels, selected at runtime.
-- Fits in ~16 GB by default, with presets for smaller or larger machines.
+> **Status:** in development, and usable. This is a ground-up rewrite on the `rewrite`
+> branch. Expect the library's API, the app's layout and the table files to change.
+> The original command-line version is at the
+> [`legacy-v1`](https://github.com/ajtaurence/Hypersolve/tree/legacy-v1) tag.
 
-## Layout
-- `crates/hypersolve-core` — puzzle model, moves, notation, symmetry, SIMD kernels.
-- `crates/hypersolve-tables` — coordinates, table generation, packed tables, filters.
-- `crates/hypersolve` — solvers and the public API.
-- `docs/design` — design notes distilled from experiments.
-- `research/` — git-ignored local experiments.
+## What it does
 
-## Fast solving
-```rust
-use hypersolve::{FastOptions, FastSolver, FastTables};
+- **Finds short solutions fast.** Random states average about 19 moves after one second
+  on 16 threads.
+- **Finds optimal solutions** and proves them, for states up to about 11 moves from
+  solved. It can also list the next shortest ones.
+- **Bounds the distance** of any state from both ends. For a random state that is
+  usually something like 12 to 19: proving much more is out of reach.
+- **Goes from any state to any other**, not only to solved. Shortening a sequence is
+  one case of that.
+- **Makes random-state scrambles** from a seed that anyone can check them against
+  (library only for now).
+
+Lengths are in the slice-turn metric (STM): any twist of one cell is one move, and
+rotating the whole puzzle is free.
+
+## Running the app
+
+You need [Rust](https://www.rust-lang.org/tools/install) 1.95 or later.
+
+```sh
+git clone --branch rewrite https://github.com/ajtaurence/Hypersolve.git
+cd Hypersolve
+cargo run --release -p hypersolve-app
+```
+
+The first search builds the solvers' tables, which takes about a minute, 2 GB of memory
+and 1.3 GB of disk space. After that they load in about a second and use 1.3 GB of
+memory. Settings → Search can trade speed for less memory, or more memory for speed.
+
+It is developed on Linux. Windows and macOS should work but haven't been tried.
+
+### Using it
+
+Set **From** to the state you have and **To** to the state you want, then press
+**Find paths**. Each is a solved, painted or random start, plus any twists after it.
+
+| To | Do this |
+|---|---|
+| Solve a scramble | Type or paste it into From |
+| Solve a puzzle in your hands | Choose Painted in From and copy its stickers |
+| Shorten a sequence | Type it into From and press Shorten |
+| Get from one state to another | Set both From and To |
+
+Help (F1) lists the mouse and keyboard controls. Twists can be written in
+[standard notation](https://hypercubing.xyz/notation/) or MC4D's.
+
+## Using the library
+
+```rust,no_run
+use hypersolve::{FastOptions, FastSolver, FastTables, OptimalOptions, OptimalSolver, OptimalTables};
+use hypersolve_core::{Cube, moves::to_moves, notation::parse_sequence};
 use hypersolve_tables::{store::TableStore, table::BuildOptions};
 
-// About 470 MB of tables. The first run builds them in about 30 s and saves them to
-// $HYPERSOLVE_DATA_DIR or the platform data directory; later runs load them in about 0.1 s.
-let tables = FastTables::load(&TableStore::default(), BuildOptions::default())?;
-let solver = FastSolver::new(tables);
-let result = solver.solve(&cube, &FastOptions::default()); // 1 s, all cores
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (moves, _rotation) = to_moves(parse_sequence("RU IF2 LB UO DF RB OU IR")?);
+    let cube = Cube::SOLVED.apply_all(moves);
+
+    // Tables are built and saved on first use, then loaded.
+    let store = TableStore::default();
+
+    // A short solution: one second on every core by default.
+    let fast = FastSolver::new(FastTables::load(&store, BuildOptions::default())?);
+    let short = fast.solve(&cube, &FastOptions::default()).solution;
+
+    // The three shortest solutions, and a proven lower bound if time runs out first.
+    let optimal = OptimalSolver::new(OptimalTables::load(&store, BuildOptions::default())?);
+    let options = OptimalOptions {
+        max_solutions: 3,
+        time_limit: Some(std::time::Duration::from_secs(10)),
+        ..OptimalOptions::default()
+    };
+    let result = optimal.solve(&cube, &options);
+    println!("{short:?}\n{:?}\nat least {}", result.solutions, result.lower_bound);
+    Ok(())
+}
 ```
-Random states average about 19.6 moves after 1 s (16 threads), and 20.05 after 0.1 s. See
-`docs/design/fast-solver.md`.
 
-## Optimal solving and lower bounds
-```rust
-use hypersolve::{OptimalOptions, OptimalSolver, OptimalTables};
+`BoundsSolver` runs both at once and reports each improvement, and `scramble` makes and
+verifies scrambles. The crates aren't published yet, so use a git dependency, or
+`cargo doc --open` in a clone to read the documentation.
 
-// About 790 MB of tables (K4, two small 92-move tables, and every symmetry class
-// within 6 moves of solved).
-let solver = OptimalSolver::new(OptimalTables::load(&TableStore::default(), BuildOptions::default())?);
-let best = solver.solve(&cube, &OptimalOptions::default()); // an optimal solution
-let ten = solver.solve(&cube, &OptimalOptions { max_solutions: 10, ..Default::default() });
-let bound = solver.solve(&cube, &OptimalOptions {
-    time_limit: Some(std::time::Duration::from_secs(10)),
-    ..Default::default()
-}).lower_bound; // proven: the distance is at least this
+Tables are kept in `$HYPERSOLVE_DATA_DIR`, or else the platform's data folder
+(`~/.local/share/hypersolve` on Linux).
+
+## How it works
+
+The fast solver takes a state through a chain of three subgroups, searching many
+symmetric versions of it at once. The optimal solver is an iterative-deepening search
+that ends early in a table of every state within 6 moves of solved, stored once for each
+class of up to 768 symmetric states. Both use AVX-512 when the CPU has it, SSSE3 when it
+doesn't, and portable code elsewhere.
+
+The [design notes](docs/design/README.md) have the details and measurements.
+
+| Path | Contents |
+|---|---|
+| `crates/hypersolve-core` | Puzzle model, moves, notation, symmetry and SIMD kernels |
+| `crates/hypersolve-tables` | Building, storing and loading tables |
+| `crates/hypersolve` | The solvers and scrambles |
+| `crates/hypersolve-app` | The desktop app |
+
+## Goals
+
+- **Partial goals**: solve some pieces and ignore the rest, such as orientation only.
+- **Restricted moves**: search with only the twists you allow.
+- **Scrambles in the app**, with their seeds and a way to verify them.
+- **[Hyperspeedcube](https://hypercubing.xyz/software/hyperspeedcube/) logs**: import a
+  solve, and see where it could have been shorter.
+- **Better bounds** for random states, from above and below.
+
+## Development
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 ```
-States up to 10 moves from solved are solved optimally in under a second, and random
-states get a proven lower bound of 12 in about 8 s. See `docs/design/optimal.md`.
 
-## Bounds from both ends
-```rust
-use hypersolve::{BoundsOptions, BoundsSolver};
+Tests that need the solvers' tables are ignored by default. Run them one at a time, since
+each can load over 1 GB:
 
-// Both solvers' tables, about 1.26 GB.
-let solver = BoundsSolver::load(&TableStore::default(), BuildOptions::default())?;
-let r = solver.solve_with(&cube, &BoundsOptions::default(), &mut |p| {
-    // Called whenever a bound improves; `p.witness` solves the cube in `p.upper()`.
-    println!("{} ..= {:?} after {:?}", p.lower, p.upper(), p.elapsed);
-});
-// r.lower is proven; r.solution is the best solution found (optimal if r.is_optimal()).
+```sh
+cargo test --release --workspace -- --ignored --test-threads=1
 ```
-The fast solver works down from above while the optimal search rules out lengths from
-below; they stop when the bounds meet or the time runs out (10 s by default).
+
+If building the app runs out of memory, limit the jobs, for example with `cargo build -j4`.
+
+## License
+
+[MIT](LICENSE)
