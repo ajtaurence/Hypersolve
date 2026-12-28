@@ -39,8 +39,8 @@ values:
 - Encodings: `Mod3` (2 bits, the distance mod 3), `Nibble` (4 bits, exact up to 14),
   or `Window { base }` (2 bits, the distance clamped to `base..=base + 3`, built by
   converting a Nibble build). A Window entry can be read without context, unlike
-  Mod3, and is exact inside its window; the optimal solver keeps K4 this way (base
-  5) so it can bound symmetry views of a state (see `optimal.md`).
+  Mod3, and is exact inside its window; the optimal solver kept K4 this way (base
+  5) to bound symmetry views of a state (see `optimal.md`).
   A Nibble build stops after depth 14. Entries deeper than that keep the value 15,
   meaning "at least 15", which is still a valid lower bound. Such tables are *capped*
   (`beyond()` counts those entries).
@@ -77,10 +77,10 @@ probe against 3.3 ns for a view.
 
 ## Class ball
 `class_ball::ClassBall` holds every class within a radius of solved under the 92
-moves (frames × inversion), with its distance. The optimal solver uses radius 6:
-116.5M classes, 548 MB, built in 8.5 s. File kind 5, `{name}-r{radius}-classes.hstab`.
+moves (frames × inversion), with its distance. The optimal solver uses radius 5 or 4 to
+finish solutions: 1.95M classes and 9 MB for 5. Radius 6 is 116.5M classes and 548 MB. File kind 5, `{name}-r{radius}-classes.hstab`.
 
-- **Slots.** 32 bits: a 29-bit tag from the hash of the representative and the
+- **Slots.** 32 bits: a 29-bit tag from the class hash (`symmetry.md`) and the
   distance in 3 bits. Buckets are 16 slots (one cache line), placed by the hash's
   high bits and probed linearly, at most 85% full.
 - **Approximate in one direction only.** A class in the ball is always found, at no
@@ -97,9 +97,20 @@ moves (frames × inversion), with its distance. The optimal solver uses radius 6
   inverse: the neighbors of X⁻¹ are not conjugates of those of X, and expanding X
   alone gave 711 classes at depth 3 instead of 850.
 - **Probes.** About 20 ns when cached, and 140 ns from DRAM if not prefetched. The
-  solver prefetches every leaf's bucket before reading any.
-- **Radius 7** would hold about 7e9 classes (33 GB). It is supported, taking about 36 GB
-  and 10 minutes to build by extrapolation, but has never been built.
+  solver looked up every leaf here before it had the cell filter, prefetching first.
+- **Radius 7** would take 33 GB. The optimal solver can use a file of that sphere instead,
+  read in order (`frontier::Frontier`, file kind 6; see `optimal.md`).
+
+`h1_ball::H1Ball` (file kind 7) holds the classes of H1 near solved under its own moves,
+for the fast solver's two-phase search (see `fast-solver.md`): exact-distance sets up to 7
+moves, and a filter of cell hashes for 8.
+
+## Cell filter
+`cell_filter::CellFilter` (file kind 8, `stm-r{radius}-cells-{size}m.hstab`) is a blocked
+Bloom filter of the `Cube::cell_hash` of every state within a radius under the 92 moves,
+for all four axes and for the inverses. Each key sets 3 bits in one cache line. It tells for
+all the twists of a cell at once whether any may lead within the radius, and never misses
+one. Sizes and speeds are in `optimal.md`.
 
 ## File format
 A file is a 4096-byte header followed by a payload, so the payload is page-aligned

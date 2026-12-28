@@ -16,6 +16,9 @@ use crate::twist::{Layer, Twist, cell_twists};
 /// The cells whose twists are the generators, in move-index order.
 pub const MOVE_FACES: [Face; 4] = [Face::I, Face::R, Face::U, Face::F];
 
+/// See [`Move::axis`]; tested against the moves.
+const MOVE_AXES: [usize; 4] = [3, 0, 1, 2];
+
 /// Twists per cell.
 pub const TWISTS_PER_FACE: usize = 23;
 
@@ -117,6 +120,12 @@ impl Move {
     /// The order of the twist (2, 3 or 4).
     pub const fn order(self) -> u8 {
         generated::MOVE_ORDER[self.0 as usize]
+    }
+
+    /// The bit of a position's index that tells whether this move's cell holds it (or,
+    /// for all positions, whether it doesn't).
+    pub const fn axis(self) -> usize {
+        MOVE_AXES[self.0 as usize / TWISTS_PER_FACE]
     }
 
     /// The table of all generator states, in index order (for SIMD kernels).

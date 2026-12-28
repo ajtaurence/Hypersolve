@@ -27,6 +27,7 @@ use hypersolve_tables::table::{DepthTable, Mod3View, NibbleView};
 
 use crate::stop::Stop;
 use crate::tables::FastTables;
+use crate::two_phase::{PhaseOne, TwoPhase};
 
 /// When to stop searching.
 #[derive(Clone, Debug)]
@@ -79,7 +80,7 @@ pub struct FastResult {
     pub elapsed: Duration,
 }
 
-struct Shared<'a> {
+pub(crate) struct Shared<'a> {
     best: AtomicU8,
     stop: AtomicBool,
     deadline: Option<Instant>,
@@ -92,6 +93,49 @@ struct Shared<'a> {
     #[allow(clippy::type_complexity)]
     on_solution: Mutex<&'a mut (dyn FnMut(&[Move]) + Send)>,
 }
+
+impl Shared<'_> {
+    /// The length to beat; `u8::MAX` means none yet.
+    #[inline(always)]
+    pub(crate) fn best(&self) -> u8 {
+        self.best.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn should_stop(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+            || self.deadline.is_some_and(|d| Instant::now() >= d)
+            || self
+                .external_stop
+                .is_some_and(|x| x.load(Ordering::Relaxed))
+            || self.user_stop.is_some_and(|x| x.load(Ordering::Relaxed))
+    }
+
+    /// Records a solution of an image of `original`, if it is the shortest yet.
+    pub(crate) fn report(&self, original: &Cube, path: &[Move], frame: SignedPerm, inverse: bool) {
+        let solution = map_back(path, frame, inverse);
+        assert!(
+            original.apply_all(solution.iter().copied()).is_solved(),
+            "fast solver produced a wrong solution"
+        );
+        let len = path.len();
+        let mut found = self.found.lock().unwrap();
+        if len < usize::from(self.best()) {
+            self.best.store(len as u8, Ordering::Relaxed);
+            (self.on_solution.lock().unwrap())(&solution);
+            *found = Some(solution);
+            if len <= usize::from(self.target) {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// How long the three-phase search runs before the two-phase one takes over, in seconds
+/// times threads. It finds a solution of about 20 in that time, which the two-phase
+/// search alone could be without for seconds.
+const LEAD: f64 = 4.0;
+/// The most of a time limit it may take.
+const LEAD_SHARE: f64 = 0.25;
 
 /// A symmetric image of the state to search: its conjugate by `symmetry`, of the
 /// inverse state if `inverse`.
@@ -277,6 +321,8 @@ struct Worker<'a, K> {
     /// Nodes per phase.
     phase_nodes: [u64; 3],
     phase3_roots: u64,
+    /// When to hand over to the two-phase search.
+    until: Option<Instant>,
     stopped: bool,
 }
 
@@ -291,20 +337,14 @@ impl<K: Kernel> Worker<'_, K> {
             return true;
         }
         if self.nodes & 0xfff == 0 {
-            let s = self.shared;
-            if s.stop.load(Ordering::Relaxed)
-                || s.deadline.is_some_and(|d| Instant::now() >= d)
-                || s.external_stop.is_some_and(|x| x.load(Ordering::Relaxed))
-                || s.user_stop.is_some_and(|x| x.load(Ordering::Relaxed))
-            {
-                self.stopped = true;
-            }
+            self.stopped =
+                self.shared.should_stop() || self.until.is_some_and(|t| Instant::now() >= t);
         }
         self.stopped
     }
 
     fn best(&self) -> u8 {
-        self.shared.best.load(Ordering::Relaxed)
+        self.shared.best()
     }
 
     fn last_face(&self) -> usize {
@@ -677,24 +717,8 @@ impl<K: Kernel> Worker<'_, K> {
 
     /// Records the solution in `path`.
     fn report(&mut self) {
-        let s = self.shared;
-        let len = self.path.len();
-        let solution = map_back(&self.path, self.frame, self.inverse);
-        assert!(
-            self.original
-                .apply_all(solution.iter().copied())
-                .is_solved(),
-            "fast solver produced a wrong solution"
-        );
-        let mut found = s.found.lock().unwrap();
-        if len < s.best.load(Ordering::Relaxed) as usize {
-            s.best.store(len as u8, Ordering::Relaxed);
-            (s.on_solution.lock().unwrap())(&solution);
-            *found = Some(solution);
-            if len <= s.target as usize {
-                s.stop.store(true, Ordering::Relaxed);
-            }
-        }
+        self.shared
+            .report(&self.original, &self.path, self.frame, self.inverse);
     }
 }
 
@@ -703,6 +727,8 @@ impl<K: Kernel> Worker<'_, K> {
 pub struct FastSolver {
     tables: FastTables,
     lists: MoveLists,
+    /// For the two-phase search, if it has its table.
+    phase_one: Option<PhaseOne>,
 }
 
 struct Job<'a> {
@@ -711,6 +737,7 @@ struct Job<'a> {
     shared: &'a Shared<'a>,
     original: Cube,
     task: Task,
+    two_phase: Option<(&'a TwoPhase<'a>, Instant)>,
 }
 
 impl WithKernel for Job<'_> {
@@ -743,9 +770,27 @@ impl WithKernel for Job<'_> {
             nodes: 0,
             phase_nodes: [0; 3],
             phase3_roots: 0,
+            until: self.two_phase.map(|t| t.1),
             stopped: false,
         };
-        let exhausted = w.run(&root);
+        let mut exhausted = w.run(&root);
+        let mut ends = 0;
+        if let Some((search, _)) = self.two_phase
+            && !exhausted
+            && !self.shared.should_stop()
+        {
+            let finished;
+            (finished, ends) = search.run(k);
+            if finished {
+                // All that is left are solutions with a long phase 1 or 2, which the
+                // three phases get to in the end.
+                (w.until, w.stopped) = (None, false);
+                w.path.clear();
+                w.endpoints = 0;
+                exhausted = w.run(&root);
+            }
+        }
+        w.phase_nodes[0] += ends;
         (w.phase_nodes, w.phase3_roots, exhausted)
     }
 }
@@ -753,6 +798,7 @@ impl WithKernel for Job<'_> {
 impl FastSolver {
     pub fn new(tables: FastTables) -> FastSolver {
         FastSolver {
+            phase_one: tables.h1_ball.is_some().then(PhaseOne::new),
             tables,
             lists: MoveLists::new(),
         }
@@ -835,6 +881,16 @@ impl FastSolver {
             found: Mutex::new(None),
             on_solution: Mutex::new(on_solution),
         };
+        let two_phase = self.phase_one.as_ref().map(|t| {
+            let ball = self.tables.h1_ball.as_ref().expect("loaded with it");
+            let lead = Duration::from_secs_f64(LEAD / tasks.len().max(1) as f64);
+            let lead = options
+                .time_limit
+                .map_or(lead, |t| lead.min(t.mul_f64(LEAD_SHARE)));
+            let search = TwoPhase::new(t, &self.tables.k4, ball, &shared, *cube);
+            (search, start + lead)
+        });
+        let two_phase = two_phase.as_ref().map(|(search, until)| (search, *until));
         let mut phase_nodes = [0u64; 3];
         let mut phase3_roots = 0;
         let all_exhausted = std::thread::scope(|scope| {
@@ -847,6 +903,7 @@ impl FastSolver {
                         shared: &shared,
                         original: *cube,
                         task,
+                        two_phase,
                     };
                     scope.spawn(move || kernels::dispatch(job))
                 })

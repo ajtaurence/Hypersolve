@@ -43,14 +43,15 @@ length limit, finishing without a path proves that none exists.
 
 | Choice | Memory | Effect |
 |---|---|---|
-| Fast solver off | −494 MB | no quick paths |
-| Optimal solver off | −826 MB | no lower bounds |
-| Distance table (class ball) to 4 twists, not 6 | −548 MB | about 70 times slower at ruling out 10 moves |
-| to 5 twists | −539 MB | about 17 times slower (2.2 s instead of 0.13) |
-| to 7 twists | +33 GB | about 10 times faster; an estimate, never built |
-| Tables mapped, not copied | reclaimable by the OS | fast solver 4% slower; optimal about the same (with the files cached) |
+| Fast solver off | −1.6 GB | no quick paths |
+| Two-phase search off | −1.1 GB | paths about 1.6 twists longer after the first second |
+| Optimal solver off | −1.1 GB | no lower bounds |
+| Distance table of 0.5 GB | −0.5 GB | about half as fast |
+| Distance table of 17 MB | −1.1 GB | about 30 times slower at ruling out 10 moves (0.34 s instead of 0.012), more beyond |
+| Distance table on disk, to 7 twists | up to 6 GB more while searching, 7.6 GB of disk | about half as fast; built on request in Settings (about 10 minutes) |
+| Tables mapped, not copied | reclaimable by the OS | fast solver 4% slower; optimal up to a third slower (with the files cached) |
 
-There are also thread counts for each solver, the fast solver's symmetric images, and
+There are also thread counts for each solver and
 the table folder. Tables load on first use (or at startup, by a setting),
 one solver at a time, and are replaced when their settings change.
 

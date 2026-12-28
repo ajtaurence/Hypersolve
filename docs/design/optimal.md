@@ -4,41 +4,24 @@ Crate `hypersolve`, module `optimal`. Measured on a Ryzen 7 PRO 250 (Zen 4, 8 co
 / 16 threads, AVX-512, 16 MB L3, 10 GB RAM).
 
 ## Design
-IDA* over all 92 moves, pruning redundant sequences with a `SequenceFilter`
-(below): no move after one on the same cell, and no window of three moves that
-equals a shorter or lexicographically smaller sequence.
+Depth-first search over all 92 moves, one length after another, pruning redundant
+sequences with a `SequenceFilter` (below): no move after one on the same cell, and no
+window of three moves that equals a shorter or lexicographically smaller sequence.
 
-- **Heuristic.** The largest of three tables built with all 92 moves (the only
-  admissible kind; see `background.md`):
-
-  | Table | Entries | Size | Max | Typical on random states |
-  |---|---|---|---|---|
-  | K4 orientation (distance to H1), Window from 5 | 2^30 | 256 MB | 8 | 6–7 |
-  | H1/KI quotient, Nibble | 14.1M | 7 MB | 6 | 5–6 |
-  | C3 orientation, Nibble | 4.8M | 2.4 MB | 7 | 5–6 |
-
-  K4 is stored as a 2-bit *window* (`Encoding::Window { base: 5 }`): ≤ 5, 6, 7 or 8.
-  That is all this search needs (leaves test ≤ 6, inner nodes prune at 8), and unlike
-  a Mod3 table it can be read without knowing a neighbor's distance, which the
-  symmetry views below need. The other two tables are checked at inner nodes after
-  K4.
-- **Symmetry views.** A leaf's conjugates, and its inverse's, have the same
-  distance but different K4 coordinates (which axis plays W). After the plain K4
-  test, seven views are tested in turn, and only leaves that pass all of them
-  get a class key.
-- **Class ball.** `hypersolve_tables::class_ball::ClassBall` holds every symmetry
-  class (384 frames × inversion) within 6 moves of solved, with its distance:
-  116.5M classes, 548 MB, built in 8.5 s (see `tables.md`).
-  - Keys are `Cube::representative` (`symmetry.md`), about 0.2 µs each.
-  - A node with at most 6 moves left is decided by one probe, so the search stops 6
-    levels short.
-  - At the level above, the children's cheap bounds are checked first, then their
-    keys are computed and their buckets prefetched before any is read.
-  - Solutions are completed by walking down the ball's distances. The ball can
-    rarely report a state outside it (a 29-bit tag collision), so a tail counts only
-    if it ends solved.
-  - It replaced an exact ball of radius 4 (every state, 23.8M, 512 MiB), which
-    `ExactBall` still provides and the tests use as an independent oracle.
+- **One probe for a whole cell.** The search stops 7 moves short. There, for each of the
+  three cells that can turn next, one probe tells whether *any* of its 23 twists may lead
+  within 6 moves of solved: `cell_filter::CellFilter` holds the `Cube::cell_hash`
+  (`symmetry.md`) of every state within 6. So a node costs 3 probes instead of about 62
+  children with a probe each. A miss is a proof.
+- **Checking hits.** A state within 6 is in the filter for all four axes, and so is its
+  inverse. So each twist behind a hit is checked on the other axes, in batches, and
+  nearly none is left after that.
+- **Finishing.** What is left is completed by walking down the distances of a
+  `class_ball::ClassBall` of radius 5 (9 MB, `tables.md`). A tail counts only if it ends
+  solved.
+- **No other heuristic.** The distances to H1, the H1/KI quotient and the C3 orientation
+  are at most 8, 6 and 7, so with 7 or more moves left they rule out almost nothing. Without
+  those tables (278 MB) the search is about 10% faster.
 - **n-shortest.** Iteration `d` enumerates every sequence of exactly `d` moves that
   solves the state and that the sequence filter allows, including tails that aren't
   geodesic, by stepping to any neighbor whose ball distance is less than the moves
@@ -50,11 +33,27 @@ equals a shorter or lexicographically smaller sequence.
   `max_length` turns the search into a proof that no solution of that length exists.
 - **Parallelism.** Each iteration is split into subtrees two moves deep (about
   6,000), which threads take from an atomic counter.
-- **Throughput.** Children are generated in one `then_batch`, their K4 ranks computed
-  with `pext`, and their K4 entries prefetched before any is read. At leaves each
-  view stage conjugates all survivors in one call and prefetches their K4 entries,
-  and the ball slots are prefetched the same way. All tables are copied into huge
-  pages.
+- **Throughput.** Children are generated in one `then_batch`, the three keys of each are
+  computed together, and their cache lines are prefetched before any is read. The tables
+  are copied into huge pages.
+
+**Sizes** (`OptimalConfig::table`), on one random state with 16 threads. The filter sets 3
+bits a key:
+
+| Table | Radius | Memory | Rules out 10 | 11 | 12 (proves 13) |
+|---|---|---|---|---|---|
+| Small | 5 | 17 MB | 0.34 s | over 12 s | |
+| Medium | 6 | 0.55 GB | 16 ms | 0.74 s | 51 s |
+| **Large** (default) | 6 | 1.1 GB | 12 ms | **0.32 s** | **23.5 s** |
+| 2 GB, not offered | 6 | 2.2 GB | | | 25 s (a hotter run; Large took 26–31 s then) |
+| *before: class ball and views* | 6 | 0.83 GB | 0.12 s | 7.4 s | 570 s |
+| *before: with the radius-7 file* | 7 | 7.6 GB of disk | | 4.7 s | 39 s |
+
+(The depth-12 passes of Medium and 2 GB still used the three heuristic tables.) The filter
+builds in about 18 s. Every child of the sphere of radius 5 is inserted, repeats included,
+since telling a repeat by its hash could lose a class.
+
+The next sections are about the searches before the filter, which led here.
 
 ## How far does IDA* reach?
 Scrambles grouped by optimal distance, 16 threads (`bench_optimal`). Nodes count
@@ -210,13 +209,83 @@ finish before the deadline, gave the fast side no measurable gain and lost the
 11-move meeting above (a pass often finds its solution well before it would finish),
 so it was dropped.
 
+## Streaming a larger sphere from disk
+The cell filter is now faster than this at every depth measured, without the file.
+
+The class ball is probed at random, so it has to be in memory, and radius 7 would take
+33 GB. Turned around, the search needs no random probes: list the leaves of a pass,
+sort them by key, and merge them with a sorted file of the sphere
+(`hypersolve_tables::frontier`, used when `OptimalConfig::frontier` is set). A pass of
+depth d runs after d - 1 is ruled out, so a leaf r moves from the end of a solution is
+at distance exactly r, and the file needs only that sphere.
+
+Searching out from each class in the sphere instead would gain nothing: a class stands
+for up to 768 states, and each would have to be compared with the leaves anyway.
+
+- **File.** A key is the class hash (`symmetry.md`), cut to 12 bits of partition
+  and an offset in a range 100 times the number of classes. Offsets are stored as gaps,
+  a byte each (255 continues): 1.08 bytes per class. So 1% of leaves outside the sphere
+  hit, and the search goes on from every hit; a miss is a proof.
+- **Pass.** Threads list leaves (8 bytes: offset, root, last three moves) until half
+  the memory is full. The next batch is collected while that one is sorted, merged and
+  verified. Each batch reads the whole file.
+
+| Sphere | Classes | File | Build |
+|---|---|---|---|
+| 6 | 1.16e8 | 125 MB | 4.4 s |
+| 7 | 7.06e9 | 7.64 GB | 10.1 min (4.5 GB of memory) |
+
+**Build.** Every neighbor of the layer before gets a key once: 2.1e10 keys for radius 7,
+three for each class. Offsets are collected until memory is full, then sorted and merged
+into the sphere so far, which is on disk in 64 pieces. That needs about 11.4 GB of free
+disk. A first version kept a hash table of one part of the sphere at a time and went
+over all the keys once per part, which took 31 min in 4 parts; the files are identical.
+Keys were then hashes of representatives, and computing each once took 14.4 min; the
+class hash brought that to 10.1.
+
+Passes on one random state with the older key (a hash of the representative), 16 threads, on a laptop that slows to about 2.3 GHz under
+long loads (all columns from the same day; an earlier depth-12 pass with the class ball took
+475 s):
+
+| Pass | Class ball | Radius-7 file, 3.5 GB | 6 GB |
+|---|---|---|---|
+| 11 | 9.4 s | 3.8–4.5 s | 2.6–4.5 s |
+| 12 (proves 13) | 570 s | **68–72 s** | **62–68 s** |
+
+With the class hash and 6 GB, the depth-12 pass takes **39 s** (one run) and depth 11 takes
+4.7 s. The class ball search computes few keys and is no faster with it.
+
+A radius-6 file is no use: the depth-11 pass took 33 s, since the K4 views already
+reject 99% of leaves there without a key. At radius 7 they reject nothing, and every
+leaf needs a key: 1.46e9 in a depth-12 pass.
+
+With the older key, two thirds of the CPU time goes to listing leaves and their keys, 11% to verifying
+hits and 5% to sorting. Keys alone run at 55 M/s once the CPU has slowed (78 M/s in a
+3 s test), a floor of 27 s for the pass. Two things that did not help: skipping blocks
+of the file by their sums (no change), and buffering a cache line per partition when
+scattering leaves (42 against 38 M/s in isolation, so not used).
+
+Checked: 147,373 random states at distance 7 are all in the file, 1.02% of a million
+random states hit, and the solutions of length 11 of three states match the plain
+search. `frontier_finds_the_same_solutions` does the same with a radius-5 file.
+
+## A small filter before the K4 table: no
+Each leaf costs at least one probe into the 256 MB K4 window. A filter that fits in
+cache could hold one bit for each set of coordinates that agree except at some
+positions, set when all of them are too far. Share of random states it rejects:
+
+| Positions left out | Size | Over 5 | Over 6 |
+|---|---|---|---|
+| none | 128 MB | 98.3% | 51.4% |
+| 1 | 32 MB | 93.5% | 14.2% |
+| 2 | 8 MB | 80.6% | 0.7% |
+| 3 | 2 MB | 53.8% | 0.0% |
+
+Leaves are tested for over 6, where a table small enough to help rejects nothing.
+
 ## Ideas
-- **Fewer DRAM probes.** Each leaf costs at least one probe into the 256 MB K4
-  window. A small cache-resident filter that rejects some leaves first would cut
-  memory traffic, which now bounds the search.
-- **Depth 12.** A full depth-12 pass now proves 13 on a random state in 475 s
-  (2.1e9 keyed nodes, 16 threads), about 63× the depth-11 pass.
-- A smaller K4 table: frames acting on the K4 coordinate (the pinned test finds a
-  few) could shrink it to fit cache better. This needs a canonicalization per child.
-- Bounds on random states stall at about 12..19 in 30 s: the lower side needs a
-  pass at depth 12 (about 8 minutes), the upper side a better fast solver.
+- **Depth 13** would take about 25 minutes. A filter of radius 7 would need some 60 GB.
+- **A faster sphere build.** Each class is generated three times on average; skipping
+  neighbors known to be repeats would save keys.
+- Bounds on random states are about 12..17 or 18 in 30 s: 12 is proven after about 1 s, but
+  sharing the threads with the fast solver, 13 takes over 55 s (23.5 s alone).

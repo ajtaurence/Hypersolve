@@ -1,16 +1,17 @@
 //! Fast-solver benchmark over a fixed set of random states.
 //!
-//! `cargo run --release -p hypersolve --example bench_fast -- [states] [seconds] [threads] [layout]`
+//! `cargo run --release -p hypersolve --example bench_fast -- [states] [seconds] [threads] [layout] [three]`
 //!
 //! `layout`: `N` searches N distinct images, partitioning each between
 //! `threads / N` workers (default: one image per thread); `dupK` searches
 //! `threads / K` images, each by K workers using *different frames of the same class*
-//! (equivalent searches in different orders, unpartitioned).
+//! (equivalent searches in different orders, unpartitioned). `three` leaves out the
+//! two-phase search.
 
 use std::time::Duration;
 
 use hypersolve::fast::{Image, Task, distinct_images, image_class, plan};
-use hypersolve::{FastOptions, FastSolver, FastTables};
+use hypersolve::{FastConfig, FastOptions, FastSolver, FastTables};
 use hypersolve_core::{Cube, Symmetry};
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::BuildOptions;
@@ -48,9 +49,13 @@ fn main() {
         plan(threads, layout.parse().expect("number of images"))
     };
 
+    let config = FastConfig {
+        two_phase: args.get(5).is_none_or(|a| a != "three"),
+        ..FastConfig::default()
+    };
     let store = TableStore::default();
     let t0 = std::time::Instant::now();
-    let tables = FastTables::load(&store, BuildOptions::default()).unwrap();
+    let tables = FastTables::load_with(&store, BuildOptions::default(), config).unwrap();
     eprintln!(
         "tables: {} MB from {} in {:.1?}",
         tables.bytes() >> 20,

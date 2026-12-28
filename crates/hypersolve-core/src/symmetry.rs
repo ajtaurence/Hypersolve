@@ -503,6 +503,89 @@ impl Cube {
         )
     }
 
+    /// A hash that is the same for every member of the state's class (all 384 frames and
+    /// inversion), several times faster than hashing [`Cube::representative`]. Different
+    /// classes can share a hash more often than chance would have it, but rarely.
+    ///
+    /// It combines, over every piece of the state and of its inverse, how the piece sits
+    /// relative to its four neighbors.
+    #[inline]
+    pub fn class_hash(&self) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if x86::Tables::get().is_some() {
+            // SAFETY: the tables exist only if the CPU has the features.
+            return unsafe { x86::hashes(self, [(0, u64::MAX)]) }[0];
+        }
+        self.class_hash_scalar()
+    }
+
+    /// A hash that ignores a twist of one cell: it is the same for `self` and for
+    /// `self.apply(m)` for every move `m` with this [`Move::axis`](crate::Move::axis),
+    /// and for the images of all of these under the 384 frames (with the axis the cell
+    /// goes to). It isn't the same for inverses, which undo the twist first.
+    ///
+    /// It combines the same things as [`Cube::class_hash`], less the pairs that the cell
+    /// holds one piece of.
+    #[inline]
+    pub fn cell_hash(&self, axis: usize) -> u64 {
+        self.cell_hashes([axis])[0]
+    }
+
+    /// [`Cube::cell_hash`] for several axes, in much less time than one by one.
+    #[inline]
+    pub fn cell_hashes<const N: usize>(&self, axes: [usize; N]) -> [u64; N] {
+        #[cfg(target_arch = "x86_64")]
+        if x86::Tables::get().is_some() {
+            // SAFETY: the tables exist only if the CPU has the features.
+            return unsafe {
+                x86::hashes(self, axes.map(|a| (1 << a, !(0x1111_1111_1111_1111 << a))))
+            };
+        }
+        axes.map(|a| self.hash_scalar(Some(a)))
+    }
+
+    /// [`Cube::class_hash`] without SIMD (the same result).
+    pub fn class_hash_scalar(&self) -> u64 {
+        self.hash_scalar(None)
+    }
+
+    /// [`Cube::class_hash`], or [`Cube::cell_hash`] for an axis.
+    fn hash_scalar(&self, cut: Option<usize>) -> u64 {
+        let t = &*HASH_TABLES;
+        let poses = self.poses();
+        let mut sum = [0u32; 2];
+        for (z, (place, ori)) in poses.place.iter().zip(&poses.ori).enumerate() {
+            let frame = |h: usize| t.frame(h as u8, place[h], ori[h]);
+            for a in 0..16 {
+                let (mut linear, mut square) = (0u32, 0u32);
+                for axis in 0..4 {
+                    let b = a ^ 1 << axis;
+                    // The positions of the pair: `place` in the state, and the pivots
+                    // themselves in the inverse.
+                    let apart = if z == 0 {
+                        place[a] ^ place[b]
+                    } else {
+                        1 << axis
+                    };
+                    if cut.is_some_and(|c| apart >> c & 1 == 1) {
+                        continue;
+                    }
+                    let v = u32::from(t.pair(axis, frame(a), frame(b), place[a] ^ place[b]));
+                    linear += v;
+                    square += v * v;
+                }
+                let mut h = (square << 10 ^ linear).wrapping_mul(MIX[0]);
+                h ^= h >> 15;
+                for (m, s) in MIX[1..].iter().zip(&mut sum) {
+                    h = h.wrapping_mul(*m);
+                    h ^= h >> 14;
+                    *s = s.wrapping_add(h);
+                }
+            }
+        }
+        finish_hash(sum[0], sum[1])
+    }
+
     /// Where each piece is and its orientation, in the state (z = 0) and in its
     /// inverse (z = 1), which has piece `p` at `h` when the state has `h` at `p`.
     fn poses(&self) -> Poses {
@@ -581,6 +664,172 @@ impl Cube {
     }
 }
 
+/// Tables for [`Cube::class_hash`].
+///
+/// A piece's *frame* is a permutation of the axes: its orientation, with the
+/// transposition [`TAU`] before it if its home is odd and after it if its position is.
+/// Changing the frame of reference for homes or for positions multiplies all frames on
+/// one side. So for neighbors `a` and `b` (homes differing in `axis`) with frames `A`
+/// and `B`, what every symmetry preserves is the triple of `axis`, `A⁻¹` of the
+/// difference of their positions, and `A⁻¹ B`, up to renaming the axes. There are 39
+/// such triples; tested against [`pair_code_exact`].
+///
+/// Permutations are written as codes `4 s + k`, a product of a member `k` of K4 and a
+/// member `s` of S3.
+struct HashTables {
+    /// The frame, by `position odd << 5 | home odd << 4 | orientation`.
+    frame: [u8; 64],
+    inverse: [u8; 64],
+    /// `k` part of `s k s⁻¹`, by `4 s + k`, and `4 (s₁ s₂)`, by `8 s₁ + s₂`: with
+    /// `(k₁ s₁)(k₂ s₂) = (k₁ ⊕ s₁ k₂ s₁⁻¹)(s₁ s₂)`, these give products.
+    act: [u8; 64],
+    s3mul: [u8; 64],
+    /// By `axis << 5 | r`: a renaming of the axes that brings `(axis, r)` to a standard
+    /// form, with the number of that form `<< 5`.
+    standard: [u8; 128],
+    /// Permutations of the low and high two bits of a difference, by `p << 2 | bits`.
+    low: [u8; 128],
+    high: [u8; 128],
+    /// The value of a triple, by `form << 4 | difference`: below 128.
+    value: [u8; 128],
+}
+
+/// See [`HashTables`].
+const TAU: [u8; 4] = [1, 0, 2, 3];
+
+impl HashTables {
+    #[inline(always)]
+    fn frame(&self, home: u8, position: u8, orientation: u8) -> u8 {
+        let odd = |x: u8| usize::from(x.count_ones() as u8 & 1);
+        self.frame[odd(position) << 5 | odd(home) << 4 | usize::from(orientation)]
+    }
+
+    #[inline(always)]
+    fn mul(&self, x: u8, y: u8) -> u8 {
+        let k = (x & 3) ^ self.act[usize::from((x & 0x1c) | (y & 3))];
+        self.s3mul[usize::from((x & 0x1c) << 1 | y >> 2)] | k
+    }
+
+    /// The value for neighbors along `axis` with frames `a` and `b`, whose positions
+    /// differ by `d`.
+    #[inline(always)]
+    fn pair(&self, axis: usize, a: u8, b: u8, d: u8) -> u8 {
+        let ai = self.inverse[usize::from(a)];
+        let standard = self.standard[axis << 5 | usize::from(self.mul(ai, b))];
+        let p = usize::from(self.mul(standard & 31, ai));
+        let u = self.low[p << 2 | usize::from(d & 3)] ^ self.high[p << 2 | usize::from(d >> 2)];
+        self.value[usize::from(standard >> 5 << 4 | u)]
+    }
+}
+
+static HASH_TABLES: LazyLock<HashTables> = LazyLock::new(|| {
+    type P = [u8; 4];
+    let compose = |a: P, b: P| b.map(|x| a[usize::from(x)]);
+    let invert = |a: P| {
+        let mut r = [0; 4];
+        for (i, &x) in a.iter().enumerate() {
+            r[usize::from(x)] = i as u8;
+        }
+        r
+    };
+    let apply = |p: P, d: u8| (0..4).fold(0, |r, i| r | (d >> i & 1) << p[i]);
+    let k4: Vec<P> = (0..4).map(s4_perm).collect();
+    let c3 = [0, 4, 8].map(s4_perm);
+    let fixed = (0..4).find(|&i| c3[1][i] == i as u8).unwrap();
+    let odd = (12..24).map(s4_perm).filter(|p| p[fixed] == fixed as u8);
+    let s3: Vec<P> = c3.into_iter().chain(odd).collect();
+    let perms: Vec<P> = s3
+        .iter()
+        .flat_map(|&s| k4.iter().map(move |&k| compose(k, s)))
+        .collect();
+    let code = |p: P| perms.iter().position(|&q| q == p).unwrap() as u8;
+
+    let mut t = HashTables {
+        frame: [0; 64],
+        inverse: [0; 64],
+        act: [0; 64],
+        s3mul: [0; 64],
+        standard: [0; 128],
+        low: [0; 128],
+        high: [0; 128],
+        value: [0; 128],
+    };
+    for i in 0..64 {
+        if let Some(o) = A4::new(i as u8 & 15) {
+            let mut p = o.perm();
+            if i >> 5 == 1 {
+                p = compose(TAU, p);
+            }
+            if i >> 4 & 1 == 1 {
+                p = compose(p, TAU);
+            }
+            t.frame[i] = code(p);
+        }
+    }
+    for (i, &p) in perms.iter().enumerate() {
+        t.inverse[i] = code(invert(p));
+        for d in 0..4 {
+            t.low[i << 2 | d] = apply(p, d as u8);
+            t.high[i << 2 | d] = apply(p, (d << 2) as u8);
+        }
+    }
+    for (i, &s) in s3.iter().enumerate() {
+        for (j, &k) in k4.iter().enumerate() {
+            t.act[4 * i + j] = code(compose(compose(s, k), invert(s)));
+        }
+        for (j, &u) in s3.iter().enumerate() {
+            t.s3mul[8 * i + j] = code(compose(s, u));
+        }
+    }
+    // The least pair of the axis and `r` over all renamings is the standard form.
+    let rename = |g: P, axis: usize, r: P| (g[axis], compose(compose(g, r), invert(g)));
+    let mut forms: Vec<(u8, P)> = Vec::new();
+    for axis in 0..4 {
+        for (i, &r) in perms.iter().enumerate() {
+            let g = *perms.iter().min_by_key(|&&g| rename(g, axis, r)).unwrap();
+            let form = rename(g, axis, r);
+            let n = forms.iter().position(|&f| f == form).unwrap_or_else(|| {
+                forms.push(form);
+                forms.len() - 1
+            });
+            t.standard[axis << 5 | i] = (n << 5) as u8 | code(g);
+        }
+    }
+    // Then the least difference over the renamings that keep the form.
+    let mut classes: Vec<(usize, u8)> = Vec::new();
+    for (n, &(axis, r)) in forms.iter().enumerate() {
+        for d in 0..16 {
+            let least = perms
+                .iter()
+                .filter(|&&g| rename(g, usize::from(axis), r) == (axis, r))
+                .map(|&g| apply(g, d))
+                .min()
+                .unwrap();
+            let i = classes
+                .iter()
+                .position(|&c| c == (n, least))
+                .unwrap_or_else(|| {
+                    classes.push((n, least));
+                    classes.len() - 1
+                });
+            // Any different values do; these spread the sums out.
+            t.value[n << 4 | usize::from(d)] = (i * 45 % 127 + 1) as u8;
+        }
+    }
+    assert!(classes.len() <= 127);
+    t
+});
+
+/// Odd multipliers for [`Cube::class_hash`].
+const MIX: [u32; 3] = [0x9e37_79b1, 0x85eb_ca77, 0xc2b2_ae3d];
+
+/// Spreads two sums over the 64 bits of a hash.
+#[inline(always)]
+fn finish_hash(a: u32, b: u32) -> u64 {
+    let x = (u64::from(a) << 32 | u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (x ^ x >> 32).wrapping_mul(0xd6e8_feb8_6659_fd93)
+}
+
 #[inline(always)]
 fn sort4(mut v: [u8; 4]) -> [u8; 4] {
     let mut swap = |i: usize, j: usize| {
@@ -600,6 +849,83 @@ fn sort4(mut v: [u8; 4]) -> [u8; 4] {
 mod key_tests {
     use super::*;
     use rand::{Rng, SeedableRng};
+
+    /// The formula for neighbors tells apart exactly what the exact codes do.
+    #[test]
+    fn hash_values_match_pair_codes() {
+        use std::collections::HashMap;
+        let (t, h) = (&*KEY_TABLES, &*HASH_TABLES);
+        let (mut value_of, mut code_of) = (HashMap::new(), HashMap::new());
+        for (a, pa) in [(0u8, 0u8), (0, 1), (1, 0), (1, 1)] {
+            for axis in 0..4 {
+                for pb in (0..16).filter(|&p| p != pa) {
+                    for (oa, ob) in (0..12).flat_map(|oa| (0..12).map(move |ob| (oa, ob))) {
+                        let code = t.neighbor[neighbor_index(a, pa, oa, axis, pb, ob)];
+                        let b = a ^ 1 << axis;
+                        let v = h.pair(axis, h.frame(a, pa, oa), h.frame(b, pb, ob), pa ^ pb);
+                        assert_eq!(*value_of.entry(code).or_insert(v), v);
+                        assert_eq!(*code_of.entry(v).or_insert(code), code);
+                    }
+                }
+            }
+        }
+        assert_eq!(value_of.len(), 39);
+    }
+
+    #[test]
+    fn cell_hash_ignores_one_cell_and_symmetry() {
+        use crate::Move;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(13);
+        let mut seen = std::collections::HashSet::new();
+        for m in Move::all() {
+            let moved = (0..16).filter(|&p| m.cube().bytes()[p] != Cube::SOLVED.bytes()[p]);
+            let sides: std::collections::HashSet<usize> =
+                moved.map(|p| p >> m.axis() & 1).collect();
+            assert_eq!(sides.len(), 1, "{m:?}");
+        }
+        for _ in 0..40 {
+            let c = Cube::random(&mut rng);
+            let all: [u64; 4] = std::array::from_fn(|axis| c.cell_hash(axis));
+            assert_eq!(c.cell_hashes([0, 1, 2, 3]), all);
+            for m in Move::all() {
+                let y = c.apply(m);
+                assert_eq!(y.cell_hash(m.axis()), all[m.axis()]);
+                for axis in (0..4).filter(|&a| a != m.axis()) {
+                    assert_ne!(y.cell_hash(axis), all[axis]);
+                }
+            }
+            for s in Symmetry::all() {
+                // Where each cell goes depends on how the image is turned back.
+                let x = c.conjugate(s).0;
+                let mut image: [u64; 4] = std::array::from_fn(|axis| x.cell_hash(axis));
+                for (axis, h) in image.iter().enumerate() {
+                    assert_eq!(*h, x.hash_scalar(Some(axis)));
+                }
+                let mut want = all;
+                image.sort_unstable();
+                want.sort_unstable();
+                assert_eq!(image, want);
+            }
+            for h in all {
+                assert!(seen.insert(h));
+            }
+        }
+    }
+
+    #[test]
+    fn class_hash_is_a_class_invariant() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let c = Cube::random(&mut rng);
+            let h = c.class_hash();
+            for x in c.symmetric_images() {
+                assert_eq!(x.class_hash(), h);
+                assert_eq!(x.class_hash_scalar(), h);
+            }
+            assert!(seen.insert(h));
+        }
+    }
 
     /// The tables agree with the exact pair codes for pieces anywhere: the codes
     /// depend only on the parities of `a` and `pa`, on `pa ^ pb` and on the

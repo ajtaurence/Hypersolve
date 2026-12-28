@@ -5,10 +5,13 @@ use std::path::{Path, PathBuf};
 use hypersolve_core::Move;
 
 use crate::ball::ExactBall;
+use crate::cell_filter::CellFilter;
 use crate::class_ball::ClassBall;
 use crate::coord::Coordinate;
 use crate::descent::DescentTable;
 use crate::file::{FileError, fingerprint};
+use crate::frontier::{self, Frontier, Progress};
+use crate::h1_ball::H1Ball;
 use crate::table::{BuildOptions, DepthTable, Encoding, build};
 
 /// A directory of table files.
@@ -145,6 +148,75 @@ impl TableStore {
         let ball = ClassBall::build(radius);
         ball.save(&path, name)?;
         Ok(ball)
+    }
+
+    /// The filter of cells within `radius`, of `bytes`: loaded if a valid file exists, otherwise built
+    /// and saved.
+    pub fn cell_filter(
+        &self,
+        radius: u8,
+        bytes: usize,
+        options: BuildOptions<'_>,
+    ) -> Result<CellFilter, FileError> {
+        let file = format!("stm-r{radius}-cells-{}m", bytes >> 20);
+        options.report(&file, false);
+        let path = self.dir.join(format!("{file}.hstab"));
+        if let Ok(f) = CellFilter::load(&path, radius, bytes, self.verify) {
+            return Ok(f);
+        }
+        options.report(&file, true);
+        let filter = CellFilter::build(radius, bytes);
+        filter.save(&path)?;
+        Ok(filter)
+    }
+
+    /// The states of H1 near solved: loaded if a valid file exists, otherwise built and
+    /// saved.
+    pub fn h1_ball(&self, options: BuildOptions<'_>) -> Result<H1Ball, FileError> {
+        options.report("h1-ball", false);
+        let path = self.dir.join("h1-ball.hstab");
+        if let Ok(b) = H1Ball::load(&path, self.verify) {
+            return Ok(b);
+        }
+        options.report("h1-ball", true);
+        let ball = H1Ball::build();
+        ball.save(&path)?;
+        Ok(ball)
+    }
+
+    fn frontier_path(&self, radius: u8) -> PathBuf {
+        self.dir.join(format!("stm-r{radius}-frontier.hstab"))
+    }
+
+    /// The sphere of `radius` on disk, if it was built. Its checksum is not verified:
+    /// that would read the whole file.
+    pub fn frontier(&self, radius: u8) -> Result<Frontier, FileError> {
+        Frontier::load(&self.frontier_path(radius), false)
+    }
+
+    /// Whether the sphere of `radius` was built, by a version whose files still work.
+    pub fn has_frontier(&self, radius: u8) -> bool {
+        self.frontier(radius).is_ok()
+    }
+
+    /// Builds the sphere of `radius`; see [`Frontier::build`]. A file that no longer
+    /// works is deleted first, to make room.
+    pub fn build_frontier(
+        &self,
+        radius: u8,
+        memory: usize,
+        progress: Progress<'_>,
+    ) -> Result<Frontier, FileError> {
+        let path = self.frontier_path(radius);
+        if let Err(FileError::Mismatch(_)) = Frontier::load(&path, false) {
+            std::fs::remove_file(&path)?;
+        }
+        Frontier::build(&path, radius, memory, progress)
+    }
+
+    /// Deletes what a build of the sphere of `radius` left if its process was killed.
+    pub fn clean_frontier(&self, radius: u8) {
+        frontier::clean(&self.frontier_path(radius));
     }
 }
 

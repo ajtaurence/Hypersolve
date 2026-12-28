@@ -3,6 +3,10 @@
 Crate `hypersolve`, module `fast`. Measured on a Ryzen 7 PRO 250 (8 cores, 16
 threads, AVX-512) with the tables memory-mapped from disk.
 
+A search starts in three phases, which give a solution at once and one of about 20 in a
+quarter of a second. Then a two-phase search takes over (its own section below), which
+finds solutions about a move shorter. The sections before it describe the three phases.
+
 ## Subgroup chain
 `G ⊃ H1 ⊃ KI ⊃ H3`, from the God's-number research:
 
@@ -342,7 +346,7 @@ On 9,576 phase-1 endpoints, the max of every bound (phase-2 depth, C3, both 6-pi
 tables) averaged 7.9. Pruning would need about 12–13. Every twist moves 8 of the 16
 pieces, so a small subset sees nearly every move and its distance stays shallow.
 
-### A two-phase G → KI search?
+### Merging phases 1 and 2: G → KI
 Phases 1 and 2 have small exact tables, so we asked whether merging them helps. On
 16 random states, optimal G → KI by IDA* over all 92 moves with
 h = max(exact K4 distance, H1/KI coordinate under 92 moves):
@@ -467,9 +471,91 @@ already been found. It does not get there sooner: over 40 states, the time to re
 reached), because without one the solver is down to about 20 within milliseconds.
 It is for asking only for solutions under a length (nothing is reported above it).
 
+## Two phases: G → H1 → solved
+Module `two_phase`, used when `FastConfig::two_phase` is set (the default). The hunt for
+rare states near solved works better in H1 itself, without going through KI: list paths
+of exactly `a` moves to H1, and look each end up in a table of the states of H1 within
+`b` moves of solved. A path and a hit make a solution of `a + b`.
+
+**The table** (`hypersolve_tables::h1_ball`). States of H1 by distance under its 44
+moves, as classes under the 384 frames and inversion. 192 of the 768 images of a state of
+H1 are in H1 again.
+
+| Distance | Classes |
+|---|---|
+| 5 | 67,717 |
+| 6 | 1,196,659 |
+| 7 | 22,597,932 |
+| 8 | ≈ 4.39e8 (≈ 8.4e10 states, 2.7e-8 of H1) |
+
+There is a set for each radius up to 7, of 16-bit tags in cache lines at 85% load: 53 MB
+for 7. False hits (one in about 2000 lookups) are caught by following the sets inward.
+
+**One lookup for a whole cell.** For radius 8 there is a filter (1.07 GB) of
+`Cube::cell_hash` (`symmetry.md`) instead, a hash that ignores a twist of one cell. The
+paths to H1 that differ only in their last move's rotation end in states that differ by
+such a twist, so one probe answers for all of them: the 201,180 endings below fall into
+25,542 groups, 7.9 to a group. 16% of probes hit by accident. The paths behind a hit are
+then checked one by one against the filter on the other three axes, which needs no
+separate set for radius 8 (keeping one took another 1 GB for the same results). The build
+takes about 50 s.
+
+**The odds.** Over the 8 distinct images (four choices of the W axis, with and without
+inversion) there are about 2e6 paths of 8 moves and 1e8 of 9 (6e7 to 1.4e8). So
+all paths of 9 moves should hit 2.5 times on average, for solutions of 17. Measured over
+24 states: 2.1 hits, but clumped, since a state with one short solution often has more.
+14 of the 24 had any.
+
+**Listing paths.** Nearly all the time must go to the ends, so:
+- The last three moves come from a list per K4 coordinate (201,180 sequences). The 400,710
+  coordinates within 4 moves have a mask of the moves that lead to a listed one.
+- The K4 coordinate after a move is linear in the coordinate, up to a constant. So all 92
+  next coordinates are the XOR of five rows from a small table, and AVX-512 gathers read
+  the distances of all of them.
+- With 5 moves left, a 1 MB bit filter for "within 4" replaces the 256 MB table.
+- Probes are made 64 at a time after prefetching.
+
+Before the filter, every end was looked up by its `Cube::class_hash`, a third of the cost
+of a representative:
+
+| Prototype | Ends/s (16 threads) |
+|---|---|
+| plain moves and ranks | 33.5M |
+| + masks at 4 moves | 38M |
+| + rows and gathers | 44M |
+| + class hash | 64M |
+| in the library | about 90M |
+
+**Rounds.** `a` goes up from 4. Some rounds add up to 4 moves of H1 to the ends: `a` moves
+with `n` added cover solutions of `a + n + 8` whose second part is out of the table's
+reach. The last added move is again covered by one probe per cell. Rounds with a small `a`
+and moves added come before the long `a = 9`. Rounds that leave fewer than 5 moves to phase
+2 are skipped, and when no round is left the three phases go on, so a search with a
+length cap can still end by exhaustion.
+
+**Results** (same seeded states, 16 threads):
+
+| Time limit | States | Three phases | With two phases | 17 or fewer |
+|---|---|---|---|---|
+| 1 s | 50 | 18.96 | **17.40** | 6 → 40 |
+| 3 s | 20 | 19.25 (40 states) | **17.10** | 17 |
+| 10 s | 12 | 18.58 | **17.00** | 2 → 11 |
+
+With one lookup per end, the two phases gave 18.24, 17.35 and 17.25. With that version, how
+long the three phases lead hardly mattered: 1.2 to 6.4 thread-seconds all gave 18.28
+to 18.30 at 1 s.
+
+**Other subgroups.** Is H1 the right split? Every subgroup generated by choosing a
+rotation group for each cell was tried: 5,493 choices up to symmetry, 61 different
+groups. The rate of solutions of a given length follows from the group's order, its
+moves and how many images are distinct. H1 is best among those whose phase-1 table fits
+in memory (2^30 entries): an estimated 2.2 solutions of 17 a second at 1e8 ends a second.
+Next is the group with 7 moves on every cell, with 0.8 and a table 290 times the size. Smaller groups
+score higher on paper, but need phase-1 tables of 1e14 entries or more.
+
 ## Ideas
-- Quality now comes from distinct KI roots per second. Phase 2 is about 70% of the
+- Ends whose distance to H1 in another view is too large could be dropped before the
+  lookup. At 8 moves nearly all pass, so this needs a sharper bound.
+- For the three phases, quality comes from distinct KI roots per second. Phase 2 is about 70% of the
   time, bound by random probes into the 112 MB descent table; the root check is
   about 10%.
-- Optional: give up on a phase-1 path early when its phase-2 endpoints never reach a
-  KI state with a low phase-3 bound.

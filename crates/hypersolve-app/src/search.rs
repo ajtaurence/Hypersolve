@@ -13,16 +13,40 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use hypersolve::{
-    FastOptions, FastSolver, FastTables, OptimalConfig, OptimalOptions, OptimalSolver,
-    OptimalTables, Stop,
+    DistanceTable, FastConfig, FastOptions, FastSolver, FastTables, OptimalConfig, OptimalOptions,
+    OptimalSolver, OptimalTables, Stop,
 };
 use hypersolve_core::{Cube, Move};
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::{BuildOptions, TableEvent};
 use serde::{Deserialize, Serialize};
 
+use crate::frontier;
+
 /// Which solvers to use, and how. The answers don't depend on these, only how soon
 /// they come and how much memory they take.
+/// The distance table of the lower bound search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Distances {
+    Small,
+    Medium,
+    #[default]
+    Large,
+    /// The table for [`hypersolve::FRONTIER_RADIUS`], only used once it was built.
+    Disk,
+}
+
+impl Distances {
+    /// The table in memory.
+    pub fn table(self) -> DistanceTable {
+        match self {
+            Distances::Small => DistanceTable::Small,
+            Distances::Medium => DistanceTable::Medium,
+            Distances::Large | Distances::Disk => DistanceTable::Large,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SolverSettings {
@@ -31,10 +55,9 @@ pub struct SolverSettings {
     /// Threads for each solver; `None` for one per CPU thread.
     pub fast_threads: Option<usize>,
     pub optimal_threads: Option<usize>,
-    /// Symmetric images the fast solver searches; `None` for one per thread.
-    pub images: Option<usize>,
-    /// Every position within this many twists of solved is in the distance table.
-    pub ball_radius: u8,
+    /// Whether the fast solver also searches in two phases, which takes a larger table.
+    pub two_phase: bool,
+    pub distances: Distances,
     /// Copy tables into memory, rather than mapping them from disk.
     pub resident: bool,
     /// Load tables when the app starts, rather than for the first search.
@@ -50,8 +73,8 @@ impl Default for SolverSettings {
             optimal: true,
             fast_threads: None,
             optimal_threads: None,
-            images: None,
-            ball_radius: OptimalConfig::default().ball_radius,
+            two_phase: true,
+            distances: Distances::default(),
             resident: true,
             preload: false,
             folder: String::new(),
@@ -67,9 +90,17 @@ impl SolverSettings {
         }
     }
 
+    fn fast_config(&self) -> FastConfig {
+        FastConfig {
+            two_phase: self.two_phase,
+            resident: self.resident,
+        }
+    }
+
     fn config(&self) -> OptimalConfig {
         OptimalConfig {
-            ball_radius: self.ball_radius,
+            table: self.distances.table(),
+            frontier: self.distances == Distances::Disk && frontier::is_built(&self.folder()),
             resident: self.resident,
         }
     }
@@ -317,7 +348,7 @@ fn run_fast(cube: Cube, settings: &SolverSettings, limits: &Limits, shared: &Sha
         });
         let options = FastOptions {
             threads: settings.fast_threads.unwrap_or_else(cpus),
-            images: settings.images,
+            images: None,
             time_limit: time_limit(limits),
             max_length: limits.length,
             stop: Some(shared.fast.clone()),
@@ -353,6 +384,7 @@ fn run_optimal(cube: Cube, settings: &SolverSettings, limits: &Limits, shared: &
             max_length: limits.length,
             time_limit: time_limit(limits),
             stop: Some(shared.optimal.clone()),
+            frontier_memory: spare_memory(6 << 30),
         };
         let r = solver.solve_with_progress(
             &cube,
@@ -409,7 +441,7 @@ pub fn set_context(ctx: &egui::Context) {
     let _ = CONTEXT.set(ctx.clone());
 }
 
-fn repaint() {
+pub fn repaint() {
     if let Some(ctx) = CONTEXT.get() {
         ctx.request_repaint();
     }
@@ -451,8 +483,8 @@ impl<K: PartialEq, S> Slot<K, S> {
     }
 }
 
-static FAST: Slot<(PathBuf, bool), FastSolver> = Slot::new();
-static OPTIMAL: Slot<(PathBuf, u8, bool), OptimalSolver> = Slot::new();
+static FAST: Slot<(PathBuf, FastConfig), FastSolver> = Slot::new();
+static OPTIMAL: Slot<(PathBuf, OptimalConfig), OptimalSolver> = Slot::new();
 
 /// Bytes of tables in use by the fast and optimal solvers.
 pub fn loaded_bytes() -> (usize, usize) {
@@ -462,14 +494,14 @@ pub fn loaded_bytes() -> (usize, usize) {
     )
 }
 
-/// This computer's memory in bytes, or 0 if unknown.
-pub fn memory() -> u64 {
-    static TOTAL: OnceLock<u64> = OnceLock::new();
-    *TOTAL.get_or_init(|| {
-        let mut s = sysinfo::System::new();
-        s.refresh_memory();
-        s.total_memory()
-    })
+/// Memory for a job to use, in bytes: at most `most`, and leaving some free for other
+/// programs and the tables still to load.
+pub fn spare_memory(most: usize) -> usize {
+    let mut s = sysinfo::System::new();
+    s.refresh_memory();
+    (s.available_memory() as usize)
+        .saturating_sub(5 << 29)
+        .clamp(512 << 20, most)
 }
 
 /// Loads the tables of the solvers in use, in the background.
@@ -503,6 +535,8 @@ static LOADING: Mutex<Option<String>> = Mutex::new(None);
 fn table_name(name: &str) -> &str {
     if name.ends_with("-classes") {
         "the distance table"
+    } else if name == "h1-ball" {
+        "the two-phase table"
     } else {
         name
     }
@@ -526,9 +560,9 @@ fn build_options() -> BuildOptions<'static> {
 }
 
 fn fast_solver(settings: &SolverSettings) -> Result<Arc<FastSolver>, String> {
-    let (folder, resident) = (settings.folder(), settings.resident);
-    FAST.get((folder.clone(), resident), || {
-        FastTables::load_with(&TableStore::new(folder), build_options(), resident)
+    let (folder, config) = (settings.folder(), settings.fast_config());
+    FAST.get((folder.clone(), config), || {
+        FastTables::load_with(&TableStore::new(folder), build_options(), config)
             .map(FastSolver::new)
             .map_err(|e| format!("Could not load the tables: {e}"))
     })
@@ -536,7 +570,7 @@ fn fast_solver(settings: &SolverSettings) -> Result<Arc<FastSolver>, String> {
 
 fn optimal_solver(settings: &SolverSettings) -> Result<Arc<OptimalSolver>, String> {
     let (folder, config) = (settings.folder(), settings.config());
-    let key = (folder.clone(), config.ball_radius, config.resident);
+    let key = (folder.clone(), config);
     OPTIMAL.get(key, || {
         OptimalTables::load_with(&TableStore::new(folder), build_options(), config)
             .map(OptimalSolver::new)
@@ -632,17 +666,38 @@ mod tests {
         assert!(!s.complete);
         let fast_only = SolverSettings {
             optimal: false,
+            two_phase: false,
             ..on.clone()
         };
         let s = finish(&p, &fast_only, &short);
         assert_eq!((s.lower, s.optimal.clone()), (0, Phase::Off));
         assert!(s.upper().is_some());
 
+        // The distance table on disk, if it was built.
+        let largest = SolverSettings {
+            distances: Distances::Disk,
+            ..on.clone()
+        };
+        if largest.config().frontier {
+            let p = Problem {
+                from: end("RU IF2 LB UO DF RB OU IR LF UB2 RO"),
+                ..Problem::default()
+            };
+            let limits = Limits {
+                wanted: 1,
+                time: Some(60.0),
+                ..limits
+            };
+            let a = finish(&p, &on, &limits);
+            let b = finish(&p, &largest, &limits);
+            assert!(a.complete && b.complete && a.upper() == b.upper(), "{b:?}");
+        }
+
         // Changing tables replaces them; unloading frees them.
         let large = loaded_bytes().1;
         let small = SolverSettings {
             fast: false,
-            ball_radius: 5,
+            distances: Distances::Small,
             ..on
         };
         let s = finish(&p, &small, &short);

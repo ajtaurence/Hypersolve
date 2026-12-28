@@ -12,12 +12,12 @@ as a desktop app and a Rust library.
 
 ## What it does
 
-- **Finds short solutions fast.** Random states average about 19 moves after one second
-  on 16 threads.
-- **Finds optimal solutions** and proves them, for states up to about 11 moves from
+- **Finds short solutions fast.** Random states average about 17.4 moves after one second
+  and 17.0 after ten, on 16 threads.
+- **Finds optimal solutions** and proves them, for states up to about 12 moves from
   solved. It can also list the next shortest ones.
 - **Bounds the distance** of any state from both ends. For a random state that is
-  usually something like 12 to 19: proving much more is out of reach.
+  usually something like 12 to 17: proving much more is out of reach.
 - **Goes from any state to any other**, not only to solved. Shortening a sequence is
   one case of that.
 - **Makes random-state scrambles** from a seed that anyone can check them against
@@ -36,9 +36,9 @@ cd Hypersolve
 cargo run --release -p hypersolve-app
 ```
 
-The first search builds the solvers' tables, which takes about a minute, 2 GB of memory
-and 1.3 GB of disk space. After that they load in about a second and use 1.3 GB of
-memory. Settings → Search can trade speed for less memory, or more memory for speed.
+The first search builds the solvers' tables, which takes a minute or two, 4 GB of memory
+and 2.7 GB of disk space. After that they load in a few seconds and use 2.6 GB of memory.
+Settings → Search can trade speed for less memory.
 
 It is developed on Linux. Windows and macOS should work but haven't been tried.
 
@@ -97,10 +97,11 @@ Tables are kept in `$HYPERSOLVE_DATA_DIR`, or else the platform's data folder
 
 ## How it works
 
-The fast solver takes a state through a chain of three subgroups, searching many
-symmetric versions of it at once. The optimal solver is an iterative-deepening search
-that ends early in a table of every state within 6 moves of solved, stored once for each
-class of up to 768 symmetric states. Both use AVX-512 when the CPU has it, SSSE3 when it
+The fast solver takes a state through a chain of three subgroups, then switches to a
+longer search with two phases that ends in a large table, trying many symmetric versions
+of the state at once. The optimal solver is an iterative-deepening search
+that ends early in a table of every state within 6 moves of solved, where one lookup covers
+all the twists of a cell. Both use AVX-512 when the CPU has it, SSSE3 when it
 doesn't, and portable code elsewhere.
 
 The [design notes](docs/design/README.md) have the details and measurements.

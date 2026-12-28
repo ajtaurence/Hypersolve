@@ -1,16 +1,16 @@
-//! End-to-end fast solver test (needs the ~360 MB of solver tables, built on first use
+//! End-to-end fast solver test (needs the ~1.6 GB of solver tables, built on first use
 //! into the default table directory).
 
 use std::time::Duration;
 
-use hypersolve::{FastOptions, FastSolver, FastTables};
+use hypersolve::{FastConfig, FastOptions, FastSolver, FastTables};
 use hypersolve_core::{Cube, Move};
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::BuildOptions;
 use rand::SeedableRng;
 
 #[test]
-#[ignore = "loads or builds ~360 MB of tables; run with --release -- --ignored"]
+#[ignore = "loads or builds ~1.6 GB of tables; run with --release -- --ignored"]
 fn solves_random_and_short_states() {
     let solver =
         FastSolver::new(FastTables::load(&TableStore::default(), BuildOptions::default()).unwrap());
@@ -46,8 +46,53 @@ fn solves_random_and_short_states() {
     }
 }
 
+/// The two-phase search does better than the three phases alone, and gives way to them
+/// when it runs out of work.
 #[test]
-#[ignore = "loads or builds ~360 MB of tables; run with --release -- --ignored"]
+#[ignore = "loads or builds ~1.6 GB of tables; run with --release -- --ignored"]
+fn two_phases_beat_three() {
+    let load = |two_phase| {
+        let config = FastConfig {
+            two_phase,
+            ..FastConfig::default()
+        };
+        let store = TableStore::default();
+        FastSolver::new(FastTables::load_with(&store, BuildOptions::default(), config).unwrap())
+    };
+    let options = FastOptions {
+        time_limit: Some(Duration::from_secs(2)),
+        ..FastOptions::default()
+    };
+    let mean = |solver: FastSolver| {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        let mut total = 0;
+        for _ in 0..8 {
+            let c = Cube::random(&mut rng);
+            let s = solver.solve(&c, &options).solution.unwrap();
+            assert!(c.apply_all(s.iter().copied()).is_solved());
+            total += s.len();
+        }
+        total
+    };
+    let (three, two) = (mean(load(false)), mean(load(true)));
+    assert!(two < three, "{two} against {three}");
+
+    // No random state is 9 moves from solved. Every round of the two-phase search is too
+    // short to be worth it, so the three phases finish the job.
+    let c = Cube::random(&mut rand::rngs::StdRng::seed_from_u64(4));
+    let r = load(true).solve(
+        &c,
+        &FastOptions {
+            time_limit: Some(Duration::from_secs(20)),
+            max_length: Some(9),
+            ..FastOptions::default()
+        },
+    );
+    assert_eq!((r.solution, r.exhausted), (None, true));
+}
+
+#[test]
+#[ignore = "loads or builds ~1.6 GB of tables; run with --release -- --ignored"]
 fn max_length_caps_solutions_from_the_start() {
     let solver =
         FastSolver::new(FastTables::load(&TableStore::default(), BuildOptions::default()).unwrap());

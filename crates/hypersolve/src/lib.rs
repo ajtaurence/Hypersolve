@@ -14,15 +14,17 @@ pub mod optimal;
 pub mod scramble;
 mod stop;
 pub mod tables;
+mod two_phase;
 
 pub use bounds::{BoundsOptions, BoundsResult, BoundsSolver, Progress};
 pub use fast::{FastOptions, FastResult, FastSolver};
 pub use optimal::{
-    BALL_RADII, OptimalConfig, OptimalOptions, OptimalResult, OptimalSolver, OptimalTables,
+    DistanceTable, FRONTIER_RADIUS, OptimalConfig, OptimalOptions, OptimalResult, OptimalSolver,
+    OptimalTables,
 };
 pub use scramble::Scramble;
 pub use stop::Stop;
-pub use tables::FastTables;
+pub use tables::{FastConfig, FastTables};
 
 /// Compiles the examples in the README.
 #[cfg(doctest)]

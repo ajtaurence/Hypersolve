@@ -149,7 +149,7 @@ impl BoundsSolver {
         BoundsSolver { fast, optimal }
     }
 
-    /// Loads both solvers' tables (about 1.26 GB) from `store`, building any that are
+    /// Loads both solvers' tables (about 2.4 GB) from `store`, building any that are
     /// missing.
     pub fn load(store: &TableStore, options: BuildOptions<'_>) -> Result<BoundsSolver, FileError> {
         Ok(BoundsSolver::new(
@@ -199,6 +199,7 @@ impl BoundsSolver {
             max_length: None,
             time_limit: options.time_limit,
             stop: options.stop.clone(),
+            ..OptimalOptions::default()
         };
         std::thread::scope(|s| {
             let c = &control;

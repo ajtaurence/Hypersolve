@@ -95,6 +95,7 @@ impl App {
             settings_open: false,
             settings_page: settings::Page::default(),
         };
+        crate::frontier::clean(app.settings.solver.folder());
         if app.settings.solver.preload {
             search::preload(&app.settings.solver);
         }

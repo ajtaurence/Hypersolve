@@ -11,7 +11,10 @@
 use std::arch::x86_64::*;
 use std::sync::LazyLock;
 
-use super::{KEY_TABLES, N_SYMMETRIES, Poses, RENORMALIZE, S4_TABLES, SYMMETRIES, s4_perm};
+use super::{
+    HASH_TABLES, KEY_TABLES, MIX, N_SYMMETRIES, Poses, RENORMALIZE, S4_TABLES, SYMMETRIES,
+    finish_hash, s4_perm,
+};
 use crate::cube::Cube;
 use crate::kernels::x86::then_x;
 
@@ -394,6 +397,162 @@ fn best_opposites(p: &Poses) -> u32 {
     _mm256_cmpeq_epi8_mask(codes, best)
 }
 
+/// [`Cube::class_hash`] with vector operations (the same result), once for each entry of
+/// `cuts`: without the pairs whose positions differ in its first part, and in the inverse,
+/// those outside its second. See [`Cube::cell_hash`].
+///
+/// # Safety
+/// As for [`representative`].
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,bmi1,popcnt")]
+pub(super) unsafe fn hashes<const N: usize>(c: &Cube, cuts: [(u8, u64); N]) -> [u64; N] {
+    const PARITY: [u8; 16] = [0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0];
+    // Byte `4 a + i` of these picks piece `a`, and its neighbor along axis `i`.
+    const PIVOT: [u8; 64] = {
+        let mut r = [0; 64];
+        let mut i = 0;
+        while i < 64 {
+            r[i] = i as u8 / 4;
+            i += 1;
+        }
+        r
+    };
+    const NEIGHBOR: [u8; 64] = {
+        let mut r = PIVOT;
+        let mut i = 0;
+        while i < 64 {
+            r[i] ^= 1 << (i % 4);
+            i += 1;
+        }
+        r
+    };
+    const AXIS: [u8; 64] = {
+        let mut r = [0; 64];
+        let mut i = 0;
+        while i < 64 {
+            r[i] = (i as u8 % 4) << 5;
+            i += 1;
+        }
+        r
+    };
+    let t = &*HASH_TABLES;
+    let lo = _mm_set1_epi8(0x0f);
+    let x = load(&c.bytes());
+    let piece = _mm_and_si128(x, lo);
+    let place = positions(piece);
+    // Frames by position. In the inverse state, positions are homes, pieces are places,
+    // and frames are inverted.
+    let narrow = |table: &[u8; 64], i: __m128i| {
+        _mm512_castsi512_si128(_mm512_permutexvar_epi8(
+            _mm512_castsi128_si512(i),
+            load64(table),
+        ))
+    };
+    let parity = load(&PARITY);
+    let odd_position = _mm_slli_epi16::<5>(parity);
+    let odd_home = _mm_slli_epi16::<4>(_mm_shuffle_epi8(parity, piece));
+    let o = _mm_and_si128(_mm_srli_epi16::<4>(x), lo);
+    let frame = narrow(
+        &t.frame,
+        _mm_or_si128(_mm_or_si128(odd_position, odd_home), o),
+    );
+    let inverse = narrow(&t.inverse, frame);
+
+    let wide = _mm512_castsi128_si512;
+    let pick = |i: __m512i, v: __m128i| _mm512_permutexvar_epi8(i, wide(v));
+    let (pivot, neighbor) = (load64(&PIVOT), load64(&NEIGHBOR));
+    let table = |v: &[u8; 128]| {
+        let (a, b) = v.split_at(64);
+        (
+            load64(a.try_into().expect("64 bytes")),
+            load64(b.try_into().expect("64 bytes")),
+        )
+    };
+    let look = |t: (__m512i, __m512i), i: __m512i| _mm512_permutex2var_epi8(t.0, i, t.1);
+    let (standard, low, high, value) = (
+        table(&t.standard),
+        table(&t.low),
+        table(&t.high),
+        table(&t.value),
+    );
+    let (act, s3mul, axis) = (load64(&t.act), load64(&t.s3mul), load64(&AXIS));
+    let all = |b: u8| _mm512_set1_epi8(b as i8);
+    let mul = |x: __m512i, y: __m512i| {
+        let xs = _mm512_and_si512(x, all(0x1c));
+        let k = _mm512_permutexvar_epi8(_mm512_or_si512(xs, _mm512_and_si512(y, all(3))), act);
+        let ys = _mm512_and_si512(_mm512_srli_epi16::<2>(y), all(7));
+        let s = _mm512_permutexvar_epi8(_mm512_or_si512(_mm512_add_epi8(xs, xs), ys), s3mul);
+        // s | (k ^ (x & 3)), whose bits don't overlap.
+        _mm512_xor_si512(_mm512_xor_si512(s, k), _mm512_and_si512(x, all(3)))
+    };
+    let ones = _mm512_set1_epi16(1);
+    let mut sums = [[_mm512_setzero_si512(); 2]; N];
+    for (inverted, place, frame, inverse) in [
+        (
+            false,
+            place,
+            _mm_shuffle_epi8(frame, place),
+            _mm_shuffle_epi8(inverse, place),
+        ),
+        (true, piece, inverse, frame),
+    ] {
+        let ai = pick(pivot, inverse);
+        let r = mul(ai, pick(neighbor, frame));
+        let d = _mm512_xor_si512(pick(pivot, place), pick(neighbor, place));
+        let form = look(standard, _mm512_or_si512(axis, r));
+        let p = _mm512_slli_epi16::<2>(mul(_mm512_and_si512(form, all(31)), ai));
+        let u = _mm512_xor_si512(
+            look(low, _mm512_or_si512(p, _mm512_and_si512(d, all(3)))),
+            look(
+                high,
+                _mm512_or_si512(p, _mm512_and_si512(_mm512_srli_epi16::<2>(d), all(3))),
+            ),
+        );
+        let form = _mm512_and_si512(_mm512_srli_epi16::<1>(form), all(0x70));
+        let values = look(value, _mm512_or_si512(form, u));
+        for (&(cut, lanes), sum) in cuts.iter().zip(&mut sums) {
+            let keep = if inverted {
+                lanes
+            } else {
+                _mm512_testn_epi8_mask(d, all(cut))
+            };
+            let v = _mm512_maskz_mov_epi8(keep, values);
+            let linear = _mm512_madd_epi16(_mm512_maddubs_epi16(v, all(1)), ones);
+            let square = _mm512_madd_epi16(_mm512_maddubs_epi16(v, v), ones);
+
+            let k = |v: u32| _mm512_set1_epi32(v as i32);
+            let x = _mm512_xor_si512(_mm512_slli_epi32::<10>(square), linear);
+            let mut h = _mm512_mullo_epi32(x, k(MIX[0]));
+            h = _mm512_xor_si512(h, _mm512_srli_epi32::<15>(h));
+            for (m, s) in MIX[1..].iter().zip(sum) {
+                h = _mm512_mullo_epi32(h, k(*m));
+                h = _mm512_xor_si512(h, _mm512_srli_epi32::<14>(h));
+                *s = _mm512_add_epi32(*s, h);
+            }
+        }
+    }
+    sums.map(|sum| {
+        let [a, b] = sum.map(|s| _mm512_reduce_add_epi32(s) as u32);
+        finish_hash(a, b)
+    })
+}
+
+/// The position of each piece, from the piece at each position.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+fn positions(piece: __m128i) -> __m128i {
+    // Lane `p` has the bit of the piece at `p`. Merging the lanes whose position has bit
+    // `i` gives the pieces whose position has bit `i`.
+    let bits = _mm256_sllv_epi16(_mm256_set1_epi16(1), _mm256_cvtepu8_epi16(piece));
+    let bit = |lanes: u16, value: i8| {
+        let pieces = _mm256_mask_reduce_or_epi16(lanes, bits) as u16;
+        _mm_maskz_set1_epi8(pieces, value)
+    };
+    _mm_or_si128(
+        _mm_or_si128(bit(0xaaaa, 1), bit(0xcccc, 2)),
+        _mm_or_si128(bit(0xf0f0, 4), bit(0xff00, 8)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +588,20 @@ mod tests {
                     k += 1;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn vector_class_hash_matches_scalar() {
+        if Tables::get().is_none() {
+            return;
+        }
+        let mut rng = rand::rngs::StdRng::seed_from_u64(12);
+        for _ in 0..5000 {
+            let c = Cube::random(&mut rng);
+            // SAFETY: the tables exist, so the CPU has the features.
+            let vector = unsafe { hashes(&c, [(0, u64::MAX)]) };
+            assert_eq!(vector, [c.class_hash_scalar()]);
         }
     }
 

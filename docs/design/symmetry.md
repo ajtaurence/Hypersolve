@@ -22,8 +22,8 @@ the double coset `Rot·X·Rot`, which is why all of the following preserve it.
 
 ## Fast class representatives
 `Cube::representative` gives every member of a class the same state from the class.
-It differs from `canonical`, but costs about 0.2 µs instead of 26 µs. It is the key
-of the class ball (`tables.md`, `optimal.md`).
+It differs from `canonical`, but costs about 0.2 µs instead of 26 µs. Table builds use it to
+tell classes apart exactly; lookups use the class hash below.
 
 - **Pivots.** A frame `S` with `S(h) = 15` views the puzzle from piece `h`. The 384
   frames are the 16 pivots times the 24 axis permutations, and with inversion there
@@ -78,6 +78,38 @@ same representative, so ball files stay valid. Tests compare it with
 
 Building the pair-code tables on first use takes about 40 ms (1.1M scalar
 conjugations).
+
+## Class hash
+`Cube::class_hash` is a 64-bit invariant of the class that needs no representative. It
+sums, over all 32 pivots, a mix of how the pivot piece sits relative to its four
+neighbors, which no frame and no inversion changes.
+
+- **Pair values from a formula.** The pair codes above depend on a table of 36 KB, read
+  by 128 scalar loads. But write each piece's orientation as a permutation of the axes,
+  with a transposition added for an odd home and for an odd position. Then for
+  neighbors with frames `A` and `B`, the invariant is the axis between their homes, the
+  difference of their positions seen from `A`, and `A⁻¹ B`, up to renaming the axes.
+  That gives 39 values, exactly the partition the pair codes give (tested for every
+  pair). All the products and tables fit in byte shuffles (`vpermb`, `vpermi2b`), 64
+  pairs at a time.
+- **Collisions.** Different classes can share a hash. Of the 1,947,050 classes within 5
+  moves, 286 are lost to that; 5 million random states had no collision. So equal hashes
+  aren't proof of equal classes, but different ones are proof of different classes, which
+  is what lower bounds rest on. Builds therefore keep apart classes with exact
+  representatives, and only the final lookup keys are hashes.
+
+| Key | One thread | 16 threads |
+|---|---|---|
+| hash of the representative | 8.4 M/s | 81 M/s |
+| class hash, pair codes from tables | 8.2 M/s | 65 M/s |
+| class hash, formula | **21 M/s** | **215 M/s** |
+
+**Cell hash.** `Cube::cell_hash(axis)` is the same for a state and for all its twists of
+one cell. It is the class hash without the pairs that the cell holds one piece of: a twist
+moves the cell's 8 pieces together, so only those pairs change. Frames keep it (the axis
+goes where the cell goes), and inversion doesn't, since it puts the twist on the other
+side. A table of cell hashes tells at once whether any twist of a cell leads into it. Both solvers
+end their searches with one (`fast-solver.md`, `optimal.md`).
 
 ## Solution mapping
 If twists `P` solve `X`, then `map_twists(P, T)` (each twist conjugated by the

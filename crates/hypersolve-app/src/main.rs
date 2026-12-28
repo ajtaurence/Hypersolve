@@ -1,6 +1,7 @@
 //! Hypersolve: explore and solve the 2^4 Rubik's cube.
 
 mod app;
+mod frontier;
 mod panels;
 mod problem;
 mod render;

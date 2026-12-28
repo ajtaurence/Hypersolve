@@ -103,6 +103,29 @@ fn screens() {
     save(&mut h, "6-random");
     click(&mut h, "⚙ Settings");
     save(&mut h, "7-settings");
+
+    // Without the largest distance table: build it, and cancel.
+    let folder = std::env::temp_dir().join(format!("hs-screens-{}", std::process::id()));
+    h.state_mut().settings().solver.folder = folder.display().to_string();
+    settle(&mut h);
+    let needed = hypersolve_tables::frontier::Frontier::build_space();
+    if crate::frontier::free_space(&folder).is_none_or(|f| f >= needed) {
+        click(&mut h, "Build for 7 twists");
+        std::thread::sleep(Duration::from_millis(1500));
+        save(&mut h, "7b-building");
+        click(&mut h, "Cancel");
+    } else {
+        println!("not enough disk space to try a build");
+        std::fs::create_dir_all(&folder).unwrap();
+    }
+    while h.query_by_label("Build for 7 twists").is_none() {
+        std::thread::sleep(Duration::from_millis(100));
+        settle(&mut h);
+    }
+    save(&mut h, "7c-not-built");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    std::fs::remove_dir(&folder).unwrap();
+    h.state_mut().settings().solver.folder.clear();
     click(&mut h, "❓ Help");
     save(&mut h, "8-help");
 }

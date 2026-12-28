@@ -2,7 +2,7 @@
 //! inversion, see [`Cube::representative`]) within a radius of solved under all 92
 //! moves, with its distance.
 //!
-//! Classes are stored as 29-bit tags of a hash of their representative, with the
+//! Classes are stored as 29-bit tags of their [`Cube::class_hash`], with the
 //! distance in the low 3 bits of a 32-bit slot, in buckets of 16 slots (one cache
 //! line) with linear probing between buckets. Tags make lookups approximate in one
 //! direction only:
@@ -10,6 +10,8 @@
 //! - A state in the ball is always found, at a distance no more than its own. When
 //!   two classes share a bucket chain and a tag, the first slot wins, and slots are
 //!   filled in order of distance.
+//!   A few classes near solved share a hash (286 of the 1.9 million within 5 moves).
+//!   They are stored once, at the least distance.
 //! - A state outside the ball is reported as inside with probability about
 //!   `2^-29` per slot compared. Searches must verify what they find (the optimal
 //!   solver checks every solution it completes), and a miss is always a proof.
@@ -30,7 +32,7 @@ pub const MAX_RADIUS: u8 = 7;
 
 /// Classes at each distance from solved. All but the last are counted; the last is
 /// extrapolated from the growth of the layers (22, 40, 56, 60, then about 61 times).
-const LAYERS: [u64; MAX_RADIUS as usize + 1] =
+pub(crate) const LAYERS: [u64; MAX_RADIUS as usize + 1] =
     [1, 4, 39, 850, 34_255, 1_911_901, 114_576_766, 7_000_000_000];
 
 /// Buckets for the ball of `radius`, at most 85% full.
@@ -58,16 +60,16 @@ impl std::fmt::Debug for ClassBall {
     }
 }
 
-/// A state's 64-bit key.
+/// A hash of a representative.
 #[inline]
-fn hash128(x: u128) -> u64 {
+pub(crate) fn hash128(x: u128) -> u64 {
     xxh3_64(&x.to_le_bytes())
 }
 
-/// The key of a state's class: a hash of its representative.
+/// The key of a state's class.
 #[inline(always)]
 pub fn class_key(c: &Cube) -> u64 {
-    hash128(c.representative().to_u128())
+    c.class_hash()
 }
 
 #[inline(always)]
@@ -81,9 +83,13 @@ fn tag_of(key: u64) -> u32 {
     (key as u32 >> 3).max(1)
 }
 
+pub(crate) fn threads() -> usize {
+    thread::available_parallelism().map_or(1, |t| t.get())
+}
+
 /// Runs `f` on chunks of `0..n` on all cores.
-fn parallel_chunks(n: usize, f: impl Fn(std::ops::Range<usize>) + Sync) {
-    let threads = thread::available_parallelism().map_or(1, |t| t.get());
+pub(crate) fn parallel_chunks(n: usize, f: impl Fn(std::ops::Range<usize>) + Sync) {
+    let threads = threads();
     let chunk = n.div_ceil(threads * 64).max(256);
     let next = AtomicUsize::new(0);
     thread::scope(|s| {
@@ -103,12 +109,57 @@ fn parallel_chunks(n: usize, f: impl Fn(std::ops::Range<usize>) + Sync) {
 
 /// The classes adjacent to `rep`'s class: neighbors of the representative and of
 /// its inverse (the neighbors of `X⁻¹` are not those of `X`).
-fn neighbors(rep: &Cube, moves: &[Move], mut f: impl FnMut(Cube)) {
+pub(crate) fn neighbors(rep: &Cube, moves: &[Move], mut f: impl FnMut(Cube)) {
     for c in [*rep, rep.inverse()] {
         for &m in moves {
             f(c.apply(m).representative());
         }
     }
+}
+
+/// The representatives at each distance below `n` (at least at 0), sorted.
+pub(crate) fn exact_layers(n: usize, moves: &[Move]) -> Vec<Vec<u128>> {
+    let mut layers: Vec<Vec<u128>> = vec![vec![Cube::SOLVED.representative().to_u128()]];
+    for d in 1..n {
+        let frontier = &layers[d - 1];
+        let parts = std::sync::Mutex::new(Vec::new());
+        parallel_chunks(frontier.len(), |r| {
+            let mut out = Vec::new();
+            for &x in &frontier[r] {
+                let c = Cube::from_bytes(x.to_le_bytes()).unwrap();
+                neighbors(&c, moves, |n| out.push(n.to_u128()));
+            }
+            parts.lock().unwrap().push(out);
+        });
+        let mut next: Vec<u128> = parts.into_inner().unwrap().concat();
+        next.sort_unstable();
+        next.dedup();
+        let previous: &[u128] = if d > 1 { &layers[d - 2] } else { &[] };
+        next.retain(|x| previous.binary_search(x).is_err() && frontier.binary_search(x).is_err());
+        layers.push(next);
+    }
+    layers
+}
+
+/// Ties a file to the move definitions and to the class keys of some fixed states, so a
+/// changed key invalidates it.
+pub(crate) fn fingerprint() -> u64 {
+    let mut data = Vec::new();
+    let moves: Vec<Move> = Move::all().collect();
+    for m in &moves {
+        data.extend_from_slice(&m.cube().bytes());
+    }
+    let mut c = Cube::SOLVED;
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    for _ in 0..256 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        c = c.apply(moves[(x % 92) as usize]);
+        data.extend_from_slice(&c.bytes());
+        data.extend_from_slice(&class_key(&c).to_le_bytes());
+    }
+    xxh3_64(&data)
 }
 
 impl ClassBall {
@@ -117,28 +168,7 @@ impl ClassBall {
     pub fn build(radius: u8) -> ClassBall {
         assert!(radius <= MAX_RADIUS);
         let moves: Vec<Move> = Move::all().collect();
-        // Exact layers of representatives, except the last.
-        let mut layers: Vec<Vec<u128>> = vec![vec![Cube::SOLVED.representative().to_u128()]];
-        for d in 1..radius as usize {
-            let frontier = &layers[d - 1];
-            let parts = std::sync::Mutex::new(Vec::new());
-            parallel_chunks(frontier.len(), |r| {
-                let mut out = Vec::new();
-                for &x in &frontier[r] {
-                    let c = Cube::from_bytes(x.to_le_bytes()).unwrap();
-                    neighbors(&c, &moves, |n| out.push(n.to_u128()));
-                }
-                parts.lock().unwrap().push(out);
-            });
-            let mut next: Vec<u128> = parts.into_inner().unwrap().concat();
-            next.sort_unstable();
-            next.dedup();
-            let previous: &[u128] = if d > 1 { &layers[d - 2] } else { &[] };
-            next.retain(|x| {
-                previous.binary_search(x).is_err() && frontier.binary_search(x).is_err()
-            });
-            layers.push(next);
-        }
+        let layers = exact_layers(radius.into(), &moves);
 
         // Everything goes straight into the tagged table, in order of distance, so
         // that a slot always has the least distance of the classes it stands for.
@@ -160,16 +190,17 @@ impl ClassBall {
             });
             counts.push((total.load(Ordering::Relaxed) - before) as u64);
         };
-        let insert = |c: u128, d| usize::from(insert_tagged(slots, buckets, hash128(c), d));
+        let insert = |c: &Cube, d| usize::from(insert_tagged(slots, buckets, class_key(c), d));
+        let state = |x: u128| Cube::from_bytes(x.to_le_bytes()).unwrap();
         for (d, l) in layers.iter().enumerate() {
-            layer(d as u8, l.len(), &|i| insert(l[i], d as u8));
+            layer(d as u8, l.len(), &|i| insert(&state(l[i]), d as u8));
         }
         if let (Some(last), true) = (layers.last(), radius > 0) {
             layer(radius, last.len(), &|i| {
-                let c = Cube::from_bytes(last[i].to_le_bytes()).unwrap();
-                let mut new = 0;
-                neighbors(&c, &moves, |n| new += insert(n.to_u128(), radius));
-                new
+                let c = state(last[i]);
+                let from = [c, c.inverse()];
+                let children = from.iter().flat_map(|c| moves.iter().map(|&m| c.apply(m)));
+                children.map(|n| insert(&n, radius)).sum()
             });
         }
         ClassBall {
@@ -251,26 +282,6 @@ impl ClassBall {
         self.slots = self.slots.resident();
     }
 
-    /// Ties a file to the move definitions and to the representative function (the
-    /// representatives of some fixed states), so a changed key invalidates it.
-    fn fingerprint() -> u64 {
-        let mut data = Vec::new();
-        let moves: Vec<Move> = Move::all().collect();
-        for m in &moves {
-            data.extend_from_slice(&m.cube().bytes());
-        }
-        let mut c = Cube::SOLVED;
-        let mut x = 0x2545_f491_4f6c_dd1d_u64;
-        for _ in 0..256 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            c = c.apply(moves[(x % 92) as usize]);
-            data.extend_from_slice(&c.representative().bytes());
-        }
-        xxh3_64(&data)
-    }
-
     /// Saves to `path`, tagged with `name`.
     pub fn save(&self, path: &std::path::Path, name: &str) -> std::io::Result<()> {
         assert!(self.layers.len() + 3 <= N_PARAMS);
@@ -282,7 +293,7 @@ impl ClassBall {
         let header = Header {
             kind: Kind::ClassBall,
             name: name.to_owned(),
-            fingerprint: Self::fingerprint(),
+            fingerprint: fingerprint(),
             params,
             payload_len: 0,
             payload_hash: 0,
@@ -310,7 +321,7 @@ impl ClassBall {
         if h.name != name {
             return mismatch(&format!("built for `{}`, not `{name}`", h.name));
         }
-        if h.fingerprint != Self::fingerprint() {
+        if h.fingerprint != fingerprint() {
             return mismatch("built from different move or symmetry definitions");
         }
         let (radius, buckets, n_layers) = (h.params[0], h.params[1] as usize, h.params[2] as usize);
@@ -390,7 +401,7 @@ mod tests {
     use super::*;
     use crate::ball::ExactBall;
 
-    /// The sizes that tables are made with. Radius 6 takes 15 s in release.
+    /// The sizes that tables are made with. Radius 6 takes 5 s in release.
     #[test]
     #[ignore = "slow without optimizations"]
     fn layer_sizes_are_right() {
@@ -400,9 +411,9 @@ mod tests {
             println!("{radius}: {:?}, {} bytes", start.elapsed(), ball.bytes());
             assert_eq!(ball.bytes(), ClassBall::bytes_for(radius));
             for (&got, want) in ball.layers().iter().zip(LAYERS) {
-                // A few classes can share a slot.
+                // A few classes share a slot.
                 assert!(
-                    got <= want && want - got <= want / 1_000_000 + 1,
+                    got <= want && want - got <= want / 1_000 + 10,
                     "{got} {want}"
                 );
             }
@@ -414,9 +425,19 @@ mod tests {
         let all: Vec<Move> = Move::all().collect();
         let exact = ExactBall::build(&all, 3);
         let ball = ClassBall::build(3);
-        assert_eq!(ball.layers(), [1, 4, 39, 850]);
-        // Every state of the exact ball has its distance; their neighbors outside
-        // the exact ball are outside this one too (barring a tag collision).
+        for (got, want) in ball.layers().iter().zip([1, 4, 39, 850]) {
+            assert!(*got <= want && want - got <= want / 50 + 1, "{got} {want}");
+        }
+        // Classes that share a hash can be reported nearer than they are, but never
+        // farther, and rarely.
+        let (mut checked, mut nearer) = (0, 0);
+        let mut check = |ball: &ClassBall, c: &Cube| {
+            let far = |d: Option<u8>| d.unwrap_or(u8::MAX);
+            let (got, want) = (far(ball.get(c)), far(exact.get(c)));
+            assert!(got <= want);
+            checked += 1;
+            nearer += u32::from(got < want);
+        };
         let mut c = Cube::SOLVED;
         let mut x = 7u64;
         for _ in 0..2000 {
@@ -429,9 +450,9 @@ mod tests {
             } else {
                 Cube::SOLVED
             };
-            assert_eq!(ball.get(&c), exact.get(&c));
+            check(&ball, &c);
             for &m in &all {
-                assert_eq!(ball.get(&c.apply(m)), exact.get(&c.apply(m)));
+                check(&ball, &c.apply(m));
             }
         }
         let path = std::env::temp_dir().join(format!("hs-classes-{}.hstab", std::process::id()));
@@ -441,8 +462,9 @@ mod tests {
         assert_eq!(loaded.layers(), ball.layers());
         for &m in &all {
             let c = m.cube().apply(all[7]).apply(all[50]);
-            assert_eq!(loaded.get(&c), exact.get(&c));
+            check(&loaded, &c);
         }
+        assert!(nearer * 50 < checked, "{nearer} of {checked}");
         assert!(ClassBall::load(&path, "other", true).is_err());
         std::fs::remove_file(&path).unwrap();
     }

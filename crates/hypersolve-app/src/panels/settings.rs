@@ -1,15 +1,20 @@
 //! Settings: how the puzzle looks, animates and responds to the mouse. A window, so
 //! the puzzle stays usable while trying them out.
 
+use std::path::Path;
+use std::time::Duration;
+
 use eframe::egui;
-use hypersolve::BALL_RADII;
+use hypersolve::FRONTIER_RADIUS;
 use hypersolve_core::Face;
-use hypersolve_tables::class_ball::ClassBall;
+use hypersolve_tables::frontier::Frontier;
+use hypersolve_tables::h1_ball::H1Ball;
 
 use crate::app::Settings;
+use crate::frontier;
 use crate::render::geometry::{COLORS, Camera, Projection, Style};
 use crate::render::widget::Controls;
-use crate::search::{self, SolverSettings};
+use crate::search::{self, Distances, SolverSettings};
 
 /// A titled grid of labeled rows; returns whether its Defaults button was clicked.
 fn section(ui: &mut egui::Ui, title: &str, rows: impl FnOnce(&mut egui::Ui)) -> bool {
@@ -77,21 +82,22 @@ pub fn ui(ui: &mut egui::Ui, s: &mut Settings, page: &mut Page) {
     }
 }
 
-/// Sizes of the solver's tables, and of the lower bound search's besides the
-/// distance table.
+/// Size of the solver's tables, without the two-phase search's.
 const SOLVER_BYTES: usize = 494_000_000;
-const BOUND_BYTES: usize = 278_000_000;
 
-/// How fast the search is with a distance table, relative to the default (6).
-/// Measured by `bench_tables`; 7 is an extrapolation.
-fn speed(radius: u8) -> &'static str {
-    match radius {
-        4 => "1/70",
-        5 => "1/17",
-        6 => "1",
-        _ => "about 10",
+/// How fast the search is with a distance table, relative to the default. Measured by
+/// `bench_tables`, and `bench_frontier` for the one on disk.
+fn speed(d: Distances) -> &'static str {
+    match d {
+        Distances::Small => "1/30",
+        Distances::Medium => "1/2",
+        Distances::Large => "1",
+        Distances::Disk => "1/2",
     }
 }
+
+/// How long building the largest distance table took on a laptop with 8 cores.
+const BUILD_TIME: &str = "about 10 minutes";
 
 fn size(bytes: usize) -> String {
     match bytes {
@@ -102,42 +108,103 @@ fn size(bytes: usize) -> String {
     }
 }
 
-/// Memory for building a table: the largest needs the layer before its last as well.
-fn needed(radius: u8) -> u64 {
-    ClassBall::bytes_for(radius) as u64 * 11 / 10
+/// The choice of distance table, in `folder`.
+fn distance_tables(ui: &mut egui::Ui, choice: &mut Distances, folder: &Path) {
+    ui.label("Distance table").on_hover_text(
+        "Tells which states are this close to solved, so the search can stop there. A larger one for the same distance has fewer false hits to check.",
+    );
+    ui.vertical(|ui| {
+        let built = frontier::is_built(folder);
+        egui::Grid::new("distance tables")
+            .num_columns(3)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                for title in ["Up to", "Size", "Speed"] {
+                    ui.weak(title);
+                }
+                ui.end_row();
+                for d in [Distances::Small, Distances::Medium, Distances::Large] {
+                    let table = d.table();
+                    ui.push_id(size(table.bytes()), |ui| {
+                        ui.radio_value(choice, d, format!("{} twists", table.radius()));
+                    });
+                    ui.label(size(table.bytes()));
+                    ui.label(format!("{}×", speed(d)));
+                    ui.end_row();
+                }
+                let r = FRONTIER_RADIUS;
+                ui.add_enabled_ui(built, |ui| {
+                    ui.radio_value(choice, Distances::Disk, format!("{r} twists"))
+                        .on_hover_text(
+                            "Read from disk during the search, when ruling out 11 twists or more",
+                        )
+                        .on_disabled_hover_text("Not built yet");
+                });
+                let bytes = Frontier::bytes_for(r) as usize;
+                ui.add_enabled(built, egui::Label::new(format!("{} on disk", size(bytes))));
+                ui.add_enabled(
+                    built,
+                    egui::Label::new(format!("{}×", speed(Distances::Disk))),
+                );
+                ui.end_row();
+            });
+        if !built {
+            build_row(ui, folder);
+        }
+        if frontier::take_built() && built {
+            *choice = Distances::Disk;
+        }
+    });
+    ui.end_row();
 }
 
-fn distance_tables(ui: &mut egui::Ui, radius: &mut u8) {
-    ui.label("Distance table").on_hover_text(
-        "Holds the distance of every state this close to solved. The search ends where the table begins.",
-    );
-    egui::Grid::new("distance tables")
-        .num_columns(3)
-        .spacing([16.0, 4.0])
-        .show(ui, |ui| {
-            for title in ["Up to", "Size", "Speed"] {
-                ui.weak(title);
-            }
-            ui.end_row();
-            for r in BALL_RADII {
-                let memory = search::memory();
-                let fits = memory == 0 || needed(r) < memory;
-                let bytes = ClassBall::bytes_for(r);
-                ui.add_enabled_ui(fits, |ui| {
-                    ui.radio_value(radius, r, format!("{r} twists"))
-                        .on_disabled_hover_text(format!(
-                            "Needs about {} of memory. This computer has {}.",
-                            size(needed(r) as usize),
-                            size(memory as usize)
-                        ));
-                });
-                let estimate = if r == 7 { "about " } else { "" };
-                ui.add_enabled(fits, egui::Label::new(format!("{estimate}{}", size(bytes))));
-                ui.add_enabled(fits, egui::Label::new(format!("{}×", speed(r))));
-                ui.end_row();
+/// Building the table on disk, or how that is going.
+fn build_row(ui: &mut egui::Ui, folder: &Path) {
+    let state = frontier::peek();
+    if let frontier::State::Building { done, stop } = &state {
+        ui.horizontal(|ui| {
+            let bar = egui::ProgressBar::new(*done as f32).desired_width(150.0);
+            ui.add(bar.text(format!("Building, {:.0}%", done * 100.0)));
+            let canceling = stop.is_stopped();
+            let text = if canceling { "Canceling" } else { "Cancel" };
+            if ui
+                .add_enabled(!canceling, egui::Button::new(text))
+                .clicked()
+            {
+                stop.stop();
             }
         });
-    ui.end_row();
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        return;
+    }
+    let needed = Frontier::build_space();
+    let free = frontier::free_space(folder);
+    let fits = free.is_none_or(|f| f >= needed);
+    ui.horizontal(|ui| {
+        let button = egui::Button::new(format!("Build for {FRONTIER_RADIUS} twists"));
+        if ui
+            .add_enabled(fits, button)
+            .on_hover_text(format!(
+                "Uses every CPU thread, and up to {} of disk while building",
+                size(needed as usize)
+            ))
+            .on_disabled_hover_text(format!(
+                "Needs {} of free disk space. The tables folder has {}.",
+                size(needed as usize),
+                size(free.unwrap_or(0) as usize)
+            ))
+            .clicked()
+        {
+            frontier::start(folder.to_owned());
+        }
+        ui.weak(BUILD_TIME);
+    });
+    if let frontier::State::Failed(e) = &state {
+        ui.colored_label(
+            ui.visuals().error_fg_color,
+            format!("Could not build the table: {e}"),
+        );
+    }
 }
 
 /// A thread count (or the like) that is automatic unless set.
@@ -170,21 +237,29 @@ fn searching(ui: &mut egui::Ui, s: &mut SolverSettings) {
             egui::Checkbox::without_text(&mut s.fast),
         );
         auto(ui, "Threads", "", &mut s.fast_threads, cpus);
-        auto(
+        row(
             ui,
-            "Symmetries",
-            "How many rotated, mirrored or inverted versions of the problem to search at once",
-            &mut s.images,
-            48,
+            "Two-phase search",
+            &format!(
+                "Finds paths one to two twists shorter in the first second. Its table is {}.",
+                size(H1Ball::table_bytes())
+            ),
+            egui::Checkbox::without_text(&mut s.two_phase),
         );
         ui.label("Tables");
-        ui.label(size(SOLVER_BYTES));
+        let two_phase = if s.two_phase {
+            H1Ball::table_bytes()
+        } else {
+            0
+        };
+        ui.label(size(SOLVER_BYTES + two_phase));
         ui.end_row();
     });
     if reset {
-        (s.fast, s.fast_threads, s.images) = (d.fast, d.fast_threads, d.images);
+        (s.fast, s.fast_threads, s.two_phase) = (d.fast, d.fast_threads, d.two_phase);
     }
 
+    let folder = s.folder();
     let reset = section(ui, "Exhaustive lower bound search", |ui| {
         row(
             ui,
@@ -193,14 +268,10 @@ fn searching(ui: &mut egui::Ui, s: &mut SolverSettings) {
             egui::Checkbox::without_text(&mut s.optimal),
         );
         auto(ui, "Threads", "", &mut s.optimal_threads, cpus);
-        distance_tables(ui, &mut s.ball_radius);
-        ui.label("Other tables");
-        ui.label(size(BOUND_BYTES));
-        ui.end_row();
+        distance_tables(ui, &mut s.distances, &folder);
     });
     if reset {
-        (s.optimal, s.optimal_threads, s.ball_radius) =
-            (d.optimal, d.optimal_threads, d.ball_radius);
+        (s.optimal, s.optimal_threads, s.distances) = (d.optimal, d.optimal_threads, d.distances);
     }
 
     let (fast, optimal) = search::loaded_bytes();
@@ -208,7 +279,7 @@ fn searching(ui: &mut egui::Ui, s: &mut SolverSettings) {
         row(
             ui,
             "Keep in memory",
-            "Otherwise they are read from disk as needed, which is up to 5% slower if there is memory to cache them and much slower if not",
+            "Otherwise they are read from disk as needed, which is up to a third slower if there is memory to cache them and much slower if not",
             egui::Checkbox::without_text(&mut s.resident),
         );
         row(

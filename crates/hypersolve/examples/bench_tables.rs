@@ -5,8 +5,8 @@
 use std::time::Duration;
 
 use hypersolve::{
-    FastOptions, FastSolver, FastTables, OptimalConfig, OptimalOptions, OptimalSolver,
-    OptimalTables, scramble,
+    DistanceTable, FastConfig, FastOptions, FastSolver, FastTables, OptimalConfig, OptimalOptions,
+    OptimalSolver, OptimalTables, scramble,
 };
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::BuildOptions;
@@ -14,16 +14,24 @@ use hypersolve_tables::table::BuildOptions;
 fn main() {
     let store = TableStore::default();
     let state = scramble::target(b"bench tables");
-    for (ball_radius, resident) in [(6, true), (6, false), (5, true), (5, false), (4, true)] {
+    let [small, medium, large] = DistanceTable::ALL;
+    for (table, resident) in [
+        (large, true),
+        (large, false),
+        (medium, true),
+        (small, true),
+        (small, false),
+    ] {
         let config = OptimalConfig {
-            ball_radius,
+            table,
+            frontier: false,
             resident,
         };
         let tables = OptimalTables::load_with(&store, BuildOptions::default(), config).unwrap();
         let mb = tables.bytes() as f64 / 1e6;
         let solver = OptimalSolver::new(tables);
-        print!("ball {ball_radius}, resident {resident:5}: {mb:4.0} MB;");
-        for max_length in [9, 10] {
+        print!("{table:?}, resident {resident:5}: {mb:4.0} MB;");
+        for max_length in [10, 11] {
             let options = OptimalOptions {
                 max_length: Some(max_length),
                 time_limit: Some(Duration::from_secs(12)),
@@ -35,7 +43,15 @@ fn main() {
         println!();
     }
     for resident in [true, false] {
-        let tables = FastTables::load_with(&store, BuildOptions::default(), resident).unwrap();
+        let tables = FastTables::load_with(
+            &store,
+            BuildOptions::default(),
+            FastConfig {
+                resident,
+                ..FastConfig::default()
+            },
+        )
+        .unwrap();
         let solver = FastSolver::new(tables);
         let options = FastOptions {
             time_limit: Some(Duration::from_secs(3)),

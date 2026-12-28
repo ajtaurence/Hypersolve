@@ -9,7 +9,7 @@ AVX-512).
 | [model.md](model.md) | Puzzle model, conventions and generators |
 | [symmetry.md](symmetry.md) | Frames, inversion, and one representative for each symmetry class |
 | [kernels.md](kernels.md) | SIMD move application and choosing a kernel at runtime |
-| [tables.md](tables.md) | Coordinates, distance tables, the class ball and the file format |
+| [tables.md](tables.md) | Coordinates, distance tables, the class ball, the cell filter and the file format |
 | [fast-solver.md](fast-solver.md) | The three-phase solver, and what did and didn't make it faster |
 | [optimal.md](optimal.md) | Optimal and n-shortest search, lower bounds, and bounds from both ends |
 | [app.md](app.md) | The desktop app |

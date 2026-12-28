@@ -123,6 +123,34 @@ impl Words {
         }
     }
 
+    /// The `len` words of a file's payload, mapped if the byte order allows.
+    pub(crate) fn from_payload(m: &crate::file::Mapped, len: usize) -> Words {
+        if cfg!(target_endian = "little") {
+            Words::Mapped {
+                map: m.map.clone(),
+                offset: crate::file::HEADER_LEN,
+                len,
+            }
+        } else {
+            let words = m.payload().as_chunks::<8>().0;
+            Words::Owned(words.iter().map(|&c| u64::from_le_bytes(c)).collect())
+        }
+    }
+
+    /// Calls `f` with the words' little-endian bytes, as files store them.
+    pub(crate) fn with_le_bytes<T>(&self, f: impl FnOnce(&[u8]) -> T) -> T {
+        let words = self.as_slice();
+        if cfg!(target_endian = "little") {
+            // SAFETY: u64 slices are valid byte slices of 8× the length.
+            f(unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) })
+        } else {
+            f(&words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<u8>>())
+        }
+    }
+
     pub(crate) fn as_slice(&self) -> &[u64] {
         match self {
             Words::Owned(v) => v,
@@ -564,6 +592,12 @@ impl WindowView<'_> {
 /// Hints the CPU to load the cache line holding `w`.
 #[inline(always)]
 pub(crate) fn prefetch_word(w: &u64) {
+    prefetch(w);
+}
+
+/// Hints the CPU to load the cache line where `w` starts.
+#[inline(always)]
+pub(crate) fn prefetch<T>(w: &T) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: prefetching is a hint; any address is allowed, and this one is valid.
     unsafe {

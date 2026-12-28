@@ -1,10 +1,10 @@
 //! Optimal and n-shortest solutions, and proven lower bounds.
 //!
-//! IDA* over all 92 moves. Above the ball's radius the heuristic is the largest of
-//! three tables built with all 92 moves (so admissible): the K4 orientation (distance
-//! to H1), the H1/KI quotient and the C3 orientation. A node with at most the ball's
-//! radius left is decided by the ball (every symmetry class within its radius), and its
-//! solutions are completed by walking down the ball's distances.
+//! Depth-first search over all 92 moves, one length after another. It stops short of the
+//! end: with one move more left than a [`CellFilter`]'s radius, one probe for each cell
+//! tells whether any of its twists may lead within the radius. What passes is checked
+//! against the filter in other ways, and then solutions are completed by walking down
+//! the distances of a [`ClassBall`].
 //!
 //! Iteration `d` finds every move sequence of exactly `d` moves that solves the state,
 //! with no two consecutive moves on the same cell (such a pair is one move or none).
@@ -19,32 +19,70 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use hypersolve_core::kernels::{self, Kernel, WithKernel};
+use hypersolve_core::moves::TWISTS_PER_FACE;
 use hypersolve_core::sequence::SequenceFilter;
-use hypersolve_core::symmetry::Symmetry;
 use hypersolve_core::{Cube, Move, N_MOVES};
-use hypersolve_tables::class_ball::{ClassBall, class_key};
-use hypersolve_tables::coord::{C3Orientation, Coordinate, K4Orientation};
+use hypersolve_tables::cell_filter::CellFilter;
+use hypersolve_tables::class_ball::ClassBall;
 use hypersolve_tables::file::FileError;
+use hypersolve_tables::frontier::{Frontier, PARTITIONS};
 use hypersolve_tables::store::TableStore;
-use hypersolve_tables::subgroup::HiKiQuotient;
-use hypersolve_tables::table::{BuildOptions, DepthTable, Encoding, NibbleView, WindowView};
+use hypersolve_tables::table::BuildOptions;
 
 use crate::stop::Stop;
 
-/// Radius of the class ball by default (116.5M classes, 548 MB).
-pub const BALL_RADIUS: u8 = 6;
+/// How far from solved the search looks states up, and the memory for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DistanceTable {
+    /// Radius 5, 17 MB.
+    Small,
+    /// Radius 6, 0.55 GB.
+    Medium,
+    /// Radius 6, 1.1 GB: fewer false hits to check than [`DistanceTable::Medium`].
+    #[default]
+    Large,
+}
 
-/// Radii to choose from. Below 4 there is nothing left to save.
-pub const BALL_RADII: std::ops::RangeInclusive<u8> = 4..=7;
+impl DistanceTable {
+    pub const ALL: [DistanceTable; 3] = [
+        DistanceTable::Small,
+        DistanceTable::Medium,
+        DistanceTable::Large,
+    ];
+
+    /// The filter's radius. The class ball's is one less.
+    pub const fn radius(self) -> u8 {
+        match self {
+            DistanceTable::Small => 5,
+            DistanceTable::Medium | DistanceTable::Large => 6,
+        }
+    }
+
+    const fn filter_bytes(self) -> usize {
+        match self {
+            DistanceTable::Small => 1 << 24,
+            DistanceTable::Medium => 1 << 29,
+            DistanceTable::Large => 1 << 30,
+        }
+    }
+
+    /// Bytes of the filter and the class ball.
+    pub fn bytes(self) -> usize {
+        self.filter_bytes() + ClassBall::bytes_for(self.radius() - 1)
+    }
+}
+
+/// Radius of the sphere on disk ([`OptimalConfig::frontier`]).
+pub const FRONTIER_RADIUS: u8 = 7;
 
 /// Which tables to load, trading memory for speed. The results are the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OptimalConfig {
-    /// Radius of the class ball, in [`BALL_RADII`]. The search stops this many moves
-    /// short, so each step up searches many fewer nodes, but takes about 60 times the
-    /// memory ([`ClassBall::bytes_for`]): 9 MB for 5, 548 MB for 6, and about 33 GB
-    /// for 7 (and a little more while building it).
-    pub ball_radius: u8,
+    pub table: DistanceTable,
+    /// Also use the sphere of [`FRONTIER_RADIUS`] on disk, for
+    /// passes of 11 moves and more. Its file (7.6 GB) must have been built, with
+    /// [`TableStore::build_frontier`].
+    pub frontier: bool,
     /// Copy the tables into memory (in huge pages, which are faster to probe).
     /// Otherwise they stay mapped from disk, in memory the OS can take back.
     pub resident: bool,
@@ -53,24 +91,23 @@ pub struct OptimalConfig {
 impl Default for OptimalConfig {
     fn default() -> Self {
         OptimalConfig {
-            ball_radius: BALL_RADIUS,
+            table: DistanceTable::default(),
+            frontier: false,
             resident: true,
         }
     }
 }
 
-/// Tables for optimal search, all built with the 92 moves; about 790 MB.
+/// Tables for optimal search.
 #[derive(Debug)]
 pub struct OptimalTables {
-    /// Distance to H1 (K4 orientation), as [`Encoding::Window`] from [`K4_BASE`]: no
-    /// context is needed to read it, so it also bounds other symmetry views.
-    pub k4: DepthTable,
-    /// H1/KI quotient (Nibble).
-    pub h1_ki: DepthTable,
-    /// C3 orientation (Nibble).
-    pub c3: DepthTable,
-    /// Every symmetry class within a radius ([`OptimalConfig::ball_radius`]).
+    /// Every symmetry class within one move less than the filter's radius.
     pub ball: ClassBall,
+    /// Every state within a radius ([`OptimalConfig::table`]), looked up by cell.
+    pub cells: CellFilter,
+    /// A larger sphere on disk, for the passes deep enough to gain from it
+    /// ([`OptimalConfig::frontier`]). Searches panic if the file can no longer be read.
+    pub frontier: Option<Frontier>,
 }
 
 impl OptimalTables {
@@ -85,59 +122,31 @@ impl OptimalTables {
         options: BuildOptions<'_>,
         config: OptimalConfig,
     ) -> Result<OptimalTables, FileError> {
-        let all: Vec<Move> = Move::all().collect();
-        let o = || options;
+        let radius = config.table.radius();
         let mut t = OptimalTables {
-            k4: store.depth_table(
-                "k4",
-                &K4Orientation,
-                &all,
-                Encoding::Window { base: K4_BASE },
-                o(),
-            )?,
-            h1_ki: store.depth_table("h1-ki-92", &HiKiQuotient, &all, Encoding::Nibble, o())?,
-            c3: store.depth_table("c3-92", &C3Orientation, &all, Encoding::Nibble, o())?,
-            ball: store.class_ball(
-                "stm",
-                config
-                    .ball_radius
-                    .clamp(*BALL_RADII.start(), *BALL_RADII.end()),
-                o(),
-            )?,
+            ball: store.class_ball("stm", radius - 1, options)?,
+            cells: store.cell_filter(radius, config.table.filter_bytes(), options)?,
+            frontier: match config.frontier {
+                true => Some(store.frontier(FRONTIER_RADIUS)?),
+                false => None,
+            },
         };
         // Every table is probed at random; huge pages avoid a TLB miss per probe.
         if config.resident {
-            t.k4.make_resident();
-            t.h1_ki.make_resident();
-            t.c3.make_resident();
             t.ball.make_resident();
+            t.cells.make_resident();
         }
         Ok(t)
     }
 
-    /// Bytes of table data.
+    /// Bytes of table data in memory.
     pub fn bytes(&self) -> usize {
-        self.k4.bytes() + self.h1_ki.bytes() + self.c3.bytes() + self.ball.bytes()
+        self.ball.bytes() + self.cells.bytes()
     }
 }
 
-/// K4 distances are stored from 5 (≤ 5) to 8, the largest. Leaves are tested for
-/// distance ≤ 7 and inner nodes pruned at 8, so nothing below 5 is needed.
-pub const K4_BASE: u8 = 5;
-
-/// Symmetry views tried on leaves after the plain K4 bound, as (inverted, frame),
-/// in the order that rejects the most per probe. Each is a conjugate of the
-/// leaf or of its inverse, so it has the same distance, but its K4 coordinate (the
-/// axis that plays W) differs: together they leave about 1% of leaves for a key.
-const VIEWS: [(bool, u16); 7] = [
-    (false, 16),
-    (true, 16),
-    (true, 64),
-    (false, 64),
-    (true, 0),
-    (false, 288),
-    (true, 288),
-];
+/// The axes ([`Move::axis`]) besides each one.
+const OTHER_AXES: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
 
 /// What to search for and when to stop.
 #[derive(Clone, Debug)]
@@ -151,6 +160,9 @@ pub struct OptimalOptions {
     pub time_limit: Option<Duration>,
     /// Stops the search when set, as if out of time.
     pub stop: Option<Stop>,
+    /// Bytes to collect leaves in when using [`OptimalTables::frontier`]. Each time they
+    /// fill, the whole file is read.
+    pub frontier_memory: usize,
 }
 
 impl Default for OptimalOptions {
@@ -161,6 +173,7 @@ impl Default for OptimalOptions {
             max_length: None,
             time_limit: None,
             stop: None,
+            frontier_memory: 4 << 30,
         }
     }
 }
@@ -209,10 +222,8 @@ impl MoveLists {
 
 #[derive(Clone, Copy)]
 struct Views<'a> {
-    k4: WindowView<'a>,
-    h1_ki: NibbleView<'a>,
-    c3: NibbleView<'a>,
     ball: &'a ClassBall,
+    cells: &'a CellFilter,
 }
 
 struct Shared<'a> {
@@ -231,12 +242,11 @@ struct Shared<'a> {
     on_solution: Mutex<&'a mut (dyn FnMut(&[Move]) + Send)>,
 }
 
-/// A subtree root of an iteration: the moves to it, its K4 distance and last cell.
+/// A subtree root of an iteration, and the moves to it.
 #[derive(Clone)]
 struct Prefix {
     state: Cube,
     path: Vec<Move>,
-    hk: u8,
 }
 
 #[inline(always)]
@@ -255,12 +265,23 @@ fn allowed_after(filter: &SequenceFilter, path: &[Move]) -> u128 {
     filter.after(at(2), at(1))
 }
 
+/// The moves (bits by index) on each axis.
+fn moves_by_axis() -> [u128; 4] {
+    let mut axes = [0; 4];
+    for m in Move::all() {
+        axes[m.axis()] |= 1 << m.index();
+    }
+    axes
+}
+
 struct Worker<'a, 's, K> {
     k: K,
     v: Views<'a>,
     all: &'a [Move],
     lists: &'a MoveLists,
     filter: &'a SequenceFilter,
+    /// The moves (bits by index) on each axis.
+    axes: [u128; 4],
     shared: &'a Shared<'s>,
     original: Cube,
     path: Vec<Move>,
@@ -300,23 +321,16 @@ impl<K: Kernel> Worker<'_, '_, K> {
         allowed_after(self.filter, &self.path)
     }
 
-    #[inline(always)]
-    fn bound(&self, c: &Cube, hk: u8) -> u8 {
-        let k = self.k;
-        hk.max(self.v.h1_ki.get(HiKiQuotient.rank_with(k, c)))
-            .max(self.v.c3.get(C3Orientation.rank(c)))
-    }
-
-    fn search(&mut self, c: &Cube, hk: u8, left: u8) {
+    fn search(&mut self, c: &Cube, left: u8) {
         let k = self.k;
         k.enter(
             #[inline(always)]
-            || self.search_body(c, hk, left),
+            || self.search_body(c, left),
         )
     }
 
     #[inline(always)]
-    fn search_body(&mut self, c: &Cube, hk: u8, left: u8) {
+    fn search_body(&mut self, c: &Cube, left: u8) {
         self.nodes += 1;
         if self.should_stop() {
             return;
@@ -327,48 +341,38 @@ impl<K: Kernel> Worker<'_, '_, K> {
             }
             return;
         }
-        if self.bound(c, hk) > left {
+        let radius = self.v.cells.radius();
+        if left == radius + 1 {
+            let last = self.path.last().map(|m| m.axis());
+            for (axis, key) in c.cell_hashes([0, 1, 2, 3]).into_iter().enumerate() {
+                if Some(axis) != last && self.v.cells.contains(key) && !self.stopped {
+                    self.cell(c, axis, left - 1);
+                }
+            }
             return;
         }
-        // All children at once, then their K4 entries prefetched before any is read:
-        // the K4 table is 256 MB, so each probe is a DRAM miss.
+        // All children at once.
         let k = self.k;
-        let slot = self.last_face().min(4);
         let lists = self.lists;
+        let slot = self.last_face().min(4);
         let (moves, cubes) = (&lists.moves[slot], &lists.cubes[slot]);
-        let n = moves.len();
         let mut children = [Cube::SOLVED; N_MOVES];
-        let mut ranks = [0u64; N_MOVES];
+        k.then_batch(c, cubes, &mut children[..moves.len()]);
         let allowed = self.allowed();
-        let is_allowed = |i: usize| allowed >> moves[i].index() & 1 == 1;
-        k.then_batch(c, cubes, &mut children[..n]);
-        for i in 0..n {
-            if is_allowed(i) {
-                ranks[i] = K4Orientation.rank_with(k, &children[i]);
-                self.v.k4.prefetch(ranks[i]);
-            }
-        }
-        // Survivors of the sequence filter and the K4 bound.
-        let mut keep = [(0u8, 0u8); N_MOVES];
+        let mut keep = [0u8; N_MOVES];
         let mut kept = 0;
-        for (i, &rank) in ranks[..n].iter().enumerate() {
-            if !is_allowed(i) {
-                continue;
-            }
-            let hk2 = self.v.k4.bound(rank);
-            if hk2 < left {
-                keep[kept] = (i as u8, hk2);
-                kept += 1;
-            }
+        for (i, m) in moves.iter().enumerate() {
+            keep[kept] = i as u8;
+            kept += (allowed >> m.index() & 1) as usize;
         }
-        if left - 1 <= self.v.ball.radius() {
-            self.leaves(c, moves, &children, &keep[..kept], left - 1);
+        if left == radius + 2 {
+            self.cells(moves, &children, &keep[..kept], left - 1);
             return;
         }
-        for &(i, hk2) in &keep[..kept] {
+        for &i in &keep[..kept] {
             let i = usize::from(i);
             self.path.push(moves[i]);
-            self.search(&children[i], hk2, left - 1);
+            self.search(&children[i], left - 1);
             self.path.pop();
             if self.stopped {
                 return;
@@ -376,79 +380,66 @@ impl<K: Kernel> Worker<'_, '_, K> {
         }
     }
 
-    /// Children with `left` moves left, inside the ball's radius, that passed the K4
-    /// bound: then the K4 bound of each symmetry view in [`VIEWS`], then the ball.
-    /// Every stage prefetches its probes for all survivors before reading any.
+    /// Children with `left` moves left, one more than the filter's radius: one probe for
+    /// each cell that can be twisted next tells whether any of its twists may lead within
+    /// it.
     #[inline(always)]
-    fn leaves(
-        &mut self,
-        parent: &Cube,
-        moves: &[Move],
-        children: &[Cube; N_MOVES],
-        keep: &[(u8, u8)],
-        left: u8,
-    ) {
+    fn cells(&mut self, moves: &[Move], children: &[Cube; N_MOVES], keep: &[u8], left: u8) {
+        let cells = self.v.cells;
+        let mut keys = [[0u64; 3]; N_MOVES];
+        let axes = |i: u8| OTHER_AXES[moves[usize::from(i)].axis()];
+        for (&i, keys) in keep.iter().zip(&mut keys) {
+            *keys = children[usize::from(i)].cell_hashes(axes(i));
+            for &key in keys.iter() {
+                cells.prefetch(key);
+            }
+        }
+        self.nodes += keep.len() as u64;
+        for (&i, keys) in keep.iter().zip(&keys) {
+            for (axis, &key) in axes(i).into_iter().zip(keys) {
+                if cells.contains(key) {
+                    self.path.push(moves[usize::from(i)]);
+                    self.cell(&children[usize::from(i)], axis, left - 1);
+                    self.path.pop();
+                    if self.should_stop() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Searches on from the twists of one cell, with `left` moves left after them, the
+    /// filter's radius. A state within it is in the filter for every axis, and so is its
+    /// inverse.
+    #[inline(always)]
+    fn cell(&mut self, c: &Cube, axis: usize, left: u8) {
         let k = self.k;
-        // Survivors, as indices into `children`, with their states (or inverses)
-        // packed for batched conjugation.
-        let mut alive = [0u8; N_MOVES];
+        let cells = self.v.cells;
+        let mut moves = self.allowed() & self.axes[axis];
+        let [first, others @ ..] = OTHER_AXES[axis];
+        let mut twisted = [(0u8, Cube::SOLVED, 0u64); TWISTS_PER_FACE];
         let mut n = 0;
-        for &(i, _) in keep {
-            alive[n] = i;
+        while moves != 0 {
+            let i = moves.trailing_zeros();
+            moves &= moves - 1;
+            let y = k.then(c, &Move::cubes()[i as usize]);
+            let key = y.cell_hash(first);
+            cells.prefetch(key);
+            twisted[n] = (i as u8, y, key);
             n += 1;
         }
-        let mut packed = [Cube::SOLVED; N_MOVES];
-        let mut images = [Cube::SOLVED; N_MOVES];
-        let mut inverted_now = None;
-        let parent_inverse = parent.inverse();
-        let mut ranks = [0u64; N_MOVES];
-        for &(inverted, frame) in &VIEWS {
-            if n == 0 {
-                return;
-            }
-            if inverted_now != Some(inverted) {
-                for (j, &i) in alive[..n].iter().enumerate() {
-                    let i = usize::from(i);
-                    packed[j] = if inverted {
-                        // (P m)⁻¹ = m⁻¹ P⁻¹.
-                        k.then(moves[i].inverse().cube(), &parent_inverse)
-                    } else {
-                        children[i]
-                    };
-                }
-                inverted_now = Some(inverted);
-            }
-            let s = Symmetry::new(frame).expect("a frame index");
-            Cube::images(&packed[..n], s, &mut images);
-            for j in 0..n {
-                ranks[j] = K4Orientation.rank_with(k, &images[j]);
-                self.v.k4.prefetch(ranks[j]);
-            }
-            let mut m = 0;
-            for j in 0..n {
-                if self.v.k4.within(ranks[j], left) {
-                    alive[m] = alive[j];
-                    packed[m] = packed[j];
-                    m += 1;
-                }
-            }
-            n = m;
-        }
-        let mut keys = [0u64; N_MOVES];
-        for (j, &i) in alive[..n].iter().enumerate() {
-            keys[j] = class_key(&children[usize::from(i)]);
-            self.v.ball.prefetch_key(keys[j]);
-        }
         self.nodes += n as u64;
-        let lists = self.lists;
-        let moves = &lists.moves[self.last_face().min(4)];
-        for (j, &i) in alive[..n].iter().enumerate() {
-            if self.v.ball.get_key(keys[j]).is_some_and(|d| d <= left) {
-                let i = usize::from(i);
-                self.path.push(moves[i]);
-                self.tails(&children[i], left);
+        for (i, y, key) in &twisted[..n] {
+            let holds = |key: &u64| cells.contains(*key);
+            if holds(key)
+                && y.cell_hashes(others).iter().all(holds)
+                && y.inverse().cell_hashes([0, 1, 2, 3]).iter().all(holds)
+            {
+                self.path.push(self.all[usize::from(*i)]);
+                self.tails(y, left);
                 self.path.pop();
-                if self.should_stop() {
+                if self.stopped {
                     return;
                 }
             }
@@ -530,6 +521,7 @@ impl WithKernel for Job<'_, '_> {
             all: self.all,
             lists: self.lists,
             filter: self.filter,
+            axes: moves_by_axis(),
             shared: self.shared,
             original: self.original,
             path: Vec::with_capacity(64),
@@ -540,7 +532,7 @@ impl WithKernel for Job<'_, '_> {
         while let Some(p) = self.prefixes.get(self.next.fetch_add(1, Ordering::Relaxed)) {
             w.path.clear();
             w.path.extend_from_slice(&p.path);
-            w.search(&p.state, p.hk, self.left);
+            w.search(&p.state, self.left);
             if w.stopped {
                 break;
             }
@@ -564,26 +556,16 @@ impl OptimalSolver {
     }
 
     fn views(&self) -> Views<'_> {
-        let t = &self.tables;
         Views {
-            k4: t.k4.window().expect("K4 is a Window table"),
-            h1_ki: t.h1_ki.nibble().expect("nibble table"),
-            c3: t.c3.nibble().expect("nibble table"),
-            ball: &t.ball,
+            ball: &self.tables.ball,
+            cells: &self.tables.cells,
         }
     }
 
-    /// The largest of the table bounds (a lower bound on the distance).
+    /// A lower bound on the distance from one lookup: exact near solved.
     pub fn lower_bound(&self, c: &Cube) -> usize {
-        if let Some(d) = self.tables.ball.get(c) {
-            return usize::from(d);
-        }
-        let v = self.views();
-        let h =
-            v.k4.bound(K4Orientation.rank(c))
-                .max(v.h1_ki.get(HiKiQuotient.rank(c)))
-                .max(v.c3.get(C3Orientation.rank(c)));
-        usize::from(h.max(self.tables.ball.radius() + 1))
+        let ball = &self.tables.ball;
+        usize::from(ball.get(c).unwrap_or(ball.radius() + 1))
     }
 
     /// Searches for the shortest solutions of `cube`.
@@ -647,7 +629,6 @@ impl OptimalSolver {
         };
         let v = self.views();
         let max_length = options.max_length.unwrap_or(64).min(64) as u8;
-        let hk = v.k4.bound(K4Orientation.rank(cube));
         let mut lower = self.lower_bound(cube) as u8;
         let mut nodes = 0;
         let mut d = lower;
@@ -658,7 +639,20 @@ impl OptimalSolver {
                 break;
             }
             let before = shared.found.lock().unwrap().len();
-            nodes += self.iteration(cube, hk, d, options.threads.max(1), v, &shared);
+            nodes += match &self.tables.frontier {
+                // The sphere has no nearer states, so it only does for a first solution.
+                Some(f) if before == 0 && d >= f.radius() + FRONTIER_DEPTH => self
+                    .frontier_iteration(
+                        cube,
+                        d,
+                        options.threads.max(1),
+                        v,
+                        &shared,
+                        f,
+                        options.frontier_memory,
+                    ),
+                _ => self.iteration(cube, d, options.threads.max(1), v, &shared),
+            };
             let found = shared.found.lock().unwrap().len();
             if shared.timed_out.load(Ordering::Relaxed) || found >= shared.wanted {
                 break;
@@ -684,22 +678,19 @@ impl OptimalSolver {
     fn iteration(
         &self,
         cube: &Cube,
-        hk: u8,
         d: u8,
         threads: usize,
         v: Views<'_>,
         shared: &Shared<'_>,
     ) -> u64 {
-        let r = v.ball.radius();
+        let r = v.cells.radius();
         // Subtree roots two moves deep (about 6,000), or fewer near the ball.
         let depth = d.saturating_sub(r).min(2);
         let mut prefixes = vec![Prefix {
             state: *cube,
             path: Vec::new(),
-            hk,
         }];
-        for level in 0..depth {
-            let left = d - level;
+        for _ in 0..depth {
             let mut next = Vec::new();
             for p in &prefixes {
                 let allowed = allowed_after(&self.filter, &p.path);
@@ -708,17 +699,9 @@ impl OptimalSolver {
                         continue;
                     }
                     let state = p.state.apply(m);
-                    let hk2 = v.k4.bound(K4Orientation.rank(&state));
-                    if hk2 >= left {
-                        continue;
-                    }
                     let mut path = p.path.clone();
                     path.push(m);
-                    next.push(Prefix {
-                        state,
-                        path,
-                        hk: hk2,
-                    });
+                    next.push(Prefix { state, path });
                 }
             }
             prefixes = next;
@@ -747,5 +730,286 @@ impl OptimalSolver {
                 .map(|h| h.join().expect("optimal worker panicked"))
                 .sum()
         })
+    }
+
+    /// Like [`OptimalSolver::iteration`], when no solution is shorter than `d`: a leaf
+    /// on the way to one is then exactly the frontier's radius from solved. Leaves are
+    /// collected in batches, sorted by key, and merged with the frontier file, so
+    /// neither side is looked up at random.
+    #[allow(clippy::too_many_arguments)]
+    fn frontier_iteration(
+        &self,
+        cube: &Cube,
+        d: u8,
+        threads: usize,
+        v: Views<'_>,
+        shared: &Shared<'_>,
+        frontier: &Frontier,
+        memory: usize,
+    ) -> u64 {
+        let depth = usize::from(d - frontier.radius()) - 3;
+        // Subtree roots, three moves above the leaves.
+        let mut roots = vec![Root {
+            state: *cube,
+            path: Vec::new(),
+        }];
+        for _ in 0..depth {
+            roots = roots
+                .iter()
+                .flat_map(|r| {
+                    let allowed = allowed_after(&self.filter, &r.path);
+                    self.all
+                        .iter()
+                        .filter(move |m| allowed >> m.index() & 1 == 1)
+                        .map(move |&m| Root {
+                            state: r.state.apply(m),
+                            path: r.path.iter().copied().chain([m]).collect(),
+                        })
+                })
+                .collect();
+        }
+        // Half the memory for the batch being collected and half for the one before it,
+        // which is merged meanwhile: that mostly waits for the disk.
+        let budget = (memory / 2 / CHUNK_BYTES).max(threads * PARTITIONS * 2);
+        let mut nodes = 0;
+        let mut start = 0;
+        let mut collected: Option<(&[Root], Vec<Leaves>)> = None;
+        while !shared.stop.load(Ordering::Relaxed) {
+            let batch = Batch {
+                roots: &roots[start..(start + MAX_ROOTS).min(roots.len())],
+                next: AtomicUsize::new(0),
+                chunks: AtomicUsize::new(0),
+                // What the threads may still take after the last check.
+                limit: budget - budget / 16,
+            };
+            if batch.roots.is_empty() && collected.is_none() {
+                break;
+            }
+            let next = AtomicUsize::new(0);
+            let mut leaves = Vec::new();
+            std::thread::scope(|scope| {
+                let spawn = |stage| {
+                    let job = FrontierJob {
+                        v,
+                        all: &self.all,
+                        lists: &self.lists,
+                        filter: &self.filter,
+                        shared,
+                        original: *cube,
+                        frontier,
+                        stage,
+                    };
+                    scope.spawn(move || kernels::dispatch(job))
+                };
+                let mut merging = Vec::new();
+                if let Some((roots, leaves)) = &collected {
+                    let next = &next;
+                    merging.extend((0..threads).map(|_| {
+                        spawn(Stage::Merge {
+                            roots,
+                            leaves,
+                            next,
+                        })
+                    }));
+                }
+                let mut collecting = Vec::new();
+                if !batch.roots.is_empty() {
+                    collecting.extend((0..threads).map(|_| spawn(Stage::Collect(&batch))));
+                }
+                for h in merging {
+                    nodes += h.join().expect("optimal worker panicked").0;
+                }
+                for h in collecting {
+                    let (n, l) = h.join().expect("optimal worker panicked");
+                    nodes += n;
+                    leaves.push(l);
+                }
+            });
+            let done = batch.next.load(Ordering::Relaxed).min(batch.roots.len());
+            collected = (done > 0).then_some((batch.roots, leaves));
+            start += done;
+        }
+        nodes
+    }
+}
+
+/// Moves from the root of a pass to the leaves merged with a frontier, at the least:
+/// with fewer, there are so few that reading the file costs more than searching on.
+const FRONTIER_DEPTH: u8 = 4;
+
+/// Leaves are kept in chunks, one list of chunks for each partition of the
+/// frontier.
+const CHUNK: usize = 256;
+const CHUNK_BYTES: usize = CHUNK * 8;
+type Leaves = Vec<Vec<Vec<u64>>>;
+
+/// A leaf is packed as its offset in the partition, the number of its root in the
+/// batch, and its last three moves.
+const MOVE_BITS: u32 = 7;
+const ROOT_BITS: u32 = 13;
+const OFFSET_SHIFT: u32 = ROOT_BITS + 3 * MOVE_BITS;
+const MAX_ROOTS: usize = 1 << ROOT_BITS;
+
+struct Root {
+    state: Cube,
+    path: Vec<Move>,
+}
+
+struct Batch<'a> {
+    roots: &'a [Root],
+    next: AtomicUsize,
+    /// Chunks of leaves allocated, and how many stop the batch from taking more roots.
+    chunks: AtomicUsize,
+    limit: usize,
+}
+
+struct FrontierJob<'a, 's> {
+    v: Views<'a>,
+    all: &'a [Move],
+    lists: &'a MoveLists,
+    filter: &'a SequenceFilter,
+    shared: &'a Shared<'s>,
+    original: Cube,
+    frontier: &'a Frontier,
+    stage: Stage<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Stage<'a> {
+    Collect(&'a Batch<'a>),
+    /// Merge every thread's leaves of a batch, under `roots`, taking partitions from
+    /// `next`.
+    Merge {
+        roots: &'a [Root],
+        leaves: &'a [Leaves],
+        next: &'a AtomicUsize,
+    },
+}
+
+impl WithKernel for FrontierJob<'_, '_> {
+    /// Nodes, and the leaves collected.
+    type Output = (u64, Leaves);
+
+    fn run<K: Kernel>(self, k: K) -> Self::Output {
+        let mut w = Worker {
+            k,
+            v: self.v,
+            all: self.all,
+            lists: self.lists,
+            filter: self.filter,
+            axes: moves_by_axis(),
+            shared: self.shared,
+            original: self.original,
+            path: Vec::with_capacity(64),
+            nodes: 0,
+            next_check: 0,
+            stopped: false,
+        };
+        let leaves = match self.stage {
+            Stage::Collect(batch) => self.collect(&mut w, batch),
+            Stage::Merge {
+                roots,
+                leaves,
+                next,
+            } => {
+                self.merge(&mut w, roots, leaves, next);
+                Vec::new()
+            }
+        };
+        (w.nodes, leaves)
+    }
+}
+
+impl FrontierJob<'_, '_> {
+    /// Takes roots and lists the leaves under them by partition.
+    fn collect<K: Kernel>(&self, w: &mut Worker<'_, '_, K>, batch: &Batch<'_>) -> Leaves {
+        let k = w.k;
+        let mut leaves: Leaves = vec![Vec::new(); PARTITIONS];
+        let mut children = [Cube::SOLVED; N_MOVES];
+        while batch.chunks.load(Ordering::Relaxed) < batch.limit {
+            let n = batch.next.fetch_add(1, Ordering::Relaxed);
+            let Some(root) = batch.roots.get(n) else {
+                break;
+            };
+            w.path.clone_from(&root.path);
+            let first = allowed_after(self.filter, &w.path);
+            for &a in self.all.iter().filter(|m| first >> m.index() & 1 == 1) {
+                if w.should_stop() {
+                    return leaves;
+                }
+                let x = k.apply(&root.state, a);
+                w.path.push(a);
+                let second = allowed_after(self.filter, &w.path);
+                for &b in self.all.iter().filter(|m| second >> m.index() & 1 == 1) {
+                    let y = k.apply(&x, b);
+                    w.path.push(b);
+                    let third = allowed_after(self.filter, &w.path);
+                    w.path.pop();
+                    let slot = face_of(b);
+                    let moves = &self.lists.moves[slot];
+                    k.then_batch(&y, &self.lists.cubes[slot], &mut children[..moves.len()]);
+                    let high = ((n << MOVE_BITS | a.index()) << MOVE_BITS | b.index()) << MOVE_BITS;
+                    for (c, m) in children.iter().zip(moves.iter()) {
+                        if third >> m.index() & 1 == 0 {
+                            continue;
+                        }
+                        w.nodes += 1;
+                        let (p, offset) = self.frontier.locate(c);
+                        let list = &mut leaves[p];
+                        if list.last().is_none_or(|c| c.len() == CHUNK) {
+                            list.push(Vec::with_capacity(CHUNK));
+                            batch.chunks.fetch_add(1, Ordering::Relaxed);
+                        }
+                        list.last_mut()
+                            .expect("just added")
+                            .push(offset << OFFSET_SHIFT | (high | m.index()) as u64);
+                    }
+                }
+                w.path.pop();
+            }
+        }
+        leaves
+    }
+
+    /// Merges partitions with the frontier and searches on from the leaves in it.
+    fn merge<K: Kernel>(
+        &self,
+        w: &mut Worker<'_, '_, K>,
+        roots: &[Root],
+        leaves: &[Leaves],
+        next: &AtomicUsize,
+    ) {
+        let mut reader = self.frontier.reader().expect("the frontier file");
+        let mut entries: Vec<u64> = Vec::new();
+        let radius = self.frontier.radius();
+        loop {
+            let p = next.fetch_add(1, Ordering::Relaxed);
+            if p >= PARTITIONS || w.should_stop() {
+                return;
+            }
+            entries.clear();
+            for chunk in leaves.iter().flat_map(|l| &l[p]) {
+                entries.extend_from_slice(chunk);
+            }
+            entries.sort_unstable();
+            reader
+                .merge(p, &entries, OFFSET_SHIFT, |e| {
+                    if w.stopped {
+                        return;
+                    }
+                    let e = e as usize;
+                    let mask = (1 << MOVE_BITS) - 1;
+                    let root = &roots[e >> (3 * MOVE_BITS) & (MAX_ROOTS - 1)];
+                    w.path.clone_from(&root.path);
+                    let mut state = root.state;
+                    for back in [2, 1, 0] {
+                        let m = self.all[e >> (back * MOVE_BITS) & mask];
+                        state = state.apply(m);
+                        w.path.push(m);
+                    }
+                    w.search(&state, radius);
+                })
+                .expect("reading the frontier file");
+        }
     }
 }
