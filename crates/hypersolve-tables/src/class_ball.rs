@@ -27,13 +27,11 @@ use crate::table::Words;
 
 /// Slots per bucket (64 bytes).
 const BUCKET: usize = 16;
-/// Largest radius whose distances fit in a slot.
-pub const MAX_RADIUS: u8 = 7;
+/// Largest radius with a known size.
+pub const MAX_RADIUS: u8 = 6;
 
-/// Classes at each distance from solved. All but the last are counted; the last is
-/// extrapolated from the growth of the layers (22, 40, 56, 60, then about 61 times).
-pub(crate) const LAYERS: [u64; MAX_RADIUS as usize + 1] =
-    [1, 4, 39, 850, 34_255, 1_911_901, 114_576_766, 7_000_000_000];
+/// Classes at each distance from solved.
+const LAYERS: [u64; MAX_RADIUS as usize + 1] = [1, 4, 39, 850, 34_255, 1_911_901, 114_576_766];
 
 /// Buckets for the ball of `radius`, at most 85% full.
 fn buckets_for(radius: u8) -> usize {
@@ -58,12 +56,6 @@ impl std::fmt::Debug for ClassBall {
             .field("buckets", &self.buckets)
             .finish()
     }
-}
-
-/// A hash of a representative.
-#[inline]
-pub(crate) fn hash128(x: u128) -> u64 {
-    xxh3_64(&x.to_le_bytes())
 }
 
 /// The key of a state's class.
@@ -253,7 +245,7 @@ impl ClassBall {
         self.radius
     }
 
-    /// Bytes of the table of `radius` (an estimate for [`MAX_RADIUS`]).
+    /// Bytes of the table of `radius`.
     pub fn bytes_for(radius: u8) -> usize {
         buckets_for(radius) * BUCKET * 4
     }

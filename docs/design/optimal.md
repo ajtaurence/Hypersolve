@@ -135,7 +135,8 @@ Measured on random states:
 Plain conjugates level off at the four choices of W; inverted views keep helping.
 Inverted views can't be read from a Mod3 table, whose values need the exact
 distance of a neighbor: `(Pm)⁻¹ = m⁻¹P⁻¹` is a neighbor of `P⁻¹` on the wrong
-side. Hence the Window encoding, which is the same size. Conjugation goes through a
+side. Hence a 2-bit encoding of the distance clamped to 5..8, the same size
+(removed since, with the views). Conjugation goes through a
 batched AVX-512 VBMI call (`Cube::images`), since the kernel tier lacks VBMI and a
 single conjugation can't inline into the search; inverses come from the parent's
 with one composition.
@@ -209,65 +210,27 @@ finish before the deadline, gave the fast side no measurable gain and lost the
 11-move meeting above (a pass often finds its solution well before it would finish),
 so it was dropped.
 
-## Streaming a larger sphere from disk
-The cell filter is now faster than this at every depth measured, without the file.
+## Streaming a larger sphere from disk: overtaken
+The class ball was probed at random, so it had to be in memory, and radius 7 would have
+taken 33 GB. Turned around, the search needs no random probes: list the leaves of a pass,
+sort them by key, and merge them with a sorted file of the sphere. A pass of depth d runs
+after d - 1 is ruled out, so a leaf r moves from the end of a solution is at distance
+exactly r, and the file needs only that sphere.
 
-The class ball is probed at random, so it has to be in memory, and radius 7 would take
-33 GB. Turned around, the search needs no random probes: list the leaves of a pass,
-sort them by key, and merge them with a sorted file of the sphere
-(`hypersolve_tables::frontier`, used when `OptimalConfig::frontier` is set). A pass of
-depth d runs after d - 1 is ruled out, so a leaf r moves from the end of a solution is
-at distance exactly r, and the file needs only that sphere.
+It worked, and ruled out 12 moves in 39 s instead of 570 s. The cell filter then did it in
+23.5 s without the file, so this was removed. The code is in commit `574a1b6`.
 
-Searching out from each class in the sphere instead would gain nothing: a class stands
-for up to 768 states, and each would have to be compared with the leaves anyway.
-
-- **File.** A key is the class hash (`symmetry.md`), cut to 12 bits of partition
-  and an offset in a range 100 times the number of classes. Offsets are stored as gaps,
-  a byte each (255 continues): 1.08 bytes per class. So 1% of leaves outside the sphere
-  hit, and the search goes on from every hit; a miss is a proof.
-- **Pass.** Threads list leaves (8 bytes: offset, root, last three moves) until half
-  the memory is full. The next batch is collected while that one is sorted, merged and
-  verified. Each batch reads the whole file.
-
-| Sphere | Classes | File | Build |
-|---|---|---|---|
-| 6 | 1.16e8 | 125 MB | 4.4 s |
-| 7 | 7.06e9 | 7.64 GB | 10.1 min (4.5 GB of memory) |
-
-**Build.** Every neighbor of the layer before gets a key once: 2.1e10 keys for radius 7,
-three for each class. Offsets are collected until memory is full, then sorted and merged
-into the sphere so far, which is on disk in 64 pieces. That needs about 11.4 GB of free
-disk. A first version kept a hash table of one part of the sphere at a time and went
-over all the keys once per part, which took 31 min in 4 parts; the files are identical.
-Keys were then hashes of representatives, and computing each once took 14.4 min; the
-class hash brought that to 10.1.
-
-Passes on one random state with the older key (a hash of the representative), 16 threads, on a laptop that slows to about 2.3 GHz under
-long loads (all columns from the same day; an earlier depth-12 pass with the class ball took
-475 s):
-
-| Pass | Class ball | Radius-7 file, 3.5 GB | 6 GB |
-|---|---|---|---|
-| 11 | 9.4 s | 3.8–4.5 s | 2.6–4.5 s |
-| 12 (proves 13) | 570 s | **68–72 s** | **62–68 s** |
-
-With the class hash and 6 GB, the depth-12 pass takes **39 s** (one run) and depth 11 takes
-4.7 s. The class ball search computes few keys and is no faster with it.
-
-A radius-6 file is no use: the depth-11 pass took 33 s, since the K4 views already
-reject 99% of leaves there without a key. At radius 7 they reject nothing, and every
-leaf needs a key: 1.46e9 in a depth-12 pass.
-
-With the older key, two thirds of the CPU time goes to listing leaves and their keys, 11% to verifying
-hits and 5% to sorting. Keys alone run at 55 M/s once the CPU has slowed (78 M/s in a
-3 s test), a floor of 27 s for the pass. Two things that did not help: skipping blocks
-of the file by their sums (no change), and buffering a cache line per partition when
-scattering leaves (42 against 38 M/s in isolation, so not used).
-
-Checked: 147,373 random states at distance 7 are all in the file, 1.02% of a million
-random states hit, and the solutions of length 11 of three states match the plain
-search. `frontier_finds_the_same_solutions` does the same with a radius-5 file.
+- **File.** Radius 7 is 7.06e9 classes in 7.64 GB, about 1.08 bytes each: a key is the
+  class hash cut to an offset in a range 100 times the number of classes, stored as gaps.
+  1% of other leaves hit, and the search went on from every hit.
+- **Build.** 10.1 min and 11.4 GB of free disk. Every neighbor of the layer before gets a
+  key once (2.1e10 keys), collected until memory is full, then sorted and merged into the
+  sphere so far. Going over all the keys once for each part of the sphere took 31 min.
+- **Cost.** Two thirds of the CPU time went to listing leaves and their keys (1.46e9 in a
+  depth-12 pass), 11% to verifying hits and 5% to sorting. The disk was not the limit.
+- **Radius 6** (125 MB) was no use: 33 s for a depth-11 pass, against 7.5 s in memory then.
+- Skipping blocks of the file by their sums, and buffering a cache line for each partition
+  when scattering leaves, did not help.
 
 ## A small filter before the K4 table: no
 Each leaf costs at least one probe into the 256 MB K4 window. A filter that fits in
@@ -285,7 +248,5 @@ Leaves are tested for over 6, where a table small enough to help rejects nothing
 
 ## Ideas
 - **Depth 13** would take about 25 minutes. A filter of radius 7 would need some 60 GB.
-- **A faster sphere build.** Each class is generated three times on average; skipping
-  neighbors known to be repeats would save keys.
 - Bounds on random states are about 12..17 or 18 in 30 s: 12 is proven after about 1 s, but
   sharing the threads with the fast solver, 13 takes over 55 s (23.5 s alone).

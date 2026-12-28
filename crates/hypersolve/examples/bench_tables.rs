@@ -22,11 +22,7 @@ fn main() {
         (small, true),
         (small, false),
     ] {
-        let config = OptimalConfig {
-            table,
-            frontier: false,
-            resident,
-        };
+        let config = OptimalConfig { table, resident };
         let tables = OptimalTables::load_with(&store, BuildOptions::default(), config).unwrap();
         let mb = tables.bytes() as f64 / 1e6;
         let solver = OptimalSolver::new(tables);

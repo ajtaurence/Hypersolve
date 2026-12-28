@@ -20,8 +20,8 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
 use std::sync::Arc;
 
 use hypersolve_core::{Cube, Move};
@@ -44,7 +44,6 @@ pub enum Kind {
     DescentTable = 3,
     ExactBall = 4,
     ClassBall = 5,
-    Frontier = 6,
     H1Ball = 7,
     CellFilter = 8,
 }
@@ -71,8 +70,6 @@ pub enum FileError {
     CorruptPayload,
     /// The file is intact but was built for something else (stale or wrong file).
     Mismatch(String),
-    /// A build was told to stop.
-    Canceled,
 }
 
 impl fmt::Display for FileError {
@@ -85,7 +82,6 @@ impl fmt::Display for FileError {
             FileError::Truncated => write!(f, "file is truncated"),
             FileError::CorruptPayload => write!(f, "payload checksum mismatch"),
             FileError::Mismatch(why) => write!(f, "table does not match: {why}"),
-            FileError::Canceled => write!(f, "canceled"),
         }
     }
 }
@@ -161,7 +157,6 @@ fn decode_header(b: &[u8]) -> Result<Header, FileError> {
         3 => Kind::DescentTable,
         4 => Kind::ExactBall,
         5 => Kind::ClassBall,
-        6 => Kind::Frontier,
         7 => Kind::H1Ball,
         8 => Kind::CellFilter,
         _ => return Err(FileError::CorruptHeader),
@@ -181,66 +176,27 @@ fn decode_header(b: &[u8]) -> Result<Header, FileError> {
 }
 
 /// Writes a file atomically. `header.payload_len` and `payload_hash` are filled in.
-pub fn write(path: &Path, header: Header, payload: &[&[u8]]) -> io::Result<()> {
-    let mut w = Writer::create(path)?;
+pub fn write(path: &Path, mut header: Header, payload: &[&[u8]]) -> io::Result<()> {
+    header.payload_len = payload.iter().map(|p| p.len() as u64).sum();
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
     for p in payload {
-        w.write(p)?;
+        hasher.update(p);
     }
-    w.finish(header)
-}
+    header.payload_hash = hasher.digest();
 
-/// Writes a file atomically, its payload a piece at a time. Nothing is left behind if
-/// it is dropped unfinished.
-#[allow(missing_debug_implementations)]
-pub struct Writer {
-    path: PathBuf,
-    tmp: PathBuf,
-    file: Option<BufWriter<File>>,
-    hasher: Box<xxhash_rust::xxh3::Xxh3>,
-    len: u64,
-}
-
-impl Writer {
-    pub fn create(path: &Path) -> io::Result<Writer> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    {
+        let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+        w.write_all(&encode_header(&header))?;
+        for p in payload {
+            w.write_all(p)?;
         }
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        let mut file = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
-        file.write_all(&[0; HEADER_LEN])?;
-        Ok(Writer {
-            path: path.to_owned(),
-            tmp,
-            file: Some(file),
-            hasher: Box::default(),
-            len: 0,
-        })
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     }
-
-    pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.hasher.update(bytes);
-        self.len += bytes.len() as u64;
-        self.file.as_mut().expect("not finished").write_all(bytes)
-    }
-
-    /// Adds the header, with `payload_len` and `payload_hash` filled in.
-    pub fn finish(mut self, mut header: Header) -> io::Result<()> {
-        header.payload_len = self.len;
-        header.payload_hash = self.hasher.digest();
-        let file = self.file.take().expect("not finished");
-        let mut file = file.into_inner().map_err(|e| e.into_error())?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&encode_header(&header))?;
-        file.sync_all()?;
-        std::fs::rename(&self.tmp, &self.path)
-    }
-}
-
-impl Drop for Writer {
-    fn drop(&mut self) {
-        // Already renamed if it was finished.
-        let _ = std::fs::remove_file(&self.tmp);
-    }
+    std::fs::rename(&tmp, path)
 }
 
 /// A memory-mapped file with a validated header.

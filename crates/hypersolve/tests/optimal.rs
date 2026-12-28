@@ -206,11 +206,7 @@ fn table_choices_agree() {
     use hypersolve::{DistanceTable, OptimalConfig};
     let store = TableStore::default();
     let load = |table, resident| {
-        let config = OptimalConfig {
-            table,
-            frontier: false,
-            resident,
-        };
+        let config = OptimalConfig { table, resident };
         OptimalSolver::new(
             OptimalTables::load_with(&store, BuildOptions::default(), config).unwrap(),
         )
@@ -242,51 +238,49 @@ fn table_choices_agree() {
     }
 }
 
-/// Merging leaves with a frontier on disk finds the same solutions as searching on.
+/// Two tables of different radius find the same solutions farther from solved.
 #[test]
-#[ignore = "loads 0.8 GB of solver tables"]
-fn frontier_finds_the_same_solutions() {
+#[ignore = "loads 1.1 GB of solver tables"]
+fn deep_solutions_agree() {
     use hypersolve::{DistanceTable, OptimalConfig};
-    use hypersolve_tables::frontier::Frontier;
     let store = TableStore::default();
-    let load = |table| {
+    let [small, large] = [DistanceTable::Small, DistanceTable::Large].map(|table| {
         let config = OptimalConfig {
             table,
             ..OptimalConfig::default()
         };
-        OptimalTables::load_with(&store, BuildOptions::default(), config).unwrap()
-    };
-    let path = std::env::temp_dir().join(format!("hs-frontier-{}.hstab", std::process::id()));
-    let frontier = Frontier::build(&path, 5, 64 << 20, &|_| true).unwrap();
-    let mut tables = load(DistanceTable::Small);
-    tables.frontier = Some(frontier);
-    let (plain, with) = (
-        OptimalSolver::new(load(DistanceTable::Large)),
-        OptimalSolver::new(tables),
-    );
+        OptimalSolver::new(
+            OptimalTables::load_with(&store, BuildOptions::default(), config).unwrap(),
+        )
+    });
     let mut rng = rand::rngs::StdRng::seed_from_u64(12);
     let mut deep = 0;
-    for n in [9, 11, 11, 11, 11, 12] {
+    for n in [10, 10, 11, 11, 11, 11, 11, 12, 12, 12] {
         let c = scramble(&mut rng, n);
-        let d = plain.solve(&c, &OptimalOptions::default()).lower_bound;
+        let d = large.solve(&c, &OptimalOptions::default()).lower_bound;
+        assert!(d <= n);
+        if d > 10 {
+            // Too slow with the small table.
+            continue;
+        }
         // Every solution of the shortest length.
         let options = OptimalOptions {
             max_solutions: usize::MAX,
             max_length: Some(d),
-            frontier_memory: 256 << 20,
             ..OptimalOptions::default()
         };
-        let [mut a, mut b] = [&plain, &with].map(|s| s.solve(&c, &options).solutions);
-        a.sort_unstable_by_key(|s| s.iter().map(|m| m.index()).collect::<Vec<_>>());
-        b.sort_unstable_by_key(|s| s.iter().map(|m| m.index()).collect::<Vec<_>>());
+        let [a, b] = [&small, &large].map(|s| {
+            let mut found = s.solve(&c, &options).solutions;
+            found.sort_unstable_by_key(|s| s.iter().map(|m| m.index()).collect::<Vec<_>>());
+            found
+        });
         assert!(
             !a.is_empty() && a == b,
             "distance {d}: {} and {}",
             a.len(),
             b.len()
         );
-        deep += u32::from(d >= 10);
+        deep += u32::from(d >= 9);
     }
-    assert!(deep >= 2, "only {deep} used the frontier");
-    std::fs::remove_file(&path).unwrap();
+    assert!(deep >= 4, "only {deep}");
 }

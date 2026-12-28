@@ -21,8 +21,6 @@ use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::{BuildOptions, TableEvent};
 use serde::{Deserialize, Serialize};
 
-use crate::frontier;
-
 /// Which solvers to use, and how. The answers don't depend on these, only how soon
 /// they come and how much memory they take.
 /// The distance table of the lower bound search.
@@ -32,17 +30,14 @@ pub enum Distances {
     Medium,
     #[default]
     Large,
-    /// The table for [`hypersolve::FRONTIER_RADIUS`], only used once it was built.
-    Disk,
 }
 
 impl Distances {
-    /// The table in memory.
     pub fn table(self) -> DistanceTable {
         match self {
             Distances::Small => DistanceTable::Small,
             Distances::Medium => DistanceTable::Medium,
-            Distances::Large | Distances::Disk => DistanceTable::Large,
+            Distances::Large => DistanceTable::Large,
         }
     }
 }
@@ -100,7 +95,6 @@ impl SolverSettings {
     fn config(&self) -> OptimalConfig {
         OptimalConfig {
             table: self.distances.table(),
-            frontier: self.distances == Distances::Disk && frontier::is_built(&self.folder()),
             resident: self.resident,
         }
     }
@@ -384,7 +378,6 @@ fn run_optimal(cube: Cube, settings: &SolverSettings, limits: &Limits, shared: &
             max_length: limits.length,
             time_limit: time_limit(limits),
             stop: Some(shared.optimal.clone()),
-            frontier_memory: spare_memory(6 << 30),
         };
         let r = solver.solve_with_progress(
             &cube,
@@ -492,16 +485,6 @@ pub fn loaded_bytes() -> (usize, usize) {
         FAST.bytes(|s| s.tables().bytes()),
         OPTIMAL.bytes(|s| s.tables().bytes()),
     )
-}
-
-/// Memory for a job to use, in bytes: at most `most`, and leaving some free for other
-/// programs and the tables still to load.
-pub fn spare_memory(most: usize) -> usize {
-    let mut s = sysinfo::System::new();
-    s.refresh_memory();
-    (s.available_memory() as usize)
-        .saturating_sub(5 << 29)
-        .clamp(512 << 20, most)
 }
 
 /// Loads the tables of the solvers in use, in the background.
@@ -672,26 +655,6 @@ mod tests {
         let s = finish(&p, &fast_only, &short);
         assert_eq!((s.lower, s.optimal.clone()), (0, Phase::Off));
         assert!(s.upper().is_some());
-
-        // The distance table on disk, if it was built.
-        let largest = SolverSettings {
-            distances: Distances::Disk,
-            ..on.clone()
-        };
-        if largest.config().frontier {
-            let p = Problem {
-                from: end("RU IF2 LB UO DF RB OU IR LF UB2 RO"),
-                ..Problem::default()
-            };
-            let limits = Limits {
-                wanted: 1,
-                time: Some(60.0),
-                ..limits
-            };
-            let a = finish(&p, &on, &limits);
-            let b = finish(&p, &largest, &limits);
-            assert!(a.complete && b.complete && a.upper() == b.upper(), "{b:?}");
-        }
 
         // Changing tables replaces them; unloading frees them.
         let large = loaded_bytes().1;

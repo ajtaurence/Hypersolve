@@ -199,7 +199,6 @@ impl BoundsSolver {
             max_length: None,
             time_limit: options.time_limit,
             stop: options.stop.clone(),
-            ..OptimalOptions::default()
         };
         std::thread::scope(|s| {
             let c = &control;

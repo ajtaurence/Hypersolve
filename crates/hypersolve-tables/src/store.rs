@@ -10,7 +10,6 @@ use crate::class_ball::ClassBall;
 use crate::coord::Coordinate;
 use crate::descent::DescentTable;
 use crate::file::{FileError, fingerprint};
-use crate::frontier::{self, Frontier, Progress};
 use crate::h1_ball::H1Ball;
 use crate::table::{BuildOptions, DepthTable, Encoding, build};
 
@@ -50,7 +49,6 @@ impl TableStore {
         let enc = match encoding {
             Encoding::Mod3 => "mod3".to_owned(),
             Encoding::Nibble => "nibble".to_owned(),
-            Encoding::Window { base } => format!("window{base}"),
         };
         self.dir.join(format!("{name}-{fp:016x}-{enc}.hstab"))
     }
@@ -182,41 +180,6 @@ impl TableStore {
         let ball = H1Ball::build();
         ball.save(&path)?;
         Ok(ball)
-    }
-
-    fn frontier_path(&self, radius: u8) -> PathBuf {
-        self.dir.join(format!("stm-r{radius}-frontier.hstab"))
-    }
-
-    /// The sphere of `radius` on disk, if it was built. Its checksum is not verified:
-    /// that would read the whole file.
-    pub fn frontier(&self, radius: u8) -> Result<Frontier, FileError> {
-        Frontier::load(&self.frontier_path(radius), false)
-    }
-
-    /// Whether the sphere of `radius` was built, by a version whose files still work.
-    pub fn has_frontier(&self, radius: u8) -> bool {
-        self.frontier(radius).is_ok()
-    }
-
-    /// Builds the sphere of `radius`; see [`Frontier::build`]. A file that no longer
-    /// works is deleted first, to make room.
-    pub fn build_frontier(
-        &self,
-        radius: u8,
-        memory: usize,
-        progress: Progress<'_>,
-    ) -> Result<Frontier, FileError> {
-        let path = self.frontier_path(radius);
-        if let Err(FileError::Mismatch(_)) = Frontier::load(&path, false) {
-            std::fs::remove_file(&path)?;
-        }
-        Frontier::build(&path, radius, memory, progress)
-    }
-
-    /// Deletes what a build of the sphere of `radius` left if its process was killed.
-    pub fn clean_frontier(&self, radius: u8) {
-        frontier::clean(&self.frontier_path(radius));
     }
 }
 

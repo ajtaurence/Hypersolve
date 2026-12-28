@@ -208,14 +208,6 @@ pub(super) fn conjugate(t: &Tables, x: &Cube, f: u16) -> Cube {
     c
 }
 
-/// [`conjugate`] of every state in `xs`.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,bmi1")]
-pub(super) fn images(t: &Tables, xs: &[Cube], f: u16, out: &mut [Cube]) {
-    for (x, y) in xs.iter().zip(out) {
-        *y = conjugate(t, x, f);
-    }
-}
-
 /// [`Cube::representative`] with vector conjugation.
 ///
 /// # Safety

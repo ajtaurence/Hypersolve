@@ -23,7 +23,6 @@ eframe = { version = "0.38", features = ["persistence"] }
 egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
-sysinfo = { version = "0.38.4", default-features = false, features = ["disk", "system"] }
 
 [dev-dependencies]
 ron = "0.12"

@@ -19,8 +19,7 @@ mod two_phase;
 pub use bounds::{BoundsOptions, BoundsResult, BoundsSolver, Progress};
 pub use fast::{FastOptions, FastResult, FastSolver};
 pub use optimal::{
-    DistanceTable, FRONTIER_RADIUS, OptimalConfig, OptimalOptions, OptimalResult, OptimalSolver,
-    OptimalTables,
+    DistanceTable, OptimalConfig, OptimalOptions, OptimalResult, OptimalSolver, OptimalTables,
 };
 pub use scramble::Scramble;
 pub use stop::Stop;

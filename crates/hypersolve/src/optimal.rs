@@ -25,7 +25,6 @@ use hypersolve_core::{Cube, Move, N_MOVES};
 use hypersolve_tables::cell_filter::CellFilter;
 use hypersolve_tables::class_ball::ClassBall;
 use hypersolve_tables::file::FileError;
-use hypersolve_tables::frontier::{Frontier, PARTITIONS};
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::BuildOptions;
 
@@ -72,17 +71,10 @@ impl DistanceTable {
     }
 }
 
-/// Radius of the sphere on disk ([`OptimalConfig::frontier`]).
-pub const FRONTIER_RADIUS: u8 = 7;
-
 /// Which tables to load, trading memory for speed. The results are the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OptimalConfig {
     pub table: DistanceTable,
-    /// Also use the sphere of [`FRONTIER_RADIUS`] on disk, for
-    /// passes of 11 moves and more. Its file (7.6 GB) must have been built, with
-    /// [`TableStore::build_frontier`].
-    pub frontier: bool,
     /// Copy the tables into memory (in huge pages, which are faster to probe).
     /// Otherwise they stay mapped from disk, in memory the OS can take back.
     pub resident: bool,
@@ -92,7 +84,6 @@ impl Default for OptimalConfig {
     fn default() -> Self {
         OptimalConfig {
             table: DistanceTable::default(),
-            frontier: false,
             resident: true,
         }
     }
@@ -105,9 +96,6 @@ pub struct OptimalTables {
     pub ball: ClassBall,
     /// Every state within a radius ([`OptimalConfig::table`]), looked up by cell.
     pub cells: CellFilter,
-    /// A larger sphere on disk, for the passes deep enough to gain from it
-    /// ([`OptimalConfig::frontier`]). Searches panic if the file can no longer be read.
-    pub frontier: Option<Frontier>,
 }
 
 impl OptimalTables {
@@ -126,10 +114,6 @@ impl OptimalTables {
         let mut t = OptimalTables {
             ball: store.class_ball("stm", radius - 1, options)?,
             cells: store.cell_filter(radius, config.table.filter_bytes(), options)?,
-            frontier: match config.frontier {
-                true => Some(store.frontier(FRONTIER_RADIUS)?),
-                false => None,
-            },
         };
         // Every table is probed at random; huge pages avoid a TLB miss per probe.
         if config.resident {
@@ -160,9 +144,6 @@ pub struct OptimalOptions {
     pub time_limit: Option<Duration>,
     /// Stops the search when set, as if out of time.
     pub stop: Option<Stop>,
-    /// Bytes to collect leaves in when using [`OptimalTables::frontier`]. Each time they
-    /// fill, the whole file is read.
-    pub frontier_memory: usize,
 }
 
 impl Default for OptimalOptions {
@@ -173,7 +154,6 @@ impl Default for OptimalOptions {
             max_length: None,
             time_limit: None,
             stop: None,
-            frontier_memory: 4 << 30,
         }
     }
 }
@@ -639,20 +619,7 @@ impl OptimalSolver {
                 break;
             }
             let before = shared.found.lock().unwrap().len();
-            nodes += match &self.tables.frontier {
-                // The sphere has no nearer states, so it only does for a first solution.
-                Some(f) if before == 0 && d >= f.radius() + FRONTIER_DEPTH => self
-                    .frontier_iteration(
-                        cube,
-                        d,
-                        options.threads.max(1),
-                        v,
-                        &shared,
-                        f,
-                        options.frontier_memory,
-                    ),
-                _ => self.iteration(cube, d, options.threads.max(1), v, &shared),
-            };
+            nodes += self.iteration(cube, d, options.threads.max(1), v, &shared);
             let found = shared.found.lock().unwrap().len();
             if shared.timed_out.load(Ordering::Relaxed) || found >= shared.wanted {
                 break;
@@ -730,286 +697,5 @@ impl OptimalSolver {
                 .map(|h| h.join().expect("optimal worker panicked"))
                 .sum()
         })
-    }
-
-    /// Like [`OptimalSolver::iteration`], when no solution is shorter than `d`: a leaf
-    /// on the way to one is then exactly the frontier's radius from solved. Leaves are
-    /// collected in batches, sorted by key, and merged with the frontier file, so
-    /// neither side is looked up at random.
-    #[allow(clippy::too_many_arguments)]
-    fn frontier_iteration(
-        &self,
-        cube: &Cube,
-        d: u8,
-        threads: usize,
-        v: Views<'_>,
-        shared: &Shared<'_>,
-        frontier: &Frontier,
-        memory: usize,
-    ) -> u64 {
-        let depth = usize::from(d - frontier.radius()) - 3;
-        // Subtree roots, three moves above the leaves.
-        let mut roots = vec![Root {
-            state: *cube,
-            path: Vec::new(),
-        }];
-        for _ in 0..depth {
-            roots = roots
-                .iter()
-                .flat_map(|r| {
-                    let allowed = allowed_after(&self.filter, &r.path);
-                    self.all
-                        .iter()
-                        .filter(move |m| allowed >> m.index() & 1 == 1)
-                        .map(move |&m| Root {
-                            state: r.state.apply(m),
-                            path: r.path.iter().copied().chain([m]).collect(),
-                        })
-                })
-                .collect();
-        }
-        // Half the memory for the batch being collected and half for the one before it,
-        // which is merged meanwhile: that mostly waits for the disk.
-        let budget = (memory / 2 / CHUNK_BYTES).max(threads * PARTITIONS * 2);
-        let mut nodes = 0;
-        let mut start = 0;
-        let mut collected: Option<(&[Root], Vec<Leaves>)> = None;
-        while !shared.stop.load(Ordering::Relaxed) {
-            let batch = Batch {
-                roots: &roots[start..(start + MAX_ROOTS).min(roots.len())],
-                next: AtomicUsize::new(0),
-                chunks: AtomicUsize::new(0),
-                // What the threads may still take after the last check.
-                limit: budget - budget / 16,
-            };
-            if batch.roots.is_empty() && collected.is_none() {
-                break;
-            }
-            let next = AtomicUsize::new(0);
-            let mut leaves = Vec::new();
-            std::thread::scope(|scope| {
-                let spawn = |stage| {
-                    let job = FrontierJob {
-                        v,
-                        all: &self.all,
-                        lists: &self.lists,
-                        filter: &self.filter,
-                        shared,
-                        original: *cube,
-                        frontier,
-                        stage,
-                    };
-                    scope.spawn(move || kernels::dispatch(job))
-                };
-                let mut merging = Vec::new();
-                if let Some((roots, leaves)) = &collected {
-                    let next = &next;
-                    merging.extend((0..threads).map(|_| {
-                        spawn(Stage::Merge {
-                            roots,
-                            leaves,
-                            next,
-                        })
-                    }));
-                }
-                let mut collecting = Vec::new();
-                if !batch.roots.is_empty() {
-                    collecting.extend((0..threads).map(|_| spawn(Stage::Collect(&batch))));
-                }
-                for h in merging {
-                    nodes += h.join().expect("optimal worker panicked").0;
-                }
-                for h in collecting {
-                    let (n, l) = h.join().expect("optimal worker panicked");
-                    nodes += n;
-                    leaves.push(l);
-                }
-            });
-            let done = batch.next.load(Ordering::Relaxed).min(batch.roots.len());
-            collected = (done > 0).then_some((batch.roots, leaves));
-            start += done;
-        }
-        nodes
-    }
-}
-
-/// Moves from the root of a pass to the leaves merged with a frontier, at the least:
-/// with fewer, there are so few that reading the file costs more than searching on.
-const FRONTIER_DEPTH: u8 = 4;
-
-/// Leaves are kept in chunks, one list of chunks for each partition of the
-/// frontier.
-const CHUNK: usize = 256;
-const CHUNK_BYTES: usize = CHUNK * 8;
-type Leaves = Vec<Vec<Vec<u64>>>;
-
-/// A leaf is packed as its offset in the partition, the number of its root in the
-/// batch, and its last three moves.
-const MOVE_BITS: u32 = 7;
-const ROOT_BITS: u32 = 13;
-const OFFSET_SHIFT: u32 = ROOT_BITS + 3 * MOVE_BITS;
-const MAX_ROOTS: usize = 1 << ROOT_BITS;
-
-struct Root {
-    state: Cube,
-    path: Vec<Move>,
-}
-
-struct Batch<'a> {
-    roots: &'a [Root],
-    next: AtomicUsize,
-    /// Chunks of leaves allocated, and how many stop the batch from taking more roots.
-    chunks: AtomicUsize,
-    limit: usize,
-}
-
-struct FrontierJob<'a, 's> {
-    v: Views<'a>,
-    all: &'a [Move],
-    lists: &'a MoveLists,
-    filter: &'a SequenceFilter,
-    shared: &'a Shared<'s>,
-    original: Cube,
-    frontier: &'a Frontier,
-    stage: Stage<'a>,
-}
-
-#[derive(Clone, Copy)]
-enum Stage<'a> {
-    Collect(&'a Batch<'a>),
-    /// Merge every thread's leaves of a batch, under `roots`, taking partitions from
-    /// `next`.
-    Merge {
-        roots: &'a [Root],
-        leaves: &'a [Leaves],
-        next: &'a AtomicUsize,
-    },
-}
-
-impl WithKernel for FrontierJob<'_, '_> {
-    /// Nodes, and the leaves collected.
-    type Output = (u64, Leaves);
-
-    fn run<K: Kernel>(self, k: K) -> Self::Output {
-        let mut w = Worker {
-            k,
-            v: self.v,
-            all: self.all,
-            lists: self.lists,
-            filter: self.filter,
-            axes: moves_by_axis(),
-            shared: self.shared,
-            original: self.original,
-            path: Vec::with_capacity(64),
-            nodes: 0,
-            next_check: 0,
-            stopped: false,
-        };
-        let leaves = match self.stage {
-            Stage::Collect(batch) => self.collect(&mut w, batch),
-            Stage::Merge {
-                roots,
-                leaves,
-                next,
-            } => {
-                self.merge(&mut w, roots, leaves, next);
-                Vec::new()
-            }
-        };
-        (w.nodes, leaves)
-    }
-}
-
-impl FrontierJob<'_, '_> {
-    /// Takes roots and lists the leaves under them by partition.
-    fn collect<K: Kernel>(&self, w: &mut Worker<'_, '_, K>, batch: &Batch<'_>) -> Leaves {
-        let k = w.k;
-        let mut leaves: Leaves = vec![Vec::new(); PARTITIONS];
-        let mut children = [Cube::SOLVED; N_MOVES];
-        while batch.chunks.load(Ordering::Relaxed) < batch.limit {
-            let n = batch.next.fetch_add(1, Ordering::Relaxed);
-            let Some(root) = batch.roots.get(n) else {
-                break;
-            };
-            w.path.clone_from(&root.path);
-            let first = allowed_after(self.filter, &w.path);
-            for &a in self.all.iter().filter(|m| first >> m.index() & 1 == 1) {
-                if w.should_stop() {
-                    return leaves;
-                }
-                let x = k.apply(&root.state, a);
-                w.path.push(a);
-                let second = allowed_after(self.filter, &w.path);
-                for &b in self.all.iter().filter(|m| second >> m.index() & 1 == 1) {
-                    let y = k.apply(&x, b);
-                    w.path.push(b);
-                    let third = allowed_after(self.filter, &w.path);
-                    w.path.pop();
-                    let slot = face_of(b);
-                    let moves = &self.lists.moves[slot];
-                    k.then_batch(&y, &self.lists.cubes[slot], &mut children[..moves.len()]);
-                    let high = ((n << MOVE_BITS | a.index()) << MOVE_BITS | b.index()) << MOVE_BITS;
-                    for (c, m) in children.iter().zip(moves.iter()) {
-                        if third >> m.index() & 1 == 0 {
-                            continue;
-                        }
-                        w.nodes += 1;
-                        let (p, offset) = self.frontier.locate(c);
-                        let list = &mut leaves[p];
-                        if list.last().is_none_or(|c| c.len() == CHUNK) {
-                            list.push(Vec::with_capacity(CHUNK));
-                            batch.chunks.fetch_add(1, Ordering::Relaxed);
-                        }
-                        list.last_mut()
-                            .expect("just added")
-                            .push(offset << OFFSET_SHIFT | (high | m.index()) as u64);
-                    }
-                }
-                w.path.pop();
-            }
-        }
-        leaves
-    }
-
-    /// Merges partitions with the frontier and searches on from the leaves in it.
-    fn merge<K: Kernel>(
-        &self,
-        w: &mut Worker<'_, '_, K>,
-        roots: &[Root],
-        leaves: &[Leaves],
-        next: &AtomicUsize,
-    ) {
-        let mut reader = self.frontier.reader().expect("the frontier file");
-        let mut entries: Vec<u64> = Vec::new();
-        let radius = self.frontier.radius();
-        loop {
-            let p = next.fetch_add(1, Ordering::Relaxed);
-            if p >= PARTITIONS || w.should_stop() {
-                return;
-            }
-            entries.clear();
-            for chunk in leaves.iter().flat_map(|l| &l[p]) {
-                entries.extend_from_slice(chunk);
-            }
-            entries.sort_unstable();
-            reader
-                .merge(p, &entries, OFFSET_SHIFT, |e| {
-                    if w.stopped {
-                        return;
-                    }
-                    let e = e as usize;
-                    let mask = (1 << MOVE_BITS) - 1;
-                    let root = &roots[e >> (3 * MOVE_BITS) & (MAX_ROOTS - 1)];
-                    w.path.clone_from(&root.path);
-                    let mut state = root.state;
-                    for back in [2, 1, 0] {
-                        let m = self.all[e >> (back * MOVE_BITS) & mask];
-                        state = state.apply(m);
-                        w.path.push(m);
-                    }
-                    w.search(&state, radius);
-                })
-                .expect("reading the frontier file");
-        }
     }
 }
