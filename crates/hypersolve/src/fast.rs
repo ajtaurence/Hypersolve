@@ -10,6 +10,7 @@
 //! workers beyond those partition an image's phase-1 endpoints. Workers share the
 //! best length found.
 
+use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -27,7 +28,7 @@ use hypersolve_tables::table::{DepthTable, Mod3View, NibbleView};
 
 use crate::stop::{Stop, StopOnPanic};
 use crate::tables::FastTables;
-use crate::two_phase::{PhaseOne, TwoPhase};
+use crate::two_phase::{PhaseOne, ROUNDS, TwoPhase};
 
 /// When to stop searching.
 #[derive(Clone, Debug)]
@@ -259,7 +260,7 @@ struct MoveLists {
     h1_allowed: [u64; 5],
     /// Redundant sequences (see [`SequenceFilter`]): over all moves, whose positions
     /// are the move indices, for phase 1, and over `h1_all` for phase 2.
-    all_filter: SequenceFilter,
+    all_filter: &'static SequenceFilter,
     h1_filter: SequenceFilter,
     /// Position in `h1_all` of each move (by index), or `u8::MAX`.
     h1_pos: [u8; N_MOVES],
@@ -286,7 +287,7 @@ impl MoveLists {
         MoveLists {
             h1: lists,
             h1_cubes: cubes,
-            all_filter: SequenceFilter::new(&Move::all().collect::<Vec<_>>()),
+            all_filter: SequenceFilter::all(),
             h1_filter: SequenceFilter::new(&h1),
             h1_all: h1.into(),
             h1_allowed,
@@ -795,6 +796,16 @@ impl WithKernel for Job<'_> {
     }
 }
 
+struct Rounds<'a>(&'a TwoPhase<'a>);
+
+impl WithKernel for Rounds<'_> {
+    type Output = ();
+
+    fn run<K: Kernel>(self, k: K) {
+        self.0.run(k);
+    }
+}
+
 impl FastSolver {
     pub fn new(tables: FastTables) -> FastSolver {
         FastSolver {
@@ -887,7 +898,7 @@ impl FastSolver {
             let lead = options
                 .time_limit
                 .map_or(lead, |t| lead.min(t.mul_f64(LEAD_SHARE)));
-            let search = TwoPhase::new(t, &self.tables.k4, ball, &shared, *cube);
+            let search = TwoPhase::new(t, &self.tables.k4, ball, &shared, *cube, 0..ROUNDS.len());
             (search, start + lead)
         });
         let two_phase = two_phase.as_ref().map(|(search, until)| (search, *until));
@@ -929,6 +940,39 @@ impl FastSolver {
             phase3_roots,
             elapsed: start.elapsed(),
         }
+    }
+
+    /// The best solution shorter than `best` that some rounds of the two-phase search give, on
+    /// this thread. For trying many states a little each. `None` without the table for it.
+    pub(crate) fn solve_rounds(
+        &self,
+        cube: &Cube,
+        best: usize,
+        rounds: Range<usize>,
+        deadline: Option<Instant>,
+        stop: Option<&Stop>,
+    ) -> Option<Vec<Move>> {
+        let phase_one = self.phase_one.as_ref()?;
+        let ball = self.tables.h1_ball.as_ref()?;
+        let mut ignore = |_: &[Move]| {};
+        let shared = Shared {
+            best: AtomicU8::new(best.min(254) as u8),
+            stop: AtomicBool::new(false),
+            deadline,
+            external_stop: None,
+            user_stop: stop.map(Stop::flag),
+            target: 0,
+            found: Mutex::new(None),
+            on_solution: Mutex::new(&mut ignore),
+        };
+        let search = TwoPhase::new(phase_one, &self.tables.k4, ball, &shared, *cube, rounds);
+        kernels::dispatch(Rounds(&search));
+        shared.found.lock().unwrap().take()
+    }
+
+    /// Whether [`FastSolver::solve_rounds`] can find anything.
+    pub(crate) fn has_two_phase(&self) -> bool {
+        self.phase_one.is_some()
     }
 
     /// Searches for a short solution of `cube`.

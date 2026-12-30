@@ -11,6 +11,7 @@
 //! come from a list for each K4 coordinate ([`PhaseOne`]), so nearly all the time goes to
 //! the paths' ends: one move application, one hash and one lookup for each group.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use hypersolve_core::kernels::{self, Kernel};
@@ -31,7 +32,7 @@ const IMAGES: usize = 8;
 /// What to search, in order: moves in phase 1, and moves of H1 to add to the ends. With
 /// `n` added, `a` moves cover solutions of `a + n + 8` whose second part is out of the
 /// table's reach, and for a small `a` that takes few lookups.
-const ROUNDS: [(usize, usize); 19] = [
+pub(crate) const ROUNDS: [(usize, usize); 19] = [
     (4, 0),
     (5, 0),
     (6, 0),
@@ -133,7 +134,7 @@ struct Group {
 /// Tables for listing phase-1 paths, all small; made when the solver is.
 #[derive(Debug)]
 pub(crate) struct PhaseOne {
-    filter: SequenceFilter,
+    filter: &'static SequenceFilter,
     all: Box<[Move]>,
     /// The moves of H1, by index, and the moves on each axis.
     h1: u128,
@@ -165,7 +166,7 @@ fn near_hash(rank: u32) -> u32 {
 impl PhaseOne {
     pub(crate) fn new() -> PhaseOne {
         let all: Vec<Move> = Move::all().collect();
-        let filter = SequenceFilter::new(&all);
+        let filter = SequenceFilter::all();
         let h1 = h1_moves().iter().fold(0u128, |a, m| a | 1 << m.index());
         let rank = |c: &Cube| K4Orientation.rank(c) as u32;
 
@@ -404,6 +405,8 @@ pub(crate) struct TwoPhase<'a> {
     shared: &'a Shared<'a>,
     original: Cube,
     roots: Vec<Root>,
+    /// The rounds to search end before this one.
+    end: usize,
     /// Work handed out: by round, then first move, then image.
     next: AtomicU32,
 }
@@ -469,6 +472,7 @@ impl<'a> TwoPhase<'a> {
         ball: &'a H1Ball,
         shared: &'a Shared<'a>,
         original: Cube,
+        rounds: Range<usize>,
     ) -> TwoPhase<'a> {
         let roots = distinct_images()[..IMAGES]
             .iter()
@@ -497,7 +501,8 @@ impl<'a> TwoPhase<'a> {
             shared,
             original,
             roots,
-            next: AtomicU32::new(0),
+            end: rounds.end,
+            next: AtomicU32::new((rounds.start * N_MOVES * IMAGES) as u32),
         }
     }
 
@@ -524,7 +529,7 @@ impl<'a> TwoPhase<'a> {
         let finished = loop {
             let i = self.next.fetch_add(1, Ordering::Relaxed) as usize;
             let (i, image) = (i / IMAGES, i % IMAGES);
-            let Some(&(a, plus)) = ROUNDS.get(i / N_MOVES) else {
+            let Some(&(a, plus)) = ROUNDS[..self.end].get(i / N_MOVES) else {
                 break true;
             };
             (w.a, w.plus, w.root) = (a, plus, &self.roots[image]);
@@ -551,10 +556,10 @@ impl<K: Kernel> Worker<'_, '_, K> {
 
     /// The paths of `a` moves that start with move `m`.
     fn first(&mut self, m: usize) {
-        if self.budget().is_none() {
+        let (t, root) = (self.s.tables, self.root);
+        if self.budget().is_none() || usize::from(root.distance) > self.a {
             return;
         }
-        let (t, root) = (self.s.tables, self.root);
         let state = root.state.apply(t.all[m]);
         let rank = K4Orientation.rank(&state);
         let k4 = self.s.k4.mod3().expect("K4 is a Mod3 table");

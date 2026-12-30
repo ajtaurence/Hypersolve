@@ -50,8 +50,13 @@ that the goal is about (`Goal::stand_in`), and if just one end is open, from the
 
 - **`solve`** goes through one length after another, as the optimal solver does.
 - **`improve`** is a beam search: the children of the best 2^10 nodes of each length (then
-  2^12 and so on), by the sum of the bounds, until one is in the `Near` table. If that finds
-  nothing short, it fills in the blanks at random and has the fast solver go there.
+  2^12 and so on), by the sum of the bounds, until one is in the `Near` table. After each
+  width, while nothing of 13 or shorter is known, it spends as long again on filling in the
+  blanks at random and having the fast solver go there. No such state is known to be
+  better than another, so each only gets the start of the two-phase search, about a
+  millisecond on one thread, and thousands are tried. Going on for 0.3 s with each found paths about
+  2 longer. A state that comes up again is searched further. If there are only a few, the full
+  fast solver takes one at random for a second at a time.
 
 Random states, 16 threads, searches of 2 s after the setup:
 
@@ -60,10 +65,11 @@ Random states, 16 threads, searches of 2 s after the setup:
 | Color of one cell | 5–6 | the same, at once |
 | O or I on either cell | 6–7 in 0.1 s | the same, at once |
 | Colors of opposite cells | at least 8, so 8 | 8 in 0.1 to 0.7 s |
-| Colors of two other cells | at least 8 | 10–17 |
-| Colors of three cells | at least 9 | 17 |
+| Colors of two other cells | at least 8 | 9–15 |
+| Colors of three cells | at least 9 | 14–17 |
 | 4 pieces | 5 | the same, at once |
 | 6 pieces | 7 | the same, at once |
 | 8 pieces | 9 in about 0.1 to 1 s | 9, the same |
 | 10 pieces | at least 9 | 12–14 |
-| 12 or more | at least 9–10 | 17 |
+| 12 pieces | at least 9–10 | 14–17, mostly 15 |
+| 14 pieces | at least 9–10 | 16–17 |

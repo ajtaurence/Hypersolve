@@ -16,24 +16,29 @@
 //!   sequences and proven lower bounds.
 //! - [`GoalSolver::improve`] goes on from the most promising nodes of each length only,
 //!   more of them each time, for short sequences where a search of them all is hopeless.
-//!   That finds nothing if the goal is far. Then it fills in what is open at random and
-//!   has the [`FastSolver`] go there.
+//!   That finds little if the goal is far. Then it fills in what is open at random, many
+//!   times, and has the [`FastSolver`] try each for a moment.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use hypersolve_core::a4::MUL;
-use hypersolve_core::goal::{BYTES, Backward, Keys, Towards};
+use hypersolve_core::goal::{BYTES, Backward, Fillings, Keys, Towards};
 use hypersolve_core::moves::to_moves;
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::sequence::SequenceFilter;
-use hypersolve_core::{Cube, Goal, Move, N_MOVES};
+use hypersolve_core::{Cube, Goal, Move, N_MOVES, SignedPerm};
+use hypersolve_tables::h1_ball::RADIUS;
+use rand::rngs::ThreadRng;
 
 use crate::fast::{FastOptions, FastSolver};
 use crate::optimal::{OptimalOptions, OptimalResult};
 use crate::stop::{Stop, StopOnPanic};
+use crate::two_phase::ROUNDS;
 
 /// Tables over three positions. More cut fewer nodes than they cost.
 const BOUNDS: usize = 8;
@@ -46,11 +51,28 @@ const LARGEST_LAYER: usize = 400_000;
 /// Tests use a small table, to be quick and to search beyond it.
 const LARGEST_NEAR: usize = if cfg!(test) { 40_000 } else { 40_000_000 };
 
-/// How long to spend on the way to one state that looks like the goal.
+/// The least time to spend at once on filling in what is open.
 const FILL_TIME: Duration = Duration::from_millis(300);
 
-/// Sequences this short aren't found by filling in what is open.
-const FILL_ABOVE: usize = 14;
+/// Sequences this short are hardly found by filling in what is open.
+const FILL_ABOVE: usize = 13;
+
+/// With this many states that look like the goal or fewer, each is searched in full.
+const FEW: usize = 8;
+/// For how long at once.
+const FEW_TIME: Duration = Duration::from_secs(1);
+
+/// The rounds of the two-phase search that take a few milliseconds at most.
+const QUICK_ROUNDS: usize = 4;
+
+/// After this many states in a row that have been searched in full, all have been.
+const ALL_TRIED: usize = 10_000;
+
+/// How many states filled in to remember the search of.
+const MOST_TRIED: usize = 1 << 21;
+
+/// More threads than this are of no use.
+const MOST_THREADS: usize = 1024;
 
 /// The longest sequences searched for.
 const MAX_LENGTH: usize = 64;
@@ -100,7 +122,8 @@ fn index(a: u8, b: u8, c: u8) -> usize {
 }
 
 impl Bound {
-    fn new(goal: &Backward, at: [usize; 3], prepend: &Prepend) -> Bound {
+    /// `None` if they can't.
+    fn new(goal: &Backward, at: [usize; 3], prepend: &Prepend) -> Option<Bound> {
         const UNSEEN: u8 = u8::MAX;
         let mut table = vec![UNSEEN; BYTES.pow(3)];
         // Moves leave the piece at the last position alone.
@@ -122,6 +145,9 @@ impl Bound {
                 }
             }
         }
+        if frontier.is_empty() {
+            return None;
+        }
         let mut d = 0;
         while !frontier.is_empty() && frontier.len() <= LARGEST_LAYER {
             d += 1;
@@ -141,7 +167,7 @@ impl Bound {
         for x in &mut table {
             *x = (*x).min(d + 1);
         }
-        Bound { at, table }
+        Some(Bound { at, table })
     }
 
     /// Its three rows of `prepend` for the children of `y`.
@@ -216,10 +242,15 @@ impl Near {
             layers.push(std::mem::replace(&mut frontier, next));
         }
         // The last layer only goes into the table. At least a quarter of its moves follow one
-        // of the same cell and lead nowhere new.
+        // of the same cell and lead nowhere new, if there was a move before.
         let last = frontier.len() * N_MOVES;
         let expand = last <= LARGEST_NEAR;
-        let states = seen.len() + if expand { last / 4 * 3 } else { 0 };
+        let new = if layers.is_empty() {
+            last
+        } else {
+            last / 4 * 3
+        };
+        let states = seen.len() + if expand { new } else { 0 };
         let size = (states / 4 * 5).max(16).next_power_of_two();
         layers.push(frontier);
         let near = Near {
@@ -231,6 +262,7 @@ impl Near {
                 near.insert(*key as u64, d as u8);
             }
         }
+        debug_assert!(near.radius < 15, "distances have four bits");
         let frontier = &layers[layers.len() - 1];
         if expand && !frontier.is_empty() {
             let near = &near;
@@ -312,7 +344,7 @@ pub struct GoalSolver {
     bounds: Vec<Bound>,
     near: Option<Near>,
     /// Over the inverses of moves, since sequences are made from the end.
-    filter: SequenceFilter,
+    filter: &'static SequenceFilter,
 }
 
 impl std::fmt::Debug for GoalSolver {
@@ -440,6 +472,10 @@ impl Worker<'_, '_> {
             if all.len() < s.wanted && !all.contains(&path) {
                 (s.on_solution.lock().unwrap())(&path);
                 all.push(path);
+                if s.user_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    self.stopped = s.check();
+                    break;
+                }
             }
         }
         if all.len() >= s.wanted {
@@ -457,8 +493,8 @@ type Kept = (Cube, u32, u8);
 const HOPELESS: u16 = 1023;
 
 impl GoalSolver {
-    /// Makes the tables for getting from `cube` to `goal`, or `None` if nothing can look
-    /// like the goal at some position.
+    /// Makes the tables for getting from `cube` to `goal`, or `None` if it is clear that no
+    /// state looks like the goal.
     pub fn new(cube: &Cube, goal: &Goal, threads: usize) -> Option<GoalSolver> {
         let state = Oracle::from_cube(cube);
         let back = goal.backward(&state);
@@ -481,7 +517,8 @@ impl GoalSolver {
     }
 
     fn with(start: Start, goal: &Goal, back: Backward, threads: usize) -> Option<GoalSolver> {
-        let threads = threads.max(1);
+        let threads = threads.clamp(1, MOST_THREADS);
+        // Nothing can look right at some position.
         if back.holds.is_empty() {
             return None;
         }
@@ -500,6 +537,8 @@ impl GoalSolver {
                 });
             }
         });
+        let bounds: Option<Vec<Bound>> = bounds.into_inner().unwrap().into_iter().collect();
+        let bounds = bounds?;
         let near = back.keys().map(|k| Near::new(&back.starts, k, threads));
         Some(GoalSolver {
             start,
@@ -508,8 +547,8 @@ impl GoalSolver {
             back,
             wanted,
             prepend,
-            bounds: bounds.into_inner().unwrap(),
-            filter: SequenceFilter::new(&Move::all().collect::<Vec<_>>()),
+            bounds,
+            filter: SequenceFilter::all(),
         })
     }
 
@@ -627,10 +666,13 @@ impl GoalSolver {
                 lower = d;
                 on_depth(d);
             }
-            nodes += self.iteration(d, options.threads.max(1), &shared);
+            nodes += self.iteration(d, options.threads.clamp(1, MOST_THREADS), &shared);
+            if shared.stop.load(Ordering::Relaxed) {
+                break;
+            }
             // If any one move does it, every longer sequence was there on the way.
             let all = d == 1 && Move::all().all(|m| self.is_met_after(&[m]));
-            if all || shared.stop.load(Ordering::Relaxed) {
+            if all {
                 break;
             }
             if none && shared.found.lock().unwrap().is_empty() {
@@ -720,55 +762,43 @@ impl GoalSolver {
         let deadline = time_limit.and_then(|d| Instant::now().checked_add(d));
         let stopped =
             || deadline.is_some_and(|d| Instant::now() >= d) || stop.is_some_and(Stop::is_stopped);
-        let mut best = max_length.unwrap_or(MAX_LENGTH).min(MAX_LENGTH) + 1;
+        let threads = threads.clamp(1, MOST_THREADS);
+        let best = max_length.unwrap_or(MAX_LENGTH).min(MAX_LENGTH) + 1;
         if let Some(path) = self.solutions(&Cube::SOLVED, &[]).first() {
             on_solution(path);
             return true;
         }
         // Wider ones would take gigabytes.
         let widths = [10, 12, 14, 16, 18, 20].map(|k| Some(1 << k));
+        let search = Fill {
+            solver: self,
+            ends: self.goal.fillings(),
+            starts: match &self.start {
+                Start::State(_) => None,
+                Start::Open(from, _) => Some(from.fillings()),
+            },
+            threads,
+            deadline,
+            stop,
+            best: AtomicUsize::new(best),
+            tried: Mutex::default(),
+            on_solution: Mutex::new(on_solution),
+        };
+        let best = || search.best.load(Ordering::Relaxed);
         // Only the caller can end the last round.
         let last = (deadline.is_some() || stop.is_some()).then_some(None);
         for width in widths.into_iter().chain(last) {
             let start = Instant::now();
             if let Some(width) = width
-                && let Some(path) = self.beam(width, threads.max(1), best, &stopped)
+                && let Some(path) = self.beam(width, threads, best(), &stopped)
             {
-                best = path.len();
-                on_solution(&path);
+                search.report(&path);
             }
             // As long again for the other way, while it may do better, and in the end as long
             // as there is.
-            let until = Instant::now() + start.elapsed().max(FILL_TIME);
-            while let Some(fast) = fast
-                && best > FILL_ABOVE
-                && !stopped()
-                && (width.is_none() || Instant::now() < until)
-            {
-                let options = FastOptions {
-                    threads,
-                    max_length: Some(best - 1),
-                    time_limit: Some(deadline.map_or(FILL_TIME, |d| {
-                        FILL_TIME.min(d.saturating_duration_since(Instant::now()))
-                    })),
-                    stop: stop.cloned(),
-                    ..FastOptions::default()
-                };
-                let from = match &self.start {
-                    Start::State(state) => Some(*state),
-                    Start::Open(from, _) => from.random_state(&mut rand::rng()),
-                };
-                let Some((from, end)) = from.zip(self.goal.random_state(&mut rand::rng())) else {
-                    break;
-                };
-                let rest = end.to_cube().inverse().then(&from.to_cube());
-                if let Some(path) = fast.solve(&rest, &options).solution {
-                    // As `from` is held.
-                    let held = from.pieces[15];
-                    let (path, _) = to_moves(path.iter().map(|m| m.twist().conjugated(held)));
-                    best = path.len();
-                    on_solution(&path);
-                }
+            let until = width.map(|_| Instant::now() + start.elapsed().max(FILL_TIME));
+            if let Some(fast) = fast {
+                search.run(fast, until);
             }
             if stopped() {
                 return false;
@@ -965,6 +995,166 @@ impl GoalSolver {
     }
 }
 
+/// What [`GoalSolver::improve`] has found, and its search of states that look like the goal,
+/// filled in at random.
+struct Fill<'a> {
+    solver: &'a GoalSolver,
+    ends: Fillings,
+    /// If the start is open too.
+    starts: Option<Fillings>,
+    threads: usize,
+    deadline: Option<Instant>,
+    stop: Option<&'a Stop>,
+    /// The length to beat.
+    best: AtomicUsize,
+    /// The rounds of the two-phase search done for the way between two states.
+    tried: Mutex<HashMap<Cube, usize>>,
+    #[allow(clippy::type_complexity)]
+    on_solution: Mutex<&'a mut (dyn FnMut(&[Move]) + Send)>,
+}
+
+impl Fill<'_> {
+    /// Tries states until `until`, or while they may give something shorter.
+    fn run(&self, fast: &FastSolver, until: Option<Instant>) {
+        let useless = || self.best.load(Ordering::Relaxed) <= FILL_ABOVE;
+        let stopped = || {
+            self.stop.is_some_and(Stop::is_stopped)
+                || self.deadline.is_some_and(|d| Instant::now() >= d)
+        };
+        if useless() || stopped() {
+            return;
+        }
+        let mut rng = rand::rng();
+        // Few states are worth all the time there is, and without its table, the quick search
+        // finds nothing. Otherwise, only a first solution comes from here.
+        let some: HashSet<Cube> = (0..4 * FEW)
+            .map_while(|_| (!stopped()).then(|| self.random(&mut rng))?)
+            .map(|(rest, _)| rest)
+            .collect();
+        let few = some.len() <= FEW;
+        let until = until.map(|u| u + if few { FEW_TIME } else { Duration::ZERO });
+        let until = match (until, self.deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // Set when there is nothing left to try, or by a panic.
+        let over = AtomicBool::new(false);
+        let done = || {
+            useless()
+                || stopped()
+                || until.is_some_and(|u| Instant::now() >= u)
+                || over.load(Ordering::Relaxed)
+        };
+        let mut first = self.best.load(Ordering::Relaxed) == MAX_LENGTH + 1;
+        while (few || first || !fast.has_two_phase()) && !done() {
+            first = false;
+            let left = until.map(|u| u.saturating_duration_since(Instant::now()));
+            let options = FastOptions {
+                threads: self.threads,
+                max_length: Some(self.best.load(Ordering::Relaxed) - 1),
+                time_limit: match few {
+                    true if some.len() == 1 => left,
+                    true => Some(left.map_or(FEW_TIME, |l| l.min(FEW_TIME))),
+                    false => Some(left.map_or(FILL_TIME, |l| l.min(FILL_TIME))),
+                },
+                stop: self.stop.cloned(),
+                ..FastOptions::default()
+            };
+            let Some((rest, held)) = self.random(&mut rng) else {
+                return;
+            };
+            if let Some(path) = fast.solve(&rest, &options).solution {
+                self.found(&path, held);
+            }
+        }
+        if done() {
+            return;
+        }
+        std::thread::scope(|s| {
+            for _ in 0..self.threads {
+                s.spawn(|| {
+                    let _guard = StopOnPanic(&over);
+                    let mut rng = rand::rng();
+                    // States in a row that have been searched in full.
+                    let mut exhausted = 0;
+                    while !done() {
+                        let Some((rest, held)) = self.random(&mut rng) else {
+                            return;
+                        };
+                        let best = self.best.load(Ordering::Relaxed);
+                        let rounds = self.rounds(rest, best);
+                        if rounds.is_empty() {
+                            exhausted += 1;
+                            if exhausted == ALL_TRIED {
+                                over.store(true, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        exhausted = 0;
+                        if let Some(path) = fast.solve_rounds(&rest, best, rounds, until, self.stop)
+                        {
+                            self.found(&path, held);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// The way from a start to an end, as a state to solve, and how the start is held.
+    fn random(&self, rng: &mut ThreadRng) -> Option<(Cube, SignedPerm)> {
+        let from = match &self.solver.start {
+            Start::State(state) => *state,
+            Start::Open(..) => self.starts.as_ref()?.random(rng)?,
+        };
+        let end = self.ends.random(rng)?;
+        Some((
+            end.to_cube().inverse().then(&from.to_cube()),
+            from.pieces[15],
+        ))
+    }
+
+    /// What to search next for a state: at first what is quickest to give something shorter,
+    /// and more each time it comes up again, as it does if there are few.
+    fn rounds(&self, rest: Cube, best: usize) -> Range<usize> {
+        let mut tried = self.tried.lock().unwrap();
+        if tried.len() >= MOST_TRIED {
+            tried.clear();
+        }
+        match tried.entry(rest) {
+            Entry::Vacant(e) => {
+                e.insert(0);
+                // Ends are hardly ever nearer than the radius of their table.
+                let quick = &ROUNDS[..QUICK_ROUNDS];
+                let longer = |r: &(usize, usize)| r.0 + RADIUS >= best;
+                let i = quick.iter().position(longer).unwrap_or(QUICK_ROUNDS);
+                i.max(1) - 1..i.max(1)
+            }
+            Entry::Occupied(mut e) => {
+                let from = *e.get();
+                let to = (from + 1).clamp(QUICK_ROUNDS, ROUNDS.len());
+                e.insert(to);
+                from..to
+            }
+        }
+    }
+
+    /// Reports a solution of what [`Fill::random`] gave, up to where it gets to the goal.
+    fn found(&self, path: &[Move], held: SignedPerm) {
+        let (path, _) = to_moves(path.iter().map(|m| m.twist().conjugated(held)));
+        let n = (0..=path.len()).find(|&n| self.solver.is_met_after(&path[..n]));
+        self.report(&path[..n.expect("goal solver produced a wrong solution")]);
+    }
+
+    fn report(&self, path: &[Move]) {
+        let mut on_solution = self.on_solution.lock().unwrap();
+        if path.len() < self.best.load(Ordering::Relaxed) {
+            self.best.store(path.len(), Ordering::Relaxed);
+            on_solution(path);
+        }
+    }
+}
+
 /// The children of some nodes of [`GoalSolver::improve`].
 struct Scored {
     /// [`N_MOVES`] for each node.
@@ -978,8 +1168,8 @@ struct Scored {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hypersolve_core::Face;
     use hypersolve_core::stickers::Painting;
-    use hypersolve_core::{Face, SignedPerm};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     use std::collections::HashMap;
@@ -1065,20 +1255,16 @@ mod tests {
             let ends: HashSet<Cube> = r.solutions.iter().map(|p| end(&start, p)).collect();
             assert_eq!(ends, expected, "distance {d}");
             // The other search is only sure to end up somewhere right.
+            let stop = Stop::new();
             let mut last = usize::MAX;
-            solver.improve(
-                None,
-                8,
-                None,
-                Some(Duration::from_millis(20)),
-                None,
-                &mut |p| {
-                    assert!(p.len() < last && p.len() >= d);
-                    let end = Oracle::from_cube(&end(&start, p));
-                    assert!(goal.is_met(&end));
-                    last = p.len();
-                },
-            );
+            solver.improve(None, 8, None, None, Some(&stop), &mut |p| {
+                assert!(p.len() < last && p.len() >= d);
+                let end = Oracle::from_cube(&end(&start, p));
+                assert!(goal.is_met(&end));
+                last = p.len();
+                stop.stop();
+            });
+            assert_ne!(last, usize::MAX);
         }
         assert!(seen.iter().all(|&n| n >= 2), "{seen:?}");
         assert!((8..30).contains(&with_keys), "{with_keys}");
@@ -1212,6 +1398,7 @@ mod tests {
                 });
                 paths = longer.collect();
             };
+            assert!(d <= i % 3, "the scramble does it");
             seen[d] += 1;
             let ends = |paths: &[Vec<Move>]| -> HashSet<Cube> {
                 paths.iter().map(|p| end(&Cube::SOLVED, p)).collect()
@@ -1226,8 +1413,14 @@ mod tests {
             assert!(r.finished);
             assert_eq!(r.lower_bound, d);
             assert_eq!(ends(&r.solutions), ends(&expected));
-            let time = Some(Duration::from_millis(20));
-            solver.improve(None, 8, None, time, None, &mut |p| assert!(leads(p)));
+            let stop = Stop::new();
+            let mut found = false;
+            solver.improve(None, 8, None, None, Some(&stop), &mut |p| {
+                assert!(leads(p));
+                found = true;
+                stop.stop();
+            });
+            assert!(found);
         }
         assert!(seen.iter().all(|&n| n >= 2), "{seen:?}");
         assert!((8..22).contains(&open), "{open}");
@@ -1263,6 +1456,68 @@ mod tests {
             let set = |r: &OptimalResult| r.solutions.iter().cloned().collect::<HashSet<_>>();
             assert_eq!(set(&with), set(&without));
             assert!(!with.solutions.is_empty());
+        }
+    }
+
+    /// The same piece in two places.
+    #[test]
+    fn what_cannot_be_has_no_solver() {
+        let solved = Oracle::SOLVED.stickers();
+        let mut painting: Painting = [None; 64];
+        for i in 0..4 {
+            painting[i] = Some(solved[i]);
+        }
+        // The opposite position has its stickers on the same axes.
+        for i in 0..4 {
+            painting[4 * 15 + i] = Some(solved[i]);
+        }
+        let goal = Goal::painted(&painting);
+        assert!(GoalSolver::new(&Cube::SOLVED, &goal, 4).is_none());
+    }
+
+    /// Far away, by filling in what is open.
+    #[test]
+    #[ignore = "needs the tables of the fast solver"]
+    fn fills_in_what_is_open() {
+        let store = hypersolve_tables::store::TableStore::default();
+        let fast = FastSolver::new(crate::FastTables::load(&store, Default::default()));
+        let mut rng = StdRng::seed_from_u64(6);
+        for (n, open) in [(12, false), (12, true), (15, false)] {
+            let held = |rng: &mut StdRng, state: &Cube, n: usize| {
+                let mut o = Oracle::from_cube(state);
+                o.rotate(SignedPerm::rotations()[rng.random_range(0..192)]);
+                let colors = o.stickers();
+                Goal::painted(&std::array::from_fn(|i| (i / 4 < n).then_some(colors[i])))
+            };
+            let start = Cube::random(&mut rng);
+            let to = held(&mut rng, &Cube::SOLVED, n);
+            let from = held(&mut rng, &start, 13);
+            let solver = match open {
+                true => GoalSolver::between(&from, &to, 8),
+                false => GoalSolver::new(&start, &to, 8),
+            }
+            .unwrap();
+            assert_eq!(matches!(solver.start, Start::Open(..)), open);
+            let towards = from.towards(&to);
+            let stop = Stop::new();
+            let mut last = usize::MAX;
+            let limit = Some(Duration::from_secs(20));
+            solver.improve(Some(&fast), 8, None, limit, Some(&stop), &mut |p| {
+                let mut moved = Oracle::SOLVED;
+                for m in p {
+                    moved.twist(m.twist());
+                }
+                assert!(match open {
+                    true => towards.start(&moved).is_some(),
+                    false => to.is_met(&Oracle::from_cube(&end(&start, p))),
+                });
+                assert!(p.len() < last);
+                last = p.len();
+                if last <= 19 {
+                    stop.stop();
+                }
+            });
+            assert!(last <= 19, "{last}");
         }
     }
 

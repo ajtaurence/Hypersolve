@@ -181,7 +181,7 @@ pub struct OptimalSolver {
     all: Box<[Move]>,
     lists: MoveLists,
     /// Over `all`, whose positions are the move indices.
-    filter: SequenceFilter,
+    filter: &'static SequenceFilter,
 }
 
 /// The moves allowed after a move on each cell (0..3 = I, R, U, F; 4 = none), with
@@ -533,7 +533,7 @@ impl OptimalSolver {
             tables,
             all: Move::all().collect(),
             lists: MoveLists::new(),
-            filter: SequenceFilter::new(&Move::all().collect::<Vec<_>>()),
+            filter: SequenceFilter::all(),
         }
     }
 
@@ -666,7 +666,7 @@ impl OptimalSolver {
         for _ in 0..depth {
             let mut next = Vec::new();
             for p in &prefixes {
-                let allowed = allowed_after(&self.filter, &p.path);
+                let allowed = allowed_after(self.filter, &p.path);
                 for &m in &self.all {
                     if allowed >> m.index() & 1 == 0 {
                         continue;
@@ -688,7 +688,7 @@ impl OptimalSolver {
                         v,
                         all: &self.all,
                         lists: &self.lists,
-                        filter: &self.filter,
+                        filter: self.filter,
                         shared,
                         original: *cube,
                         prefixes: &prefixes,

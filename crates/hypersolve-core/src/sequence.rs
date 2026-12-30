@@ -19,6 +19,7 @@
 //! leaves exactly one sequence per state.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use crate::{Cube, Move};
 
@@ -35,6 +36,13 @@ pub struct SequenceFilter {
 const WINDOW: usize = 3;
 
 impl SequenceFilter {
+    /// The filter for sequences over all moves, in the order of their indices. Made once.
+    pub fn all() -> &'static SequenceFilter {
+        static ALL: LazyLock<SequenceFilter> =
+            LazyLock::new(|| SequenceFilter::new(&Move::all().collect::<Vec<_>>()));
+        &ALL
+    }
+
     /// The filter for sequences over `moves`, which must be closed under inverses
     /// (any generator set is).
     pub fn new(moves: &[Move]) -> SequenceFilter {

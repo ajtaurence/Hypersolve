@@ -189,10 +189,10 @@ pub struct Deduction {
 }
 
 /// A piece choice at a position: its rotation and its home.
-pub(crate) type Choice = (SignedPerm, u8);
+type Choice = (SignedPerm, u8);
 
 /// The rotations each position could hold each piece in: `[position][home]`.
-pub(crate) type ByHome = [[Vec<SignedPerm>; N_POSITIONS]; N_POSITIONS];
+type ByHome = [[Vec<SignedPerm>; N_POSITIONS]; N_POSITIONS];
 
 /// Whether every open position can get its own piece: a perfect matching between
 /// positions and the pieces each could hold (`masks`), by augmenting paths.
@@ -216,23 +216,20 @@ pub(crate) fn has_matching(masks: &[u16]) -> bool {
 
 /// Searches for a state agreeing with the candidates, with distinct pieces that
 /// twists can reach.
-pub(crate) struct Search<'a> {
+struct Search<'a> {
     by_home: &'a ByHome,
-    /// Which pieces to try first.
-    pub(crate) order: [u8; N_POSITIONS],
     /// The pieces each position could hold.
     homes: [u16; N_POSITIONS],
-    pub(crate) chosen: [Option<Choice>; N_POSITIONS],
+    chosen: [Option<Choice>; N_POSITIONS],
     used: u16,
     nodes: usize,
     deadline: Instant,
 }
 
 impl Search<'_> {
-    pub(crate) fn new(by_home: &ByHome, deadline: Instant) -> Search<'_> {
+    fn new(by_home: &ByHome, deadline: Instant) -> Search<'_> {
         Search {
             by_home,
-            order: std::array::from_fn(|i| i as u8),
             homes: std::array::from_fn(|p| {
                 (0..16)
                     .filter(|&h| !by_home[p][h].is_empty())
@@ -258,7 +255,7 @@ impl Search<'_> {
 
     /// `Some(true)` with `chosen` complete if a state exists, `Some(false)` if none
     /// does, `None` if time ran out.
-    pub(crate) fn run(&mut self) -> Option<bool> {
+    fn run(&mut self) -> Option<bool> {
         self.nodes += 1;
         if self.nodes.is_multiple_of(64) && Instant::now() > self.deadline {
             return None;
@@ -288,7 +285,7 @@ impl Search<'_> {
         };
         let i = (0..open.len()).min_by_key(|&i| options(i)).expect("open");
         let (p, m) = (open[i], masks[i]);
-        for h in self.order {
+        for h in 0..N_POSITIONS as u8 {
             if m >> h & 1 == 0 {
                 continue;
             }

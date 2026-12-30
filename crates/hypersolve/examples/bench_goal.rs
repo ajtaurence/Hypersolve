@@ -4,7 +4,8 @@
 //!
 //! Runs both searches of the goal solver on random states for a few goals (or those whose
 //! name contains `goal`), each for the time given. With `open`, from any state whose stickers
-//! of the goal's colors, or on its pieces, are where the random state has them.
+//! of the goal's colors, or on its pieces, are where the random state has them, but for one of
+//! them. (With all of them it is the same as from the state.)
 
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,7 @@ fn main() {
                 let state = Oracle::from_cube(&c);
                 let shown = state.stickers();
                 let mut painting = [None; 64];
+                let mut left_out = false;
                 for (i, color) in solved.iter().enumerate() {
                     let about = if name.ends_with("pieces") {
                         let n: usize = name.trim()[..2].trim().parse().expect("a number");
@@ -65,7 +67,8 @@ fn main() {
                         name.contains(color.symbol())
                     };
                     let at = place(&state, i);
-                    painting[at] = about.then_some(shown[at]);
+                    painting[at] = (about && left_out).then_some(shown[at]);
+                    left_out |= about;
                 }
                 GoalSolver::between(&Goal::painted(&painting), goal, threads)
             } else {

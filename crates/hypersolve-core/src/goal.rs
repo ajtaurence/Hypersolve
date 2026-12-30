@@ -4,7 +4,6 @@
 //! state meets it if, turned as a whole in some way, every sticker is one of its colors.
 
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
 
 use rand::seq::SliceRandom;
 
@@ -15,7 +14,7 @@ use crate::geometry::{
 use crate::moves::rotation_twists;
 use crate::oracle::{Oracle, orientation, orientation_rotation};
 use crate::stickers::{
-    ByHome, N_STICKERS, Painting, Search, has_matching, home, piece_colors, sticker, sticker_side,
+    N_STICKERS, Painting, has_matching, home, piece_colors, sticker, sticker_side,
 };
 use crate::{A4, Cube};
 
@@ -68,6 +67,34 @@ impl Towards {
             }
             Some((start, r))
         })
+    }
+}
+
+/// The states that look like a goal, as it is held.
+#[derive(Clone, Debug)]
+pub struct Fillings {
+    pieces: [Pieces; N_POSITIONS],
+}
+
+impl Fillings {
+    /// One of them, if there is any. Each can come up, but not all as often.
+    pub fn random<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> Option<Oracle> {
+        let mut order = Order::default();
+        order.homes.shuffle(rng);
+        for c in &mut order.classes {
+            *c = rng.random_range(0..3);
+        }
+        let mut bytes = some_bytes(&self.pieces, &order)?;
+        // Any other orientation with the same image in C3 does as well.
+        for (p, b) in bytes.iter_mut().enumerate() {
+            let class = CLASSES.iter().find(|&c| c >> (*b >> 4) & 1 == 1);
+            let mut set = self.pieces[p][usize::from(*b & 15)] & class.expect("one of three");
+            for _ in 0..rng.random_range(0..set.count_ones()) {
+                set &= set - 1;
+            }
+            *b = *b & 15 | (set.trailing_zeros() as u8) << 4;
+        }
+        Some(state_of(&bytes))
     }
 }
 
@@ -196,33 +223,16 @@ impl Goal {
         self.rotations(state).next().is_some()
     }
 
-    /// A state that looks right, filling in at random what is open. `None` if there is none,
-    /// or in contrived cases if none was found in time.
-    pub fn random_state<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> Option<Oracle> {
-        let mut by_home = self.by_home();
-        for rotations in by_home.iter_mut().flatten() {
-            rotations.shuffle(rng);
+    /// The states that look right, for picking some at random.
+    pub fn fillings(&self) -> Fillings {
+        Fillings {
+            pieces: self.pieces(),
         }
-        let mut search = Search::new(&by_home, Instant::now() + Duration::from_millis(40));
-        search.order.shuffle(rng);
-        if search.run() != Some(true) {
-            return None;
-        }
-        let mut state = Oracle::SOLVED;
-        for (g, h) in search.chosen.iter().flatten() {
-            state.pieces[*h as usize] = *g;
-        }
-        Some(state)
     }
 
-    fn by_home(&self) -> ByHome {
-        let mut by_home: ByHome = Default::default();
-        for (p, by_home) in by_home.iter_mut().enumerate() {
-            for (g, h) in self.choices(p as u8) {
-                by_home[h as usize].push(g);
-            }
-        }
-        by_home
+    /// A state that looks right, filling in at random what is open, if there is one.
+    pub fn random_state<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> Option<Oracle> {
+        self.fillings().random(rng)
     }
 
     /// A state that meets this goal, if every other one is as good for getting to `to`, since
@@ -517,24 +527,56 @@ fn brought(from: &[Pieces; N_POSITIONS], way: u8) -> Pieces {
     from[usize::from(way & 15)].map(|set| turned[usize::from(set)])
 }
 
+/// The orientations with each image in C3.
+const CLASSES: [u16; 3] = {
+    let mut classes = [0; 3];
+    let mut o = 0;
+    while let Some(a) = A4::new(o) {
+        classes[a.c3() as usize] |= 1 << o;
+        o += 1;
+    }
+    classes
+};
+
+/// What to try first in [`some_bytes`].
+struct Order {
+    homes: [u8; N_POSITIONS],
+    /// Of [`CLASSES`], at each position.
+    classes: [usize; N_POSITIONS],
+}
+
+impl Default for Order {
+    fn default() -> Order {
+        Order {
+            homes: std::array::from_fn(|h| h as u8),
+            classes: [0; N_POSITIONS],
+        }
+    }
+}
+
 /// A state with one of `pieces` at each position, if there is one.
 fn some_state(pieces: &[Pieces; N_POSITIONS]) -> Option<Oracle> {
-    /// The orientations with each image in C3.
-    const CLASSES: [u16; 3] = {
-        let mut classes = [0; 3];
-        let mut o = 0;
-        while let Some(a) = A4::new(o) {
-            classes[a.c3() as usize] |= 1 << o;
-            o += 1;
-        }
-        classes
-    };
+    some_bytes(pieces, &Order::default()).map(|b| state_of(&b))
+}
+
+/// The state with the piece at each position that its byte says.
+fn state_of(bytes: &[u8; N_POSITIONS]) -> Oracle {
+    let mut state = Oracle::SOLVED;
+    for (p, &b) in bytes.iter().enumerate() {
+        state.pieces[usize::from(b & 15)] = rotation(b, p as u8);
+    }
+    state
+}
+
+/// A byte of `pieces` for each position that make a state, if there are any.
+fn some_bytes(pieces: &[Pieces; N_POSITIONS], order: &Order) -> Option<[u8; N_POSITIONS]> {
     /// Fills in the positions from `p` on, if that can be done. All that matters about those
     /// before is which pieces they took, whether that is an odd permutation so far, and the
     /// sum of their orientations in C3. `failed` has a bit for each of the last two, by the
     /// pieces taken, so nothing is tried twice.
     fn fill(
         pieces: &[Pieces; N_POSITIONS],
+        order: &Order,
         (p, used, odd, turned): (usize, u16, bool, usize),
         failed: &mut [u8],
         bytes: &mut [u8; N_POSITIONS],
@@ -546,14 +588,14 @@ fn some_state(pieces: &[Pieces; N_POSITIONS]) -> Option<Oracle> {
         if failed[usize::from(used)] & bit != 0 {
             return false;
         }
-        for h in (0..N_POSITIONS).filter(|h| used >> h & 1 == 0) {
+        for h in order.homes.into_iter().filter(|h| used >> h & 1 == 0) {
             let odd = odd ^ ((used >> h).count_ones() % 2 == 1);
-            for (c, class) in CLASSES.iter().enumerate() {
-                let o = pieces[p][h] & class;
+            for c in (0..3).map(|c| (c + order.classes[p]) % 3) {
+                let o = pieces[p][usize::from(h)] & CLASSES[c];
                 if o != 0 {
-                    bytes[p] = h as u8 | (o.trailing_zeros() as u8) << 4;
+                    bytes[p] = h | (o.trailing_zeros() as u8) << 4;
                     let next = (p + 1, used | 1 << h, odd, (turned + c) % 3);
-                    if fill(pieces, next, failed, bytes) {
+                    if fill(pieces, order, next, failed, bytes) {
                         return true;
                     }
                 }
@@ -567,14 +609,8 @@ fn some_state(pieces: &[Pieces; N_POSITIONS]) -> Option<Oracle> {
         return None;
     }
     let mut bytes = [0; N_POSITIONS];
-    if !fill(pieces, (0, 0, false, 0), &mut [0; 1 << 16], &mut bytes) {
-        return None;
-    }
-    let mut state = Oracle::SOLVED;
-    for (p, b) in bytes.into_iter().enumerate() {
-        state.pieces[usize::from(b & 15)] = rotation(b, p as u8);
-    }
-    Some(state)
+    let start = (0, 0, false, 0);
+    fill(pieces, order, start, &mut [0; 1 << 16], &mut bytes).then_some(bytes)
 }
 
 /// What is at each position, as bytes of a [`Cube`] (not normalized).
@@ -662,7 +698,7 @@ mod tests {
     use crate::Move;
     use rand::{Rng, SeedableRng};
 
-    /// Turning the whole puzzle keeps what twists can't change, which [`some_state`] goes by.
+    /// Turning the whole puzzle keeps what twists can't change, which [`some_bytes`] goes by.
     #[test]
     fn rotations_are_even() {
         for &r in SignedPerm::rotations() {
@@ -725,6 +761,94 @@ mod tests {
                 assert_ne!(pieces[p][usize::from(b & 15)] >> (b >> 4) & 1, 0);
             }
         }
+    }
+
+    /// Fills in what is open, also when most ways to start lead nowhere: the first two
+    /// positions hold either of two pieces, but only one way around is an even permutation.
+    #[test]
+    fn fills_in_what_is_open() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let solved = Oracle::SOLVED.stickers();
+        let set = |f: &[Face]| f.iter().fold(0, |c, &f| c | 1 << f as u8);
+        let mut colors: [Colors; N_STICKERS] = std::array::from_fn(|i| {
+            let p = i / 4;
+            set(&solved[4 * p..4 * p + 4])
+        });
+        let own = |p: usize| set(&solved[4 * p..4 * p + 4]);
+        for p in 0..2 {
+            // Their differing colors first and last, the common ones in between.
+            let common = own(0) & own(1);
+            let mut common = Face::ALL.iter().filter(|&&f| common >> f as u8 & 1 == 1);
+            let ends = own(0) ^ own(1) | set(&[*common.next().unwrap()]);
+            colors[4 * p] = ends;
+            colors[4 * p + 1] = set(&[*common.next().unwrap()]);
+            colors[4 * p + 2] = set(&[*common.next().unwrap()]);
+            colors[4 * p + 3] = ends;
+        }
+        let fillings = Goal::new(colors).fillings();
+        for _ in 0..50 {
+            let state = fillings.random(&mut rng).expect("solved is one, turned");
+            assert!(state.to_cube().validate().is_ok());
+        }
+        // Everything open: any state may come up.
+        let any = Goal::new([ANY; N_STICKERS]).fillings();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let state = any.random(&mut rng).unwrap();
+            assert!(state.to_cube().validate().is_ok());
+            for (p, b) in bytes_of(&state).into_iter().enumerate() {
+                seen.insert((p, b));
+            }
+        }
+        assert!(seen.len() > 1800, "{}", seen.len());
+    }
+
+    /// Finding a start for what twists do agrees with twisting states that look right.
+    #[test]
+    fn towards_finds_every_start() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(8);
+        let mut goal = |keep: f64| {
+            let colors = Oracle::from_cube(&Cube::random(&mut rng)).stickers();
+            Goal::new(colors.map(|c| match rng.random_bool(keep) {
+                true => 1 << c as u8,
+                false => ANY,
+            }))
+        };
+        let goals: Vec<(Goal, Goal)> = (0..60)
+            .map(|i| [(0.2, 0.1), (0.4, 0.3), (0.7, 0.7)][i % 3])
+            .map(|(a, b)| (goal(a), goal(b)))
+            .collect();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(9);
+        let (mut some, mut none) = (0, 0);
+        for (from, to) in goals {
+            let towards = from.towards(&to);
+            let mut moved = Oracle::SOLVED;
+            for _ in 0..rng.random_range(0..4) {
+                moved.twist(Move::new(rng.random_range(0..92)).unwrap().twist());
+            }
+            let found = towards.start(&moved);
+            // States of `from` that are moved, and all ways to hold each.
+            let fillings = from.fillings();
+            let mut least: Option<usize> = None;
+            for _ in 0..300 {
+                let end = fillings.random(&mut rng).unwrap().then(&moved);
+                for r in to.rotations(&end) {
+                    let n = rotation_twists(r).len();
+                    least = Some(least.map_or(n, |l| l.min(n)));
+                }
+            }
+            if let Some(n) = least {
+                let (start, r) = found.expect("one was found by chance");
+                assert!(from.shows(&start));
+                let mut end = start.then(&moved);
+                end.rotate(r);
+                assert!(to.shows(&end));
+                assert!(rotation_twists(r).len() <= n);
+                some += 1;
+            }
+            none += usize::from(found.is_none());
+        }
+        assert!(some >= 5 && none >= 5, "{some} {none}");
     }
 
     /// The backward view agrees with looking at the stickers.
