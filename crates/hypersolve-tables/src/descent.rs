@@ -108,8 +108,8 @@ impl DescentTable {
             payload_len: 0,
             payload_hash: 0,
         };
-        let bytes: Vec<u8> = self.masks().iter().flat_map(|w| w.to_le_bytes()).collect();
-        write(path, header, &[&bytes])
+        self.masks
+            .with_le_bytes(|bytes| write(path, header, &[bytes]))
     }
 
     /// Opens a file written by [`DescentTable::save`], memory-mapped.
@@ -135,22 +135,7 @@ impl DescentTable {
         if h.payload_len != len as u64 * 8 {
             return Err(FileError::CorruptHeader);
         }
-        let masks = if cfg!(target_endian = "little") {
-            Words::Mapped {
-                map: m.map.clone(),
-                offset: crate::file::HEADER_LEN,
-                len,
-            }
-        } else {
-            Words::Owned(
-                m.payload()
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&c| u64::from_le_bytes(c))
-                    .collect(),
-            )
-        };
+        let masks = Words::from_payload(&m, len);
         Ok(DescentTable { masks, len })
     }
 

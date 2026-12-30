@@ -448,7 +448,7 @@ nearly always with a value of 9 or more. Only 29,140 of its 11M entries are with
 | Change | Mnodes/s (100 states, A/B) | Root check share | Mean at 1 s |
 |---|---|---|---|
 | 5.5 MB Nibble table first | 278–288 | 22% | 19.16–19.19 |
-| `NearTable` (entries within 7, hashed by rank, 256 KB) | 236–257 | 22% | same |
+| `NearTable` (entries within 7, hashed by rank, 512 KB) | 236–257 | 22% | same |
 | keyed by two `pext`s instead of the rank | 289–290 | 11% | same |
 | + rejection inline in `phase2_last` (no call) | **308–309** | | 19.13–19.15 |
 

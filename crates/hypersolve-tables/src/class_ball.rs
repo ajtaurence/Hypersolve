@@ -287,16 +287,8 @@ impl ClassBall {
             payload_len: 0,
             payload_hash: 0,
         };
-        let words = self.slots.as_slice();
-        let swapped: Vec<u8>;
-        let bytes: &[u8] = if cfg!(target_endian = "little") {
-            // SAFETY: u64 slices are valid byte slices of 8× the length.
-            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }
-        } else {
-            swapped = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            &swapped
-        };
-        write(path, header, &[bytes])
+        self.slots
+            .with_le_bytes(|bytes| write(path, header, &[bytes]))
     }
 
     /// Opens a file written by [`ClassBall::save`] for the same `name`.
@@ -322,22 +314,7 @@ impl ClassBall {
             return Err(FileError::CorruptHeader);
         }
         let len = buckets * BUCKET / 2;
-        let slots = if cfg!(target_endian = "little") {
-            Words::Mapped {
-                map: m.map.clone(),
-                offset: crate::file::HEADER_LEN,
-                len,
-            }
-        } else {
-            Words::Owned(
-                m.payload()
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&c| u64::from_le_bytes(c))
-                    .collect(),
-            )
-        };
+        let slots = Words::from_payload(&m, len);
         Ok(ClassBall {
             slots,
             buckets,

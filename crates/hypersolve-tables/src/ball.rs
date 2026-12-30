@@ -226,13 +226,8 @@ impl ExactBall {
             payload_len: 0,
             payload_hash: 0,
         };
-        let bytes: Vec<u8> = self
-            .slots
-            .as_slice()
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        write(path, header, &[&bytes])
+        self.slots
+            .with_le_bytes(|bytes| write(path, header, &[bytes]))
     }
 
     /// Opens a file written by [`ExactBall::save`] for the same `name` and `moves`.
@@ -262,22 +257,7 @@ impl ExactBall {
             return Err(FileError::CorruptHeader);
         }
         let len = 2 * n_slots;
-        let slots = if cfg!(target_endian = "little") {
-            Words::Mapped {
-                map: m.map.clone(),
-                offset: crate::file::HEADER_LEN,
-                len,
-            }
-        } else {
-            Words::Owned(
-                m.payload()
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&c| u64::from_le_bytes(c))
-                    .collect(),
-            )
-        };
+        let slots = Words::from_payload(&m, len);
         Ok(ExactBall {
             slots,
             mask: n_slots - 1,

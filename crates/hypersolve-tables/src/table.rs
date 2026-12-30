@@ -359,7 +359,7 @@ impl DepthTable {
     ) -> std::io::Result<()> {
         use crate::file::{Header, Kind, N_PARAMS, write};
         assert!(
-            self.layers.len() + 3 <= N_PARAMS,
+            self.layers.len() + 4 <= N_PARAMS,
             "too many layers to record"
         );
         let mut params = [0u64; N_PARAMS];
@@ -376,17 +376,8 @@ impl DepthTable {
             payload_len: 0,
             payload_hash: 0,
         };
-        // Stored little-endian; on little-endian hosts that is the in-memory layout.
-        let bytes: Vec<u8>;
-        let payload: &[u8] = if cfg!(target_endian = "little") {
-            let words = self.words();
-            // SAFETY: u64 slices are valid byte slices of 8× the length.
-            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }
-        } else {
-            bytes = self.words().iter().flat_map(|w| w.to_le_bytes()).collect();
-            &bytes
-        };
-        write(path, header, &[payload])
+        self.words
+            .with_le_bytes(|bytes| write(path, header, &[bytes]))
     }
 
     /// Opens a table file, checking it was built for `name` with `fingerprint`. The
@@ -422,22 +413,7 @@ impl DepthTable {
         if h.payload_len != len as u64 * 8 {
             return Err(FileError::CorruptHeader);
         }
-        let words = if cfg!(target_endian = "little") {
-            Words::Mapped {
-                map: m.map.clone(),
-                offset: crate::file::HEADER_LEN,
-                len,
-            }
-        } else {
-            Words::Owned(
-                m.payload()
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|&c| u64::from_le_bytes(c))
-                    .collect(),
-            )
-        };
+        let words = Words::from_payload(&m, len);
         Ok(DepthTable::from_parts(
             encoding, size, words, layers, beyond,
         ))
