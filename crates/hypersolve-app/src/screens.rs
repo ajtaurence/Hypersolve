@@ -420,6 +420,36 @@ fn a_found_path_leads_from_one_end_to_the_other() {
     ends(&mut h);
 }
 
+/// Typing a number isn't cut short by a line above it that comes and goes with the number.
+#[test]
+fn a_limit_keeps_the_keyboard_while_it_is_typed() {
+    let mut h = plain();
+    assert!(h.query_by_label("From and To are the same state").is_some());
+    h.state_mut().settings().limits.wanted = 5;
+    settle(&mut h);
+    let at = h
+        .get_all_by_role(egui::accesskit::Role::SpinButton)
+        .next()
+        .unwrap()
+        .rect()
+        .center();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerMoved(at));
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    settle(&mut h);
+    for digit in ["1", "0", "0"] {
+        h.event(egui::Event::Text(digit.to_owned()));
+        settle(&mut h);
+    }
+    assert_eq!(h.state_mut().settings().limits.wanted, 100);
+}
+
 /// Undoing with twists selected.
 #[test]
 fn a_selection_goes_with_what_it_selected() {

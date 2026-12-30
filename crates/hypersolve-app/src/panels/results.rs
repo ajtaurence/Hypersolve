@@ -60,9 +60,11 @@ pub fn ui(
         }
     });
     let ready = query.is_ok();
+    let mut met = false;
     match query {
         // Known without a search, which can still find longer ways.
         Ok(query) if query.is_met() => {
+            met = true;
             ui.colored_label(
                 GOOD,
                 if query.is_open() {
@@ -71,9 +73,6 @@ pub fn ui(
                     "From and To are the same state"
                 },
             );
-            if settings.limits.wanted == 1 {
-                ui.weak("Raise the number of paths to find ways to come back to it.");
-            }
         }
         Ok(_) => {}
         Err(e) => {
@@ -93,7 +92,13 @@ pub fn ui(
         ui.colored_label(ui.visuals().warn_fg_color, e);
     }
     ui.add_space(4.0);
-    limit_rows(ui, &mut settings.limits);
+    // Lines above come and go, and egui would take the fields for others then, which ends
+    // typing in them.
+    let fixed = egui::UiBuilder::new().scope_id(egui::Id::unique("limits"));
+    ui.scope_builder(fixed, |ui| limit_rows(ui, &mut settings.limits));
+    if met && settings.limits.wanted == 1 {
+        ui.weak("Raise the number of paths to find ways to come back to it.");
+    }
     ui.separator();
 
     let Some(status) = status else {
