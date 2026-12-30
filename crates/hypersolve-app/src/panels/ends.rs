@@ -248,6 +248,18 @@ fn edit_menu(ui: &mut egui::Ui, end: End, e: &mut Endpoint, reachable: bool) -> 
     {
         action = Some(Action::Reach(end));
     }
+    let done = e.base == Base::Painted && e.twists.is_empty();
+    if ui
+        .add_enabled(
+            reachable && !done,
+            egui::Button::new("Make into a painting"),
+        )
+        .on_hover_text("Paint what it looks like, to erase what doesn't matter")
+        .clicked()
+    {
+        e.make_painting();
+        action = Some(Action::Show(end));
+    }
     if ui.button("Details").clicked() {
         action = Some(Action::Details(end));
     }

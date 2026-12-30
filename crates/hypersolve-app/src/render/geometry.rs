@@ -653,10 +653,14 @@ impl Look {
     }
 }
 
-/// A color that isn't painted: halfway to gray.
+/// A color that isn't painted: halfway to that of a blank sticker.
 pub fn pale(c: Color32) -> Color32 {
-    let mix = |x: u8| ((u16::from(x) + 128) / 2) as u8;
-    Color32::from_rgb(mix(c.r()), mix(c.g()), mix(c.b()))
+    let mix = |x: u8, blank: u8| x.midpoint(blank);
+    Color32::from_rgb(
+        mix(c.r(), BLANK.r()),
+        mix(c.g(), BLANK.g()),
+        mix(c.b(), BLANK.b()),
+    )
 }
 
 /// The color of an unpainted sticker.

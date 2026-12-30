@@ -25,7 +25,8 @@ another**, or bound how long the shortest is. So that is the window:
   copied or typed (`hypersolve::scramble`), so a scramble is checked by putting its twists
   in From and its seed in To. The results say when the two are the same state, without a
   search. Edit → Find twists from solved sets up From solved for any end.
-- **Continue from here** makes a path's current step the new From.
+- **Continue from here** adds a path's twists up to its current step to From. A pattern stays
+  a pattern.
 - **Partial goals** are To painted with blanks, which can be any color
   ([goals.md](goals.md)). Its twists move the painted stickers and the blanks along. Forced
   colors count as painted.
@@ -42,11 +43,14 @@ another**, or bound how long the shortest is. So that is the window:
   for any pattern, that is for one way to fill in the blanks: a blank sticker may take the
   place of a painted one of its color. Paths that look like To on the way are left out, since
   they are shorter ones in a row, or if only From is open, those that look like From again.
+- **Painting** can start from the other end's look or, with Edit → Make into a painting, from
+  the end's own, to erase what doesn't matter. Each end's painting has its own undo, apart from
+  that of its twists.
 - **Tools** on an end's twists (Edit menu): invert, mirror, merge and cancel, copy
   (Standard or MC4D), and Details (order, symmetry class, index and so on).
 
 `Problem::query` is `To⁻¹` then `From` with To normalized (or a state and a goal, or two
-goals), so a search's results stay valid however either end is held; `Problem::path`
+goals), so a search's results stay valid however either end is held; `Problem::route`
 turns a solution into physical twists of From. A path ends with a whole-puzzle rotation if To needs it to match
 exactly, unless To is solved.
 

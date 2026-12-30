@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -230,9 +231,15 @@ struct Shared {
     /// One for each solver: the fast one stops once the distance is known.
     fast: Stop,
     optimal: Stop,
+    /// Set when its results aren't wanted any more.
+    dropped: AtomicBool,
 }
 
 impl Shared {
+    fn dropped(&self) -> bool {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
     fn status(&self) -> MutexGuard<'_, Status> {
         self.status.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -255,6 +262,7 @@ impl Search {
             }),
             fast: Stop::new(),
             optimal: Stop::new(),
+            dropped: AtomicBool::new(false),
         });
         // Both searches for a goal use the tables made for it.
         let task = Arc::new(Task {
@@ -313,8 +321,17 @@ impl Search {
     }
 }
 
+#[cfg(test)]
+impl Search {
+    /// As if a solver had found `path`.
+    pub fn add(&self, path: &[Move]) {
+        self.shared.update(|s| s.add(path));
+    }
+}
+
 impl Drop for Search {
     fn drop(&mut self) {
+        self.shared.dropped.store(true, Ordering::Relaxed);
         self.shared.fast.stop();
         self.shared.optimal.stop();
     }
@@ -345,27 +362,32 @@ struct Task {
 }
 
 impl Task {
-    /// The solver for the goal, if there is one.
-    fn goal_solver(&self) -> Option<&GoalSolver> {
-        if !self.query.is_open() {
-            return None;
+    /// The solver for the goal, if there is one. `None` too if `stop` is set before it is
+    /// made.
+    fn goal_solver(&self, stop: &Stop) -> Option<&GoalSolver> {
+        // Making one takes every core.
+        static MAKING: Mutex<()> = Mutex::new(());
+        if self.query.is_open() && self.tables.get().is_none() && !stop.is_stopped() {
+            let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+            if self.tables.get().is_none() && !stop.is_stopped() {
+                let solver = match &self.query {
+                    Query::Solve(_) => return None,
+                    Query::Reach(cube, goal) => GoalSolver::new(cube, goal, cpus()),
+                    Query::Between(from, to) => GoalSolver::between(from, to, cpus()),
+                };
+                let solver = solver.expect("a painting without errors fits some state");
+                let _ = self.tables.set(solver);
+            }
         }
-        Some(self.tables.get_or_init(|| {
-            let solver = match &self.query {
-                Query::Solve(_) => unreachable!("it has no goal"),
-                Query::Reach(cube, goal) => GoalSolver::new(cube, goal, cpus()),
-                Query::Between(from, to) => GoalSolver::between(from, to, cpus()),
-            };
-            solver.expect("a painting without errors fits some state")
-        }))
+        self.tables.get()
     }
 }
 
 fn run_fast(task: &Task, settings: &SolverSettings, limits: &Limits, shared: &Shared) {
-    let solver = fast_solver(settings);
-    let goal_solver = (!shared.fast.is_stopped())
-        .then(|| task.goal_solver())
-        .flatten();
+    let Some(solver) = fast_solver(settings, &|| !shared.dropped()) else {
+        return;
+    };
+    let goal_solver = task.goal_solver(&shared.fast);
     if !shared.fast.is_stopped() {
         shared.update(|s| {
             s.fast = Phase::Running;
@@ -408,17 +430,18 @@ fn run_fast(task: &Task, settings: &SolverSettings, limits: &Limits, shared: &Sh
 
 fn run_optimal(task: &Task, settings: &SolverSettings, limits: &Limits, shared: &Shared) {
     // The fast solver's tables first: they give a path while the others load.
-    while shared.status().fast == Phase::Loading {
+    while shared.status().fast == Phase::Loading && !shared.dropped() {
         std::thread::sleep(Duration::from_millis(5));
     }
     // A goal has tables of its own.
     let solver = match &task.query {
-        Query::Solve(cube) => Some((optimal_solver(settings), cube)),
+        Query::Solve(cube) => match optimal_solver(settings, &|| !shared.dropped()) {
+            Some(solver) => Some((solver, cube)),
+            None => return,
+        },
         _ => None,
     };
-    let goal_solver = (!shared.optimal.is_stopped())
-        .then(|| task.goal_solver())
-        .flatten();
+    let goal_solver = task.goal_solver(&shared.optimal);
     if !shared.optimal.is_stopped() {
         shared.update(|s| {
             s.optimal = Phase::Running;
@@ -508,14 +531,18 @@ impl<K: PartialEq, S> Slot<K, S> {
     }
 
     /// The solver for `key`, made with `load` if it isn't the one in memory. One
-    /// solver loads at a time: building tables takes every core and much memory.
-    fn get(&self, key: K, load: impl FnOnce() -> S) -> Arc<S> {
+    /// solver loads at a time: building tables takes every core and much memory. `None` if it
+    /// isn't `wanted` any more when its turn comes.
+    fn get(&self, key: K, wanted: &dyn Fn() -> bool, load: impl FnOnce() -> S) -> Option<Arc<S>> {
         static LOADER: Mutex<()> = Mutex::new(());
         let _loading = LOADER.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((k, s)) = &*self.lock()
             && *k == key
         {
-            return s.clone();
+            return Some(s.clone());
+        }
+        if !wanted() {
+            return None;
         }
         // Free the old tables first.
         *self.lock() = None;
@@ -523,7 +550,7 @@ impl<K: PartialEq, S> Slot<K, S> {
         *LOADING.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let solver = Arc::new(loaded);
         *self.lock() = Some((key, solver.clone()));
-        solver
+        Some(solver)
     }
 
     fn bytes(&self, of: impl FnOnce(&S) -> usize) -> usize {
@@ -547,10 +574,10 @@ pub fn preload(settings: &SolverSettings) {
     let settings = settings.clone();
     std::thread::spawn(move || {
         if settings.fast {
-            fast_solver(&settings);
+            fast_solver(&settings, &|| true);
         }
         if settings.optimal {
-            optimal_solver(&settings);
+            optimal_solver(&settings, &|| true);
         }
         repaint();
     });
@@ -620,18 +647,21 @@ fn with_store<T>(folder: PathBuf, load: impl FnOnce(&TableStore, BuildOptions<'_
     load(&TableStore::new(&folder), options)
 }
 
-fn fast_solver(settings: &SolverSettings) -> Arc<FastSolver> {
+fn fast_solver(settings: &SolverSettings, wanted: &dyn Fn() -> bool) -> Option<Arc<FastSolver>> {
     let (folder, config) = (settings.folder(), settings.fast_config());
-    FAST.get((folder.clone(), config), || {
+    FAST.get((folder.clone(), config), wanted, || {
         with_store(folder, |store, options| {
             FastSolver::new(FastTables::load_with(store, options, config))
         })
     })
 }
 
-fn optimal_solver(settings: &SolverSettings) -> Arc<OptimalSolver> {
+fn optimal_solver(
+    settings: &SolverSettings,
+    wanted: &dyn Fn() -> bool,
+) -> Option<Arc<OptimalSolver>> {
     let (folder, config) = (settings.folder(), settings.config());
-    OPTIMAL.get((folder.clone(), config), || {
+    OPTIMAL.get((folder.clone(), config), wanted, || {
         with_store(folder, |store, options| {
             OptimalSolver::new(OptimalTables::load_with(store, options, config))
         })

@@ -21,7 +21,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "Solve a pattern",
-                "Leave blanks in From, for example to orient pieces without caring which is which. A path starts from one state that looks like From, with the colors you didn't paint shown pale, and the shortest is over all of them. With other colors there, the same twists still bring the stickers you painted to the same places, but the pale ones may end up differently. Both From and To can have blanks: then the painted stickers of the two have to fit on one puzzle when the path is done.",
+                "Leave blanks in From, for example to orient pieces without caring which is which. A path starts from one state that looks like From, with the colors that aren't painted or forced shown pale, and the shortest is over all of them. With other colors there, the same twists still bring the stickers you painted to the same places, but the pale ones may end up differently. Both From and To can have blanks: then the painted stickers of the two have to fit on one puzzle when the path is done.",
             ),
             (
                 "Keep a pattern",
@@ -41,7 +41,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "Results",
-                "Click a path to play it. Continue from here makes the state shown the new From.",
+                "Click a path to play it. Continue from here adds the twists so far to From.",
             ),
         ],
     ),
@@ -81,9 +81,18 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "As solved",
-                "Paints the colors of a solved puzzle (or press S). A click can paint a sticker, a whole piece, or the eight stickers of a cell.",
+                "Paints the colors of a solved puzzle (or press S). A click can paint a sticker, a whole piece, the eight stickers on a cell, or its layer: the eight pieces that have them.",
             ),
             ("Erase", "Right-click, or press E for the eraser."),
+            (
+                "Start from a state",
+                "Edit → Make into a painting paints what an end looks like after its twists, to erase what doesn't matter. While painting, Copy From or Copy To paints what the other end looks like.",
+            ),
+            ("Undo", "Ctrl+Z, and Ctrl+Shift+Z to redo."),
+            (
+                "The hidden cell",
+                "One cell is never drawn, O at first. The button above the puzzle brings it to the middle, and so does Ctrl-click for any other.",
+            ),
             (
                 "Forced colors",
                 "Colors with only one possibility are shown pale and count toward the state. Fill in forced paints them.",

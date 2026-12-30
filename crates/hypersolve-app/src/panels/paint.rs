@@ -4,8 +4,9 @@
 use eframe::egui::{self, Color32, RichText, Stroke, vec2};
 use hypersolve_core::Face;
 use hypersolve_core::oracle::Oracle;
-use hypersolve_core::stickers::Painting;
+use hypersolve_core::stickers::{Deduction, Painting, sticker_side};
 
+use crate::panels::ends::End;
 use crate::problem::deduced;
 use crate::render::geometry::{Camera, Projection, Style};
 use crate::render::paint::{Area, Brush, PaintSettings, PaintView};
@@ -16,6 +17,49 @@ pub struct PaintPanel {
     brush: Brush,
     area: Area,
     view: PaintView,
+    /// Of each end.
+    edits: [Edits; 2],
+}
+
+/// What can be undone and redone.
+#[derive(Debug, Default)]
+struct Edits {
+    before: Vec<Painting>,
+    after: Vec<Painting>,
+    /// The painting last seen, to notice changes from elsewhere.
+    last: Option<Painting>,
+}
+
+/// More than anyone goes back.
+const MOST_EDITS: usize = 1000;
+
+impl Edits {
+    /// Notes what the painting is now.
+    fn see(&mut self, painting: &Painting) {
+        if let Some(last) = self.last.replace(*painting)
+            && last != *painting
+        {
+            self.after.clear();
+            self.before.push(last);
+            if self.before.len() > MOST_EDITS {
+                self.before.remove(0);
+            }
+        }
+    }
+
+    fn undo(&mut self, painting: &mut Painting) {
+        if let Some(p) = self.before.pop() {
+            self.after.push(std::mem::replace(painting, p));
+            self.last = Some(p);
+        }
+    }
+
+    fn redo(&mut self, painting: &mut Painting) {
+        if let Some(p) = self.after.pop() {
+            self.before.push(std::mem::replace(painting, p));
+            self.last = Some(p);
+        }
+    }
 }
 
 impl Default for PaintPanel {
@@ -24,6 +68,7 @@ impl Default for PaintPanel {
             brush: Brush::Color(Face::R),
             area: Area::default(),
             view: PaintView::default(),
+            edits: Default::default(),
         }
     }
 }
@@ -37,22 +82,24 @@ pub struct ViewParts<'a> {
 }
 
 impl PaintPanel {
+    /// Follows the ends when they are swapped.
+    pub fn swap(&mut self) {
+        self.edits.swap(0, 1);
+    }
+
+    /// Paints `end`. `other` is the name of the other one and what it looks like.
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
+        end: End,
+        other: (&str, Option<Painting>),
         painting: &mut Painting,
         live_fill: &mut bool,
         view: ViewParts<'_>,
     ) {
-        self.keys(ui);
-        let deduction = deduced(painting);
-        let painted = painting.iter().filter(|c| c.is_some()).count();
-        let forced = deduction
-            .colors
-            .iter()
-            .zip(painting.iter())
-            .filter(|(d, p)| d.is_some() && p.is_none())
-            .count();
+        let before = *painting;
+        self.edits[end as usize].see(painting);
+        self.keys(ui, end, painting);
 
         ui.horizontal_wrapped(|ui| {
             for f in Face::ALL {
@@ -94,17 +141,41 @@ impl PaintPanel {
                 (Area::Sticker, "sticker"),
                 (Area::Piece, "piece"),
                 (Area::Cell, "cell"),
+                (Area::Layer, "layer"),
             ] {
-                if ui.selectable_label(self.area == area, name).clicked() {
+                let label = ui.selectable_label(self.area == area, name);
+                let label = match area {
+                    Area::Cell => label.on_hover_text("The eight stickers on one cell"),
+                    Area::Layer => label.on_hover_text("The eight pieces of one cell"),
+                    _ => label,
+                };
+                if label.clicked() {
                     self.area = area;
-                    if area == Area::Piece && matches!(self.brush, Brush::Color(_)) {
-                        // No piece is all one color.
+                    if !area.can_be_one_color() && matches!(self.brush, Brush::Color(_)) {
                         self.brush = Brush::Solved;
                     }
                 }
             }
         });
+        let deduction = deduced(painting);
+        let forced = count_forced(&deduction, painting);
         ui.horizontal_wrapped(|ui| {
+            let edits = &mut self.edits[end as usize];
+            for (on, name, keys, edit) in [
+                (
+                    !edits.before.is_empty(),
+                    "Undo",
+                    "Ctrl+Z",
+                    Edits::undo as fn(&mut _, &mut _),
+                ),
+                (!edits.after.is_empty(), "Redo", "Ctrl+Shift+Z", Edits::redo),
+            ] {
+                let button = ui.add_enabled(on, egui::Button::new(name));
+                if button.on_hover_text(keys).clicked() {
+                    edit(edits, painting);
+                }
+            }
+            ui.separator();
             ui.checkbox(live_fill, "Show forced colors")
                 .on_hover_text("Colors the painted ones leave no choice for, shown pale");
             if ui
@@ -117,8 +188,18 @@ impl PaintPanel {
             if ui.button("Paint all as solved").clicked() {
                 *painting = Oracle::SOLVED.stickers().map(Some);
             }
+            let (name, look) = other;
             if ui
-                .add_enabled(painted > 0, egui::Button::new("Erase all"))
+                .add_enabled(look.is_some(), egui::Button::new(format!("Copy {name}")))
+                .on_hover_text(format!("Paint what {name} looks like"))
+                .clicked()
+                && let Some(look) = look
+            {
+                *painting = look;
+            }
+            let any = painting.iter().any(Option::is_some);
+            if ui
+                .add_enabled(any, egui::Button::new("Erase all"))
                 .clicked()
             {
                 *painting = [None; 64];
@@ -126,6 +207,8 @@ impl PaintPanel {
         });
 
         let deduction = deduced(painting);
+        let forced = count_forced(&deduction, painting);
+        let painted = painting.iter().filter(|c| c.is_some()).count();
         let left = deduction.colors.iter().filter(|c| c.is_none()).count();
         ui.horizontal(|ui| {
             ui.label(format!("{painted} painted"));
@@ -150,7 +233,25 @@ impl PaintPanel {
                 ui.weak("(not every forced color found yet)");
             }
         });
-        ui.weak("Ctrl-click: bring a cell to the middle");
+        ui.horizontal(|ui| {
+            let hidden = self.view.hidden();
+            let n = (0..painting.len())
+                .filter(|&i| painting[i].is_some() && sticker_side(i) == hidden)
+                .count();
+            if ui
+                .button(format!("Bring {} to the middle", hidden.symbol()))
+                .on_hover_text("It is hidden. Ctrl-click does the same for any other cell.")
+                .clicked()
+            {
+                self.view.show_hidden();
+            }
+            if n > 0 {
+                ui.label(format!(
+                    "{n} painted on {}, which is hidden",
+                    hidden.symbol()
+                ));
+            }
+        });
 
         let blank = [None; 64];
         let problems = deduction
@@ -176,20 +277,38 @@ impl PaintPanel {
                 problems: &problems,
             },
         );
+        self.edits[end as usize].see(painting);
+        if *painting != before {
+            // What is said about it above, and in the results, is from before.
+            ui.ctx().request_repaint();
+        }
     }
 
     fn pick(&mut self, brush: Brush) {
         self.brush = brush;
-        if self.area == Area::Piece && matches!(brush, Brush::Color(_)) {
+        if !self.area.can_be_one_color() && matches!(brush, Brush::Color(_)) {
             // No piece is all one color.
             self.area = Area::Sticker;
         }
     }
 
     /// Letter keys pick colors; S is as solved, and E erases.
-    fn keys(&mut self, ui: &egui::Ui) {
+    fn keys(&mut self, ui: &egui::Ui, end: End, painting: &mut Painting) {
+        use egui::{Key, Modifiers as M};
         if ui.ctx().egui_wants_keyboard_input() {
             return;
+        }
+        let (undo, redo) = ui.input_mut(|i| {
+            let redo =
+                i.consume_key(M::COMMAND | M::SHIFT, Key::Z) || i.consume_key(M::COMMAND, Key::Y);
+            (i.consume_key(M::COMMAND, Key::Z), redo)
+        });
+        let edits = &mut self.edits[end as usize];
+        if undo {
+            edits.undo(painting);
+        }
+        if redo {
+            edits.redo(painting);
         }
         ui.input(|i| {
             for e in &i.events {
@@ -209,6 +328,12 @@ impl PaintPanel {
             }
         });
     }
+}
+
+/// Stickers that aren't painted, but have only one color left.
+fn count_forced(deduction: &Deduction, painting: &Painting) -> usize {
+    let both = deduction.colors.iter().zip(painting);
+    both.filter(|(d, p)| d.is_some() && p.is_none()).count()
 }
 
 fn selection_stroke(ui: &egui::Ui, selected: bool) -> Stroke {

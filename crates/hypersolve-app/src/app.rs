@@ -140,8 +140,9 @@ impl App {
         match self.shown {
             Shown::End(end) => {
                 let e = end.of(&self.problem);
-                // Paint first; twisting needs a finished painting anyway.
-                self.painting = e.base == Base::Painted && e.start().is_err();
+                // Paint first.
+                self.painting =
+                    e.base == Base::Painted && (e.twists.is_empty() || e.shown_start().is_err());
                 let kept = self.kept[end as usize].take();
                 let fresh = kept.is_none();
                 self.session = kept.unwrap_or_default();
@@ -372,7 +373,7 @@ impl App {
                     }
                     if ui
                         .button("Continue from here")
-                        .on_hover_text("Make the state shown the new From")
+                        .on_hover_text("Add the twists so far to From")
                         .clicked()
                     {
                         self.use_step_as_from();
@@ -481,6 +482,7 @@ impl eframe::App for App {
                 self.keep();
                 self.problem.swap();
                 self.kept.swap(0, 1);
+                self.paint.swap();
                 self.shown = Shown::End(End::From);
                 self.load();
             }
@@ -496,6 +498,8 @@ impl eframe::App for App {
             None => {}
         }
 
+        // Before the results, which must be for the problem as it is now.
+        self.sync();
         let query = self.query();
         let action = egui::Panel::right("search")
             .resizable(true)
@@ -526,7 +530,6 @@ impl eframe::App for App {
             }
             None => {}
         }
-        self.sync();
 
         let editable = self.editable();
         self.timeline.editable = editable;
@@ -540,9 +543,16 @@ impl eframe::App for App {
             self.caption(ui);
             let s = &mut self.settings;
             if let (Shown::End(end), true) = (self.shown, self.painting) {
+                let other = match end {
+                    End::From => End::To,
+                    End::To => End::From,
+                };
+                let other = (other.name(), other.of(&self.problem).look());
                 let e = end.of_mut(&mut self.problem);
                 self.paint.ui(
                     ui,
+                    end,
+                    other,
                     &mut e.painting,
                     &mut e.live_fill,
                     ViewParts {
@@ -564,6 +574,9 @@ impl eframe::App for App {
             };
             self.view.ui(ui, &mut self.session, view);
         });
+        if self.painting {
+            self.timeline.playing = false;
+        }
         self.timeline
             .tick(&ctx, &mut self.session, self.view.is_idle());
         self.write_back();
@@ -618,6 +631,27 @@ impl App {
         self.search
             .as_ref()
             .is_some_and(|s| s.status().is_running())
+    }
+
+    /// Has the search find `path`.
+    pub fn find_path(&self, path: &[Move]) {
+        self.search.as_ref().expect("a search").add(path);
+    }
+
+    /// The stickers of the shown puzzle, with those that are pale left out.
+    pub fn shown_colors(&self) -> hypersolve_core::stickers::Painting {
+        let look = self.look();
+        let colors = self.session.oracle();
+        let pale = |i| look.as_ref().is_some_and(|l| l.pale[i]);
+        let mut out = [None; 64];
+        for (i, color) in hypersolve_core::oracle::Oracle::SOLVED
+            .stickers()
+            .into_iter()
+            .enumerate()
+        {
+            out[hypersolve_core::stickers::place(colors, i)] = (!pale(i)).then_some(color);
+        }
+        out
     }
 
     pub fn settings(&mut self) -> &mut Settings {

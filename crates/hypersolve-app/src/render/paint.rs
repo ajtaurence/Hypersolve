@@ -34,15 +34,23 @@ pub enum Area {
     Piece,
     /// The eight stickers on one side.
     Cell,
+    /// The eight pieces with a sticker there.
+    Layer,
 }
 
 impl Area {
+    /// Whether it can be all one color.
+    pub fn can_be_one_color(self) -> bool {
+        matches!(self, Area::Sticker | Area::Cell)
+    }
+
     /// The stickers painted by a click on sticker `i`.
     fn around(self, i: usize) -> impl Iterator<Item = usize> {
         (0..N_STICKERS).filter(move |&j| match self {
             Area::Sticker => j == i,
             Area::Piece => j / 4 == i / 4,
             Area::Cell => sticker_side(j) == sticker_side(i),
+            Area::Layer => (0..4).any(|a| sticker_side(j / 4 * 4 + a) == sticker_side(i)),
         })
     }
 }
@@ -89,6 +97,17 @@ impl PaintView {
     /// sticker drawn on screen cell `c` is drawn on `r(c)` afterwards.
     fn turn(&mut self, r: SignedPerm) {
         self.frame = self.frame.compose(r.inverse());
+    }
+
+    /// The cell that isn't drawn.
+    pub fn hidden(&self) -> Face {
+        Face::from_vector(self.frame.apply(Face::O.vector())).expect("a cell")
+    }
+
+    /// Brings the hidden cell to the middle.
+    pub fn show_hidden(&mut self) {
+        let t = gizmo::recenter(Face::O).expect("it isn't in the middle");
+        self.turn(t.rotation());
     }
 
     /// Draws `painting` and paints it where clicked.
@@ -235,7 +254,12 @@ mod tests {
     #[test]
     fn a_click_paints_a_sticker_a_piece_or_a_cell() {
         let solved = Oracle::SOLVED.stickers();
-        for (area, n) in [(Area::Sticker, 1), (Area::Piece, 4), (Area::Cell, 8)] {
+        for (area, n) in [
+            (Area::Sticker, 1),
+            (Area::Piece, 4),
+            (Area::Cell, 8),
+            (Area::Layer, 32),
+        ] {
             let mut painting = [None; N_STICKERS];
             paint(&mut painting, Brush::Solved, area, 21);
             assert_eq!(painting.iter().flatten().count(), n);
@@ -367,5 +391,19 @@ mod tests {
             .map(|q| q.sticker.home);
         assert_eq!(now, Some(Face::I));
         assert!(painting.iter().all(Option::is_none));
+
+        // What is hidden can be brought there too.
+        let hidden = view.hidden();
+        let drawn = |view: &PaintView, side: Face| {
+            let mut on = view.quads.iter().filter(|q| {
+                let i = view.sticker_of(q.sticker);
+                sticker_side(i) == side
+            });
+            on.next().map(|q| q.sticker.home)
+        };
+        assert_eq!(drawn(&view, hidden), None);
+        view.show_hidden();
+        frame(Vec::new(), none, &mut painting, &mut view);
+        assert_eq!(drawn(&view, hidden), Some(Face::I));
     }
 }

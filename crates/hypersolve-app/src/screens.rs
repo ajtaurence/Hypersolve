@@ -324,6 +324,9 @@ fn an_end_can_be_painted_in_part() {
     h.get_by_role_and_label(egui::accesskit::Role::Button, "To")
         .click();
     settle(&mut h);
+    // With twists after it, they are what is shown.
+    assert!(h.query_by_label("To before its 1 twist").is_none());
+    click(&mut h, "Paint");
     assert!(h.query_by_label("To before its 1 twist").is_some());
     h.state_mut().problem().to.painting[..4].fill(None);
     settle(&mut h);
@@ -361,6 +364,126 @@ fn a_shown_path_follows_rotations() {
     settle(&mut h);
     assert_ne!(from(&mut h), before);
     assert!(h.query_by_label("Distance").is_some());
+}
+
+/// A path found is played from From to what To looks like, however the ends are held.
+#[test]
+fn a_found_path_leads_from_one_end_to_the_other() {
+    let mut h = plain();
+    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    let twists = |s: &str| parse_sequence(s).unwrap();
+    let p = h.state_mut().problem();
+    for e in [&mut p.from, &mut p.to] {
+        e.base = crate::problem::Base::Painted;
+        e.painting = std::array::from_fn(|i| (i < 32).then(|| solved[i]));
+    }
+    p.to.twists = twists("RU xy");
+    settle(&mut h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    settle(&mut h);
+    let query = h.state_mut().problem().query().unwrap();
+    let crate::problem::Query::Between(from, to) = query else {
+        panic!("{query:?}");
+    };
+    let towards = from.towards(&to);
+    let does = |m: &Move| {
+        let moved = hypersolve_core::oracle::Oracle::SOLVED;
+        towards
+            .start(&crate::problem::after(moved, &[m.twist()]))
+            .is_some()
+    };
+    let path = [Move::all().find(does).expect("one twist does it")];
+    h.state_mut().find_path(&path);
+    settle(&mut h);
+    let ends = |h: &mut Harness<'_, App>| {
+        h.key_press(egui::Key::Home);
+        settle(h);
+        let start = h.state_mut().shown_colors();
+        h.key_press(egui::Key::End);
+        settle(h);
+        let end = h.state_mut().shown_state().stickers();
+        let p = h.state_mut().problem();
+        assert_eq!(start, p.from.look().unwrap());
+        for (want, got) in p.to.look().unwrap().iter().zip(end) {
+            assert!(want.is_none_or(|c| c == got));
+        }
+        end
+    };
+    let before = ends(&mut h);
+    h.state_mut().problem().to.twists = twists("RU yx");
+    settle(&mut h);
+    assert!(h.query_by_label("Continue from here").is_some());
+    assert_ne!(ends(&mut h), before);
+    h.state_mut().problem().from.twists = twists("zw");
+    h.state_mut().problem().to.twists = twists("RU");
+    settle(&mut h);
+    ends(&mut h);
+}
+
+/// Undoing with twists selected.
+#[test]
+fn a_selection_goes_with_what_it_selected() {
+    let mut h = plain();
+    for twists in ["RU", "RU LF"] {
+        h.state_mut().problem().from.twists = parse_sequence(twists).unwrap();
+        settle(&mut h);
+    }
+    // The timeline's menu comes after the ends'.
+    h.get_all_by_label("Edit ⏷").last().unwrap().click();
+    settle(&mut h);
+    click(&mut h, "Select all");
+    click(&mut h, "Undo");
+    assert_eq!(h.state_mut().problem().from.twists.len(), 1);
+    // From the menu on the line itself, it gets longer.
+    let line = egui::pos2(500.0, 787.0);
+    h.event(egui::Event::PointerMoved(line));
+    settle(&mut h);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: line,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    settle(&mut h);
+    click(&mut h, "Redo edit (Ctrl+Shift+Z)");
+    assert_eq!(h.state_mut().problem().from.twists.len(), 2);
+}
+
+/// Painting can start from what an end looks like, and be undone.
+#[test]
+fn paintings_are_made_copied_and_undone() {
+    let mut h = plain();
+    let state = |h: &mut Harness<'_, App>| h.state_mut().problem().from.look();
+    h.state_mut().problem().from.twists = parse_sequence("RU LF").unwrap();
+    settle(&mut h);
+    let scrambled = state(&mut h);
+    h.get_all_by_label("Edit ⏷").next().unwrap().click();
+    settle(&mut h);
+    click(&mut h, "Make into a painting");
+    assert_eq!(state(&mut h), scrambled);
+    assert!(h.state_mut().problem().from.twists.is_empty());
+    assert!(h.query_by_label("64 painted").is_some());
+
+    click(&mut h, "Copy To");
+    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    assert_eq!(state(&mut h), Some(solved.map(Some)));
+    click(&mut h, "Erase all");
+    assert!(h.query_by_label("0 painted").is_some());
+    click(&mut h, "Undo");
+    assert_eq!(state(&mut h), Some(solved.map(Some)));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    settle(&mut h);
+    assert_eq!(state(&mut h), scrambled);
+    // Each end has its own.
+    click(&mut h, "⇄");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "To")
+        .click();
+    settle(&mut h);
+    click(&mut h, "Redo");
+    let to = h.state_mut().problem().to.look();
+    assert_eq!(to, Some(solved.map(Some)));
 }
 
 #[test]

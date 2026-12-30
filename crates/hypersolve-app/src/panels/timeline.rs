@@ -39,7 +39,7 @@ impl Timeline {
     /// The selected twists' text, if any are selected.
     pub fn selection_text(&self, session: &Session) -> Option<String> {
         let r = self.selection.clone().filter(|r| !r.is_empty())?;
-        Some(format_twists(&session.timeline()[r]))
+        Some(format_twists(session.timeline().get(r)?))
     }
 
     pub fn select_all(&mut self, session: &Session) {
@@ -85,10 +85,7 @@ impl Timeline {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, session: &mut Session) {
-        let len = session.timeline().len();
-        if len != self.last.1 {
-            self.selection = None;
-        }
+        self.drop_stale_selection(session);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             self.transport(ui, session);
@@ -117,6 +114,8 @@ impl Timeline {
                 }
             });
         });
+        // The buttons may have changed the twists.
+        self.drop_stale_selection(session);
         egui::ScrollArea::horizontal()
             .scroll_source(
                 egui::scroll_area::ScrollSource::SCROLL_BAR
@@ -124,7 +123,16 @@ impl Timeline {
             )
             .auto_shrink([false, true])
             .show(ui, |ui| self.line(ui, session));
-        self.last = (session.cursor(), len);
+        self.last.0 = session.cursor();
+    }
+
+    /// Drops the selection when the timeline has changed since it was last looked at.
+    fn drop_stale_selection(&mut self, session: &Session) {
+        let len = session.timeline().len();
+        if len != self.last.1 {
+            self.selection = None;
+            self.last.1 = len;
+        }
     }
 
     fn transport(&mut self, ui: &mut egui::Ui, session: &mut Session) {
@@ -303,7 +311,6 @@ impl Timeline {
                 session.jump(k);
             }
         }
-        response.context_menu(|ui| self.copy_items(ui, session));
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
@@ -347,10 +354,12 @@ impl Timeline {
             [pos2(x, rect.top() + 2.0), pos2(x, rect.bottom() - 2.0)],
             Stroke::new(2.0, visuals.selection.stroke.color),
         );
-        if (cursor, session.timeline().len()) != self.last {
+        if cursor != self.last.0 {
             let caret = Rect::from_center_size(pos2(x, mid), vec2(80.0, height));
             ui.scroll_to_rect(caret, None);
         }
+        // Last, since it may change the twists.
+        response.context_menu(|ui| self.copy_items(ui, session));
     }
 }
 

@@ -72,7 +72,7 @@ pub fn ui(
                 },
             );
             if settings.limits.wanted == 1 {
-                ui.weak("Ask for more paths to find ways to come back to it.");
+                ui.weak("Raise the number of paths to find ways to come back to it.");
             }
         }
         Ok(_) => {}
@@ -81,10 +81,13 @@ pub fn ui(
         }
     }
     if ready && problem.from.open_start().is_some() {
-        ui.weak(
-            "Each path shows one way to fill in From's blanks, pale. Whatever they really \
-                 are, its twists bring the painted stickers to the same places.",
-        );
+        ui.weak(if problem.to.open_start().is_some() {
+            "Each path shows one way to fill in From's blanks, pale, that ends up looking like \
+             To. Others may not."
+        } else {
+            "Each path shows one way to fill in From's blanks, pale. Whatever they really are, \
+             its twists bring the painted stickers to the same places."
+        });
     }
     if let Some(e) = search::not_saved(&settings.solver) {
         ui.colored_label(ui.visuals().warn_fg_color, e);

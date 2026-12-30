@@ -123,6 +123,26 @@ impl Endpoint {
         Some(carried(&self.open_start()?, &moved))
     }
 
+    /// What it looks like after the twists, with only what is painted of a painting. `None`
+    /// if there is nothing.
+    pub fn look(&self) -> Option<Painting> {
+        if self.base != Base::Painted {
+            return Some(self.state().ok()?.stickers().map(Some));
+        }
+        let moved = after(Oracle::SOLVED, &self.twists);
+        let look = carried(&self.painting, &moved);
+        look.iter().any(Option::is_some).then_some(look)
+    }
+
+    /// Becomes a painting of what it looks like.
+    pub fn make_painting(&mut self) {
+        if let Some(look) = self.look() {
+            self.base = Base::Painted;
+            self.painting = look;
+            self.twists.clear();
+        }
+    }
+
     /// The puzzle to show before the twists. What is painted of an open start is the
     /// colors of a solved puzzle's stickers, and moves with them.
     pub fn shown_start(&self) -> Result<Oracle, String> {
@@ -661,6 +681,32 @@ mod tests {
             let look = p.filled_in(&start).unwrap();
             let blank = painted.iter().filter(|c| c.is_none()).count();
             assert_eq!(look.pale.iter().filter(|&&x| x).count(), blank);
+            // Pale are the stickers seen where nothing is painted. Pieces and their colors
+            // tell where a sticker of the solved puzzle is.
+            let stickers = Oracle::SOLVED.stickers();
+            for (i, &pale) in look.pale.iter().enumerate() {
+                let piece = |s: &[hypersolve_core::Face]| {
+                    let mut colors: Vec<u8> = s.iter().map(|&c| c as u8).collect();
+                    colors.sort_unstable();
+                    colors
+                };
+                let shown = start.stickers();
+                let own = piece(&stickers[i / 4 * 4..][..4]);
+                let at = (0..N_STICKERS)
+                    .find(|&j| shown[j] == stickers[i] && piece(&shown[j / 4 * 4..][..4]) == own);
+                assert_eq!(painted[at.unwrap()].is_none(), pale);
+            }
+            // The twists do as much for every other state that looks like it.
+            let others = Goal::painted(&painted).fillings();
+            for _ in 0..20 {
+                let other = after(others.random(&mut rand::rng()).unwrap(), &path);
+                let moved = after(Oracle::SOLVED, &path);
+                let end = last.stickers();
+                for (i, _) in painted.iter().enumerate().filter(|(_, c)| c.is_some()) {
+                    let at = place(&moved, i);
+                    assert_eq!(other.stickers()[at], end[at]);
+                }
+            }
             // The other way is the same search.
             let mut q = p.clone();
             q.swap();
@@ -712,6 +758,28 @@ mod tests {
                 assert!(want.is_none_or(|c| c == got));
             }
         }
+    }
+
+    #[test]
+    fn an_end_becomes_a_painting() {
+        let mut e = end("RU LF xy");
+        let state = e.state().unwrap();
+        e.make_painting();
+        assert_eq!((e.base, e.twists.len()), (Base::Painted, 0));
+        assert_eq!(e.state(), Ok(state));
+        // In part, the blanks move with the twists.
+        e.painting[..40].fill(None);
+        e.twists = parse_sequence("OB").unwrap();
+        let shown = e.state().is_err().then(|| e.look().unwrap()).unwrap();
+        let moved = after(state, &e.twists).stickers();
+        e.make_painting();
+        assert_eq!(e.painting, shown);
+        assert_eq!(shown.iter().flatten().count(), 24);
+        for (want, got) in shown.iter().zip(moved) {
+            assert!(want.is_none_or(|c| c == got));
+        }
+        e.painting = [None; N_STICKERS];
+        assert_eq!(e.look(), None);
     }
 
     #[test]
