@@ -86,10 +86,7 @@ impl PaintView {
         } = view;
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         if response.dragged() {
-            let delta = response.drag_delta();
-            let k = controls.orbit_speed.to_radians();
-            camera.yaw += delta.x * k;
-            camera.pitch = (camera.pitch + delta.y * k).clamp(-1.5, 1.5);
+            camera.drag(response.drag_delta(), controls.orbit_speed.to_radians());
             ui.ctx().set_cursor_icon(CursorIcon::AllScroll);
         }
         if response.hovered() {

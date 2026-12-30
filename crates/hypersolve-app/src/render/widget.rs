@@ -14,8 +14,8 @@
 //! the one recorded (counting from the default camera), that rotation is recorded
 //! at the caret and the camera is turned back by it, so nothing on screen jumps.
 //! Until the next twist, further turns amend that one rotation, and turning back
-//! removes it. So orbiting halfway round and twisting the cell now on the right
-//! records `xz2 RU`: the twists say what was turned as the user saw it. Ctrl-click
+//! removes it. So turning it halfway about its own U-D axis and twisting the cell now on
+//! the right records `xz2 RU`: the twists say what was turned as the user saw it. Ctrl-click
 //! turns the camera too, so it is recorded at once.
 //!
 //! The camera's 4D part is [`PuzzleView`]'s `base`, one of the 192 rotations; its 3D
@@ -344,10 +344,7 @@ impl PuzzleView {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
 
         if response.dragged() {
-            let delta = response.drag_delta();
-            let k = controls.orbit_speed.to_radians();
-            camera.yaw += delta.x * k;
-            camera.pitch = (camera.pitch + delta.y * k).clamp(-1.5, 1.5);
+            camera.drag(response.drag_delta(), controls.orbit_speed.to_radians());
         }
         if response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -448,30 +445,20 @@ enum Click {
 }
 
 /// The whole-puzzle rotation nearest to how the camera has turned from its default:
-/// its 3D orbit after its 4D part `base`, relative to the default orbit.
+/// its 3D orbit after its 4D part `base`, relative to the default orbit. None until it is
+/// clearly nearer than no rotation.
 fn nearest_rotation(camera: &Camera, base: SignedPerm) -> SignedPerm {
-    // Yaw about y, then pitch about x, as the projector turns camera space.
-    let orbit = |yaw: f32, pitch: f32, v: [f32; 4]| {
-        let ((sy, cy), (sp, cp)) = (yaw.sin_cos(), pitch.sin_cos());
-        let [x, y, z, w] = v;
-        let (x, z) = (cy * x + sy * z, -sy * x + cy * z);
-        let (y, z) = (cp * y - sp * z, sp * y + cp * z);
-        [x, y, z, w]
-    };
-    let unorbit = |yaw: f32, pitch: f32, v: [f32; 4]| {
-        let ((sy, cy), (sp, cp)) = ((-yaw).sin_cos(), (-pitch).sin_cos());
-        let [x, y, z, w] = v;
-        let (y, z) = (cp * y - sp * z, sp * y + cp * z);
-        let (x, z) = (cy * x + sy * z, -sy * x + cy * z);
-        [x, y, z, w]
-    };
-    let home = Camera::default();
-    // Where the camera, relative to its default, takes each axis.
+    let home = Camera::default().orbit;
+    // Where the camera, relative to its default, takes the first three axes.
+    let columns = home.inverse().after(camera.orbit).columns();
+    // Where it takes each axis after `base`.
     let turned: [[f32; 4]; 4] = std::array::from_fn(|i| {
         let mut e = [0; 4];
         e[i] = 1;
-        let v = base.apply(e).map(f32::from);
-        unorbit(home.yaw, home.pitch, orbit(camera.yaw, camera.pitch, v))
+        let [x, y, z, w] = base.apply(e).map(f32::from);
+        let [a, b, c] = columns;
+        let v = |i: usize| x * a[i] + y * b[i] + z * c[i];
+        [v(0), v(1), v(2), w]
     });
     let score = |r: SignedPerm| -> f32 {
         (0..4)
@@ -481,10 +468,17 @@ fn nearest_rotation(camera: &Camera, base: SignedPerm) -> SignedPerm {
             })
             .sum()
     };
-    *SignedPerm::rotations()
+    let nearest = *SignedPerm::rotations()
         .iter()
         .max_by(|a, b| score(**a).total_cmp(&score(**b)))
-        .expect("there are rotations")
+        .expect("there are rotations");
+    // It has to be nearer by a few degrees, or halfway between two the camera would be
+    // turned back and forth.
+    if score(nearest) > score(SignedPerm::IDENTITY) + 0.15 {
+        nearest
+    } else {
+        SignedPerm::IDENTITY
+    }
 }
 
 /// The gizmo's faces, translucent, with the one under the pointer stronger.
@@ -551,12 +545,18 @@ pub fn shapes(quads: &[Quad], style: &Style) -> Vec<Shape> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::geometry::Quat;
     use crate::render::geometry::tests::views;
     use egui::epaint::{TessellationOptions, Tessellator};
     use egui::{Pos2, Rect, vec2};
 
     use crate::state::format_twists;
     use hypersolve_core::notation::parse_sequence;
+
+    /// Turns the camera about the puzzle's vertical axis.
+    fn spin(camera: &mut Camera, angle: f32) {
+        camera.orbit = camera.orbit.after(Quat::turn([0.0, 1.0, 0.0], angle));
+    }
 
     fn tw(s: &str) -> Twist {
         parse_sequence(s).unwrap()[0]
@@ -583,26 +583,26 @@ mod tests {
         assert_eq!(format_twists(session.timeline()), "RU wx");
     }
 
-    /// Orbiting halfway round and twisting the cell now on the right (drawn as L)
+    /// Turning halfway about U-D and twisting the cell now on the right (drawn as L)
     /// records the half turn, then RU.
     #[test]
     fn an_orbit_is_recorded_with_the_next_twist() {
         let (mut view, mut session) = (PuzzleView::default(), Session::default());
         let mut camera = Camera::default();
-        camera.yaw += std::f32::consts::PI;
+        spin(&mut camera, std::f32::consts::PI);
         record_checked(&mut view, &mut session, tw("LU"), &camera);
         assert_eq!(format_twists(session.timeline()), "xz2 RU");
         // Nothing more to record until the camera turns again.
         record_checked(&mut view, &mut session, tw("UF"), &camera);
         assert_eq!(session.timeline().len(), 3);
         // A small orbit rounds to no rotation.
-        camera.yaw += 0.3;
+        spin(&mut camera, 0.3);
         record_checked(&mut view, &mut session, tw("UF"), &camera);
         assert_eq!(session.timeline().len(), 4);
         // The rotation and the twist are separate edits.
         let mut fresh = (PuzzleView::default(), Session::default());
         let mut turned = Camera::default();
-        turned.yaw += std::f32::consts::FRAC_PI_2;
+        spin(&mut turned, std::f32::consts::FRAC_PI_2);
         record_checked(&mut fresh.0, &mut fresh.1, tw("RU"), &turned);
         assert_eq!(fresh.1.timeline().len(), 2);
         fresh.1.undo();
@@ -627,23 +627,50 @@ mod tests {
         };
         follow(&mut view, &mut session, &camera);
         assert!(session.timeline().is_empty());
-        camera.yaw += std::f32::consts::FRAC_PI_2;
+        spin(&mut camera, std::f32::consts::FRAC_PI_2);
         follow(&mut view, &mut session, &camera);
         assert_eq!(session.timeline().len(), 1);
-        camera.yaw += std::f32::consts::FRAC_PI_2;
+        spin(&mut camera, std::f32::consts::FRAC_PI_2);
         follow(&mut view, &mut session, &camera);
         assert_eq!(format_twists(session.timeline()), "xz2");
-        camera.yaw -= std::f32::consts::PI;
+        spin(&mut camera, -std::f32::consts::PI);
         follow(&mut view, &mut session, &camera);
         assert!(session.timeline().is_empty());
         // After a twist, the next turn is a new rotation.
         record_checked(&mut view, &mut session, tw("RU"), &camera);
-        camera.yaw += std::f32::consts::PI;
+        spin(&mut camera, std::f32::consts::PI);
         follow(&mut view, &mut session, &camera);
         assert_eq!(format_twists(session.timeline()), "RU xz2");
         // One undo takes back the whole rotation, however it was built.
         session.undo();
         assert_eq!(format_twists(session.timeline()), "RU");
+    }
+
+    /// However the camera is dragged, what is recorded settles at once, and what is drawn
+    /// stays put.
+    #[test]
+    fn a_recorded_rotation_does_not_flicker() {
+        let (mut view, mut session) = (PuzzleView::default(), Session::default());
+        let mut camera = Camera::default();
+        let mut recorded = 0;
+        for i in 0..400 {
+            if i < 200 {
+                // Past each eighth of a turn exactly.
+                spin(&mut camera, std::f32::consts::FRAC_PI_8 / 2.0);
+            } else {
+                camera.drag(vec2(30.0, (i % 7) as f32 * 8.0 - 20.0), 0.005);
+            }
+            let before = session.timeline().to_vec();
+            view.follow_camera(&mut session, &camera);
+            view.finish_all();
+            recorded += usize::from(before != session.timeline());
+            let settled = session.timeline().to_vec();
+            for _ in 0..2 {
+                view.follow_camera(&mut session, &camera);
+                assert_eq!(session.timeline(), settled);
+            }
+        }
+        assert!(recorded > 50);
     }
 
     /// Ctrl-click turns the 4D camera and is recorded at once.

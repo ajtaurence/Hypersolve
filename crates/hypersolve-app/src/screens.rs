@@ -151,6 +151,15 @@ fn edits_can_be_undone_after_looking_elsewhere() {
     assert_eq!(twists(&mut h), [2, 2]);
 }
 
+/// Drags the view halfway round.
+fn half_turn(h: &mut Harness<'_, App>) {
+    let half = std::f32::consts::PI;
+    h.state_mut()
+        .settings()
+        .camera
+        .drag([half, 0.0].into(), 1.0);
+}
+
 /// Orbiting while painting leaves no rotation in the twists.
 #[test]
 fn turning_a_painting_records_nothing() {
@@ -160,12 +169,12 @@ fn turning_a_painting_records_nothing() {
     h.get_all_by_label("Painted").next().unwrap().click();
     settle(&mut h);
     click(&mut h, "Paint");
-    h.state_mut().settings().camera.yaw += std::f32::consts::PI;
+    half_turn(&mut h);
     settle(&mut h);
     click(&mut h, "Twist");
     assert!(h.state_mut().problem().from.twists.is_empty());
     // While twisting, it does.
-    h.state_mut().settings().camera.yaw += std::f32::consts::PI;
+    half_turn(&mut h);
     settle(&mut h);
     assert_eq!(h.state_mut().problem().from.twists.len(), 1);
 }

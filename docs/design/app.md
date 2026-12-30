@@ -66,10 +66,12 @@ camera (its orbit, or Ctrl-click, which turns the 4D view so a cell is in the mi
 has turned nearer to another whole-puzzle orientation than the one recorded, counting
 from the default camera, that rotation is recorded at the caret and the camera is
 turned back by it, so nothing on screen jumps. Until the next twist, further turns
-amend that one rotation (still one undo), and turning back removes it. Orbiting
-halfway round and twisting the cell then on the right records `xz2 RU`. The twists
+amend that one rotation (still one undo), and turning back removes it. Turning
+halfway about the puzzle's U-D axis and twisting the cell then on the right records `xz2 RU`. The twists
 say what the user turned, as they saw it; solvers ignore rotations anyway.
-Double-click resets the camera, recording nothing. The paint view is different:
+Dragging turns the
+puzzle about the screen's axes, any way up: it has no top, so there are no poles for the
+camera to stop at. Double-click resets the camera, recording nothing. The paint view is different:
 Ctrl-click there only changes the view, since a painting has no twists to record.
 
 ## Implementation

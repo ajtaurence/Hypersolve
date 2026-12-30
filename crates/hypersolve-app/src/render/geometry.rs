@@ -14,7 +14,7 @@
 //! 3. a 3D rotation from the camera, then a 3D perspective projection;
 //! 4. the faces of each sticker facing the camera are sorted far to near.
 
-use eframe::egui::{Color32, Pos2, Rect, pos2};
+use eframe::egui::{Color32, Pos2, Rect, Vec2, pos2};
 use hypersolve_core::geometry::{N_POSITIONS, position_vector};
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::{Face, Layer, SignedPerm, Twist};
@@ -40,21 +40,93 @@ pub const COLORS: [Color32; 8] = [
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Camera {
-    /// Rotation about the vertical axis, radians.
-    pub yaw: f32,
-    /// Rotation about the horizontal axis, radians.
-    pub pitch: f32,
+    /// How the puzzle is turned in front of the camera. Any way up: no axis is
+    /// special, so there are no poles to get stuck at.
+    pub orbit: Quat,
     /// Screen scale relative to fitting the view.
     pub zoom: f32,
 }
 
 impl Default for Camera {
     fn default() -> Self {
+        // A little from the right and above.
+        let (yaw, pitch) = (-0.6, 0.5);
         Camera {
-            yaw: -0.6,
-            pitch: 0.5,
+            orbit: Quat::turn([1.0, 0.0, 0.0], pitch).after(Quat::turn([0.0, 1.0, 0.0], yaw)),
             zoom: 1.0,
         }
+    }
+}
+
+impl Camera {
+    /// Turns the puzzle under the pointer as it drags by `delta` points, by `speed`
+    /// radians a point: about the axis in the screen that the pointer rolls it around.
+    pub fn drag(&mut self, delta: Vec2, speed: f32) {
+        let points = delta.length();
+        if points > 0.0 {
+            // The screen's y points down, and the camera's up.
+            let axis = [delta.y / points, delta.x / points, 0.0];
+            self.orbit = Quat::turn(axis, points * speed)
+                .after(self.orbit)
+                .normalized();
+        }
+    }
+}
+
+/// A rotation of 3-space, as a unit quaternion.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Quat {
+    re: f32,
+    im: V3,
+}
+
+impl Quat {
+    /// The turn by `angle` radians about the unit vector `axis`.
+    pub fn turn(axis: V3, angle: f32) -> Quat {
+        let (s, c) = (angle / 2.0).sin_cos();
+        Quat {
+            re: c,
+            im: axis.map(|x| x * s),
+        }
+    }
+
+    /// `first`, then this one.
+    pub fn after(self, first: Quat) -> Quat {
+        let (a, b) = (self, first);
+        let cross = cross(a.im, b.im);
+        Quat {
+            re: a.re * b.re - dot(a.im, b.im),
+            im: std::array::from_fn(|i| a.re * b.im[i] + b.re * a.im[i] + cross[i]),
+        }
+    }
+
+    pub fn inverse(self) -> Quat {
+        Quat {
+            re: self.re,
+            im: self.im.map(|x| -x),
+        }
+    }
+
+    /// Takes out what rounding adds up to over many turns.
+    fn normalized(self) -> Quat {
+        let n = (self.re * self.re + dot(self.im, self.im)).sqrt();
+        Quat {
+            re: self.re / n,
+            im: self.im.map(|x| x / n),
+        }
+    }
+
+    /// Where the rotation takes each axis.
+    pub fn columns(self) -> [V3; 3] {
+        let Quat { re, im } = self;
+        std::array::from_fn(|c| {
+            let mut e = [0.0; 3];
+            e[c] = 1.0;
+            let cross = cross(im, e);
+            std::array::from_fn(|r| {
+                2.0 * (im[c] * im[r] + re * cross[r]) + (2.0 * re * re - 1.0) * e[r]
+            })
+        })
     }
 }
 
@@ -512,8 +584,8 @@ fn signed_area(p: &[Pos2; 4]) -> f32 {
 pub struct Projector {
     proj: Projection,
     radius: f32,
-    yaw: (f32, f32),
-    pitch: (f32, f32),
+    /// Where the camera's orbit takes each axis.
+    orbit: [V3; 3],
     half_fov: f32,
     /// The eye, on +z in camera space.
     pub eye: V3,
@@ -527,8 +599,7 @@ impl Projector {
         Projector {
             proj: *proj,
             radius: fit_radius(proj),
-            yaw: camera.yaw.sin_cos(),
-            pitch: camera.pitch.sin_cos(),
+            orbit: camera.orbit.columns(),
             half_fov,
             // Where the unit sphere (the fitted puzzle) just fills the view.
             eye: [0.0, 0.0, 1.0 / half_fov.sin()],
@@ -540,11 +611,8 @@ impl Projector {
     /// A point of 4-space in camera space (scaled so the puzzle fits a unit sphere).
     pub fn camera_space(&self, v: V4) -> Option<V3> {
         let [x, y, z] = self.proj.project_4d(v)?.map(|c| c / self.radius);
-        let ((sy, cy), (sp, cp)) = (self.yaw, self.pitch);
-        // Yaw about y, then pitch about x.
-        let (x, z) = (cy * x + sy * z, -sy * x + cy * z);
-        let (y, z) = (cp * y - sp * z, sp * y + cp * z);
-        Some([x, y, z])
+        let [a, b, c] = self.orbit;
+        Some(std::array::from_fn(|i| x * a[i] + y * b[i] + z * c[i]))
     }
 
     /// A camera-space point on the screen.
@@ -875,11 +943,7 @@ pub mod tests {
     #[test]
     fn projection_of_solved_is_symmetric() {
         // Looking straight on, the view is mirror symmetric left to right.
-        let camera = Camera {
-            yaw: 0.0,
-            pitch: 0.0,
-            ..Camera::default()
-        };
+        let camera = camera(0.0, 0.0);
         let rect = Rect::from_center_size(Pos2::ZERO, eframe::egui::vec2(400.0, 400.0));
         let quads = project(
             &Oracle::SOLVED,
@@ -897,6 +961,51 @@ pub mod tests {
         a.dedup();
         b.dedup();
         assert_eq!(a, b);
+    }
+
+    const X: V3 = [1.0, 0.0, 0.0];
+    const Y: V3 = [0.0, 1.0, 0.0];
+
+    /// The camera turned about the vertical axis, then the horizontal one.
+    fn camera(yaw: f32, pitch: f32) -> Camera {
+        Camera {
+            orbit: Quat::turn(X, pitch).after(Quat::turn(Y, yaw)),
+            zoom: 1.0,
+        }
+    }
+
+    #[test]
+    fn dragging_turns_the_puzzle_with_the_pointer_from_any_angle() {
+        let close = |a: V3, b: V3| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4);
+        for start in [
+            camera(0.0, 0.0),
+            Camera::default(),
+            // Straight from above and below, and past them.
+            camera(0.7, std::f32::consts::FRAC_PI_2),
+            camera(0.7, -std::f32::consts::FRAC_PI_2),
+            camera(-2.0, 2.5),
+        ] {
+            for delta in [[30.0, 0.0], [0.0, 30.0], [-20.0, 50.0]] {
+                let mut c = start;
+                c.drag(delta.into(), 0.01);
+                // What was nearest the camera went the way the pointer did.
+                let moved = c.orbit.after(start.orbit.inverse()).columns()[2];
+                let [x, y] = delta;
+                let n = f32::hypot(x, y);
+                let (s, cos) = (n * 0.01).sin_cos();
+                assert!(close(moved, [s * x / n, -s * y / n, cos]), "{moved:?}");
+                // Dragging back returns.
+                c.drag(-Vec2::from(delta), 0.01);
+                assert!((0..3).all(|i| close(c.orbit.columns()[i], start.orbit.columns()[i])));
+            }
+        }
+        // Rounding doesn't add up.
+        let mut c = Camera::default();
+        for i in 0..100_000 {
+            c.drag([(i % 7) as f32 - 3.0, (i % 5) as f32 - 2.0].into(), 0.01);
+        }
+        let [a, b, d] = c.orbit.columns();
+        assert!(close(cross(a, b), d) && (dot(a, a) - 1.0).abs() < 1e-4);
     }
 
     /// Views to check: camera angles (including edge-on ones) and twists under way.
@@ -925,16 +1034,7 @@ pub mod tests {
                         },
                     ] {
                         let motion = progress.map(|progress| Motion::of_twist(twist, progress));
-                        v.push((
-                            o,
-                            motion,
-                            Camera {
-                                yaw,
-                                pitch,
-                                zoom: 1.0,
-                            },
-                            proj,
-                        ));
+                        v.push((o, motion, camera(yaw, pitch), proj));
                     }
                 }
             }
@@ -1008,11 +1108,10 @@ pub mod tests {
             }
             if wrong - w0 > 0 {
                 eprintln!(
-                    "{:5} / {:5} yaw {:.2} pitch {:.2} motion {} fov4 {} fov3 {}",
+                    "{:5} / {:5} {:?} motion {} fov4 {} fov3 {}",
                     wrong - w0,
                     covered - c0,
-                    camera.yaw,
-                    camera.pitch,
+                    camera.orbit,
                     m.is_some(),
                     proj.fov_4d,
                     proj.fov_3d

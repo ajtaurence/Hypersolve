@@ -380,19 +380,6 @@ fn camera(ui: &mut egui::Ui, cam: &mut Camera) {
     let reset = section(ui, "Camera", |ui| {
         row(
             ui,
-            "Yaw",
-            "",
-            egui::DragValue::from_get_set(|v| {
-                if let Some(v) = v {
-                    cam.yaw = (v as f32).to_radians();
-                }
-                f64::from(cam.yaw.to_degrees())
-            })
-            .suffix("°"),
-        );
-        row(ui, "Pitch", "", slider(&mut cam.pitch, -1.5..=1.5));
-        row(
-            ui,
             "Zoom",
             "",
             slider(&mut cam.zoom, 0.3..=4.0).logarithmic(true),

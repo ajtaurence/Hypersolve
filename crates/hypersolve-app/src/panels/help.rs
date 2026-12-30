@@ -48,7 +48,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "Camera",
-                "Drag to orbit, scroll to zoom, double-click empty space to reset.",
+                "Drag to turn it any way, scroll to zoom, double-click empty space to reset.",
             ),
             (
                 "Recorded rotations",
