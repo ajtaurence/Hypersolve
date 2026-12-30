@@ -40,7 +40,7 @@ pub fn sticker_side(i: usize) -> Face {
 
 /// The colors a piece with rotation `g` shows at position `p`, by axis: the color on
 /// axis `a` is the home side that `g` turned to face out along `a`.
-fn piece_colors(g: SignedPerm, p: u8) -> [Face; 4] {
+pub(crate) fn piece_colors(g: SignedPerm, p: u8) -> [Face; 4] {
     let inv = g.inverse();
     std::array::from_fn(|a| {
         Face::from_vector(inv.apply(sticker_side(sticker(p, a)).vector()))
@@ -49,7 +49,7 @@ fn piece_colors(g: SignedPerm, p: u8) -> [Face; 4] {
 }
 
 /// The home position of the piece with rotation `g` at position `p`.
-fn home(g: SignedPerm, p: u8) -> u8 {
+pub(crate) fn home(g: SignedPerm, p: u8) -> u8 {
     position_index(g.inverse().apply(position_vector(p)))
 }
 
@@ -181,10 +181,10 @@ pub struct Deduction {
 }
 
 /// A piece choice at a position: its rotation and its home.
-type Choice = (SignedPerm, u8);
+pub(crate) type Choice = (SignedPerm, u8);
 
 /// The rotations each position could hold each piece in: `[position][home]`.
-type ByHome = [[Vec<SignedPerm>; N_POSITIONS]; N_POSITIONS];
+pub(crate) type ByHome = [[Vec<SignedPerm>; N_POSITIONS]; N_POSITIONS];
 
 /// Whether every open position can get its own piece: a perfect matching between
 /// positions and the pieces each could hold (`masks`), by augmenting paths.
@@ -208,20 +208,23 @@ fn has_matching(masks: &[u16]) -> bool {
 
 /// Searches for a state agreeing with the candidates, with distinct pieces that
 /// twists can reach.
-struct Search<'a> {
+pub(crate) struct Search<'a> {
     by_home: &'a ByHome,
+    /// Which pieces to try first.
+    pub(crate) order: [u8; N_POSITIONS],
     /// The pieces each position could hold.
     homes: [u16; N_POSITIONS],
-    chosen: [Option<Choice>; N_POSITIONS],
+    pub(crate) chosen: [Option<Choice>; N_POSITIONS],
     used: u16,
     nodes: usize,
     deadline: Instant,
 }
 
 impl Search<'_> {
-    fn new(by_home: &ByHome, deadline: Instant) -> Search<'_> {
+    pub(crate) fn new(by_home: &ByHome, deadline: Instant) -> Search<'_> {
         Search {
             by_home,
+            order: std::array::from_fn(|i| i as u8),
             homes: std::array::from_fn(|p| {
                 (0..16)
                     .filter(|&h| !by_home[p][h].is_empty())
@@ -247,7 +250,7 @@ impl Search<'_> {
 
     /// `Some(true)` with `chosen` complete if a state exists, `Some(false)` if none
     /// does, `None` if time ran out.
-    fn run(&mut self) -> Option<bool> {
+    pub(crate) fn run(&mut self) -> Option<bool> {
         self.nodes += 1;
         if self.nodes.is_multiple_of(64) && Instant::now() > self.deadline {
             return None;
@@ -276,10 +279,11 @@ impl Search<'_> {
             n
         };
         let i = (0..open.len()).min_by_key(|&i| options(i)).expect("open");
-        let (p, mut m) = (open[i], masks[i]);
-        while m != 0 {
-            let h = m.trailing_zeros() as u8;
-            m &= m - 1;
+        let (p, m) = (open[i], masks[i]);
+        for h in self.order {
+            if m >> h & 1 == 0 {
+                continue;
+            }
             for k in 0..self.by_home[p][h as usize].len() {
                 let g = self.by_home[p][h as usize][k];
                 self.choose(p, (g, h));

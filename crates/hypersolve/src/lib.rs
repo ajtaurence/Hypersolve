@@ -14,6 +14,7 @@
 
 pub mod bounds;
 pub mod fast;
+pub mod goal;
 pub mod optimal;
 pub mod scramble;
 mod stop;
