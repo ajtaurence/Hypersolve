@@ -11,6 +11,8 @@ use hypersolve_core::stickers::{Deduction, N_STICKERS, Painting, deduce};
 use hypersolve_core::{Cube, Move, Twist};
 use serde::{Deserialize, Serialize};
 
+use crate::panels::ends::End;
+
 /// What an end's twists are applied to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Base {
@@ -67,6 +69,19 @@ impl Endpoint {
         self.base = base;
         if base == Base::Random {
             self.seed = rand::random();
+        }
+    }
+
+    /// Starts from what `other` does, keeping a painting or seed that isn't replaced.
+    fn copy_start(&mut self, other: &Endpoint) {
+        self.base = other.base;
+        match other.base {
+            Base::Solved => {}
+            Base::Painted => {
+                self.painting = other.painting;
+                self.live_fill = other.live_fill;
+            }
+            Base::Random => self.seed = other.seed,
         }
     }
 
@@ -140,15 +155,13 @@ impl Problem {
         std::mem::swap(&mut self.from, &mut self.to);
     }
 
-    /// The problem of finding shorter twists that do what `end`'s do.
-    pub fn shorten(end: &Endpoint) -> Problem {
-        Problem {
-            from: Endpoint {
-                twists: Vec::new(),
-                ..end.clone()
-            },
-            to: end.clone(),
-        }
+    /// Becomes the problem of finding shorter twists that do what `end`'s do.
+    pub fn shorten(&mut self, end: End) {
+        let e = end.of(self).clone();
+        self.from.copy_start(&e);
+        self.from.twists.clear();
+        self.to.copy_start(&e);
+        self.to.twists = e.twists;
     }
 }
 
@@ -311,11 +324,29 @@ mod tests {
     fn shortening_keeps_the_start() {
         let mut e = end("RU RU UF");
         e.set_base(Base::Random);
-        let p = Problem::shorten(&e);
-        assert_eq!(p.from.start(), e.start());
-        assert_eq!(p.to.state(), e.state());
-        // The distance is that of the twists alone.
-        assert_eq!(p.cube(), Problem::shorten(&end("RU RU UF")).cube());
+        for side in [End::From, End::To] {
+            let mut p = Problem::default();
+            // The other end's painting survives, though it isn't used.
+            p.from.painting[3] = Some(hypersolve_core::Face::O);
+            p.to.painting[3] = Some(hypersolve_core::Face::O);
+            let paintings = (p.from.painting, p.to.painting);
+            let painting = side.of(&p).painting;
+            *side.of_mut(&mut p) = Endpoint {
+                painting,
+                ..e.clone()
+            };
+            p.shorten(side);
+            assert_eq!((p.from.painting, p.to.painting), paintings);
+            assert_eq!(p.from.start(), e.start());
+            assert_eq!(p.to.state(), e.state());
+            // The distance is that of the twists alone.
+            let mut alone = Problem {
+                from: end("RU RU UF"),
+                ..Problem::default()
+            };
+            alone.shorten(End::From);
+            assert_eq!(p.cube(), alone.cube());
+        }
     }
 
     #[test]

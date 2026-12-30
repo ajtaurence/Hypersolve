@@ -57,6 +57,13 @@ pub struct Ends {
 const MIRRORS: [&str; 4] = ["R ↔ L", "U ↔ D", "F ↔ B", "O ↔ I"];
 
 impl Ends {
+    /// An end whose text can't be read as twists, if there is one.
+    pub fn unreadable(&self) -> Option<End> {
+        [End::From, End::To]
+            .into_iter()
+            .find(|&e| self.editors[e as usize].is_unreadable())
+    }
+
     /// Both ends, `shown` being the one in the view.
     pub fn ui(
         &mut self,
@@ -97,6 +104,10 @@ impl Ends {
                 }
             }
         });
+        if action == Some(Action::Swap) {
+            // Text that isn't read yet goes along.
+            self.editors.swap(0, 1);
+        }
         action
     }
 
@@ -128,8 +139,10 @@ impl Ends {
                 ui.menu_button("Edit ⏷", |ui| {
                     action = action.or(edit_menu(ui, end, e));
                 });
+                // It replaces both ends, so neither may be half done.
+                let ready = self.unreadable().is_none() && e.start().is_ok();
                 if ui
-                    .add_enabled(!e.twists.is_empty(), egui::Button::new("Shorten"))
+                    .add_enabled(ready && !e.twists.is_empty(), egui::Button::new("Shorten"))
                     .on_hover_text("Find fewer twists that do the same")
                     .clicked()
                 {

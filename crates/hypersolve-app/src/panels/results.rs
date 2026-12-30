@@ -21,12 +21,13 @@ pub enum Action {
 pub fn ui(
     ui: &mut egui::Ui,
     problem: &Problem,
+    // Why it can't be searched, if it can't.
+    unready: Option<String>,
     limits: &mut Limits,
     search: Option<&Search>,
     picked: Option<&[Move]>,
 ) -> Option<Action> {
     let mut action = None;
-    let cube = problem.cube();
     let status = search.map(Search::status);
     let running = status.as_ref().is_some_and(Status::is_running);
     ui.add_space(6.0);
@@ -46,14 +47,14 @@ pub fn ui(
                 action = Some(Action::Stop);
             }
         } else if ui
-            .add_enabled(cube.is_ok(), button("Find paths"))
+            .add_enabled(unready.is_none(), button("Find paths"))
             .on_hover_text("Ctrl+Enter")
             .clicked()
         {
             action = Some(Action::Find);
         }
     });
-    if let Err(e) = &cube {
+    if let Some(e) = unready {
         ui.colored_label(ui.visuals().warn_fg_color, e);
     }
     ui.add_space(4.0);

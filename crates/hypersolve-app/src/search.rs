@@ -21,8 +21,6 @@ use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::{BuildOptions, TableEvent};
 use serde::{Deserialize, Serialize};
 
-/// Which solvers to use, and how. The answers don't depend on these, only how soon
-/// they come and how much memory they take.
 /// The distance table of the lower bound search.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Distances {
@@ -42,6 +40,8 @@ impl Distances {
     }
 }
 
+/// Which solvers to use, and how. The answers don't depend on these, only how soon
+/// they come and how much memory they take.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SolverSettings {
@@ -625,7 +625,11 @@ mod tests {
         assert_eq!(none.lower, d);
 
         // Shortening a wasteful sequence, one path wanted.
-        let p = Problem::shorten(&end("RU RU UF UB RU RU"));
+        let mut p = Problem {
+            from: end("RU RU UF UB RU RU"),
+            ..Problem::default()
+        };
+        p.shorten(crate::panels::ends::End::From);
         let s = finish(
             &p,
             &on,

@@ -16,6 +16,11 @@ pub struct SequenceEditor {
 }
 
 impl SequenceEditor {
+    /// Whether the text isn't twists, so that `twists` is something older.
+    pub fn is_unreadable(&self) -> bool {
+        self.error.is_some()
+    }
+
     /// Edits `twists` as text; returns whether the box has the keyboard.
     pub fn ui(&mut self, ui: &mut egui::Ui, id: egui::Id, twists: &mut Vec<Twist>) -> bool {
         // Changed elsewhere (the view, undo): show the new twists, unless typing.

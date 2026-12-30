@@ -2,7 +2,7 @@
 //! in the middle, and the search on the right.
 
 use eframe::egui;
-use hypersolve_core::{Move, Twist};
+use hypersolve_core::{Cube, Move, Twist};
 use serde::{Deserialize, Serialize};
 
 use crate::panels::ends::{self, End, Ends};
@@ -13,7 +13,7 @@ use crate::problem::{Base, Problem};
 use crate::render::geometry::{Camera, Projection, Style};
 use crate::render::widget::{Controls, PuzzleView, ViewSettings};
 use crate::search::{self, Limits, Search, SolverSettings};
-use crate::state::Session;
+use crate::state::{Session, count_twists as twists};
 
 /// Settings kept between runs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -48,7 +48,11 @@ pub struct App {
     /// session, to tell which side changed.
     session: Session,
     synced: Vec<Twist>,
+    /// The sessions of the ends that aren't shown, for their undo histories.
+    kept: [Option<Session>; 2],
     search: Option<Search>,
+    /// The path in the session, when one is shown.
+    loaded: Option<Vec<Move>>,
     /// The path chosen from the list; the shortest until one is.
     picked: Option<Vec<Move>>,
     ends: Ends,
@@ -83,7 +87,9 @@ impl App {
             painting: false,
             session: Session::default(),
             synced: Vec::new(),
+            kept: [None, None],
             search: None,
+            loaded: None,
             picked: None,
             ends: Ends::default(),
             timeline: Timeline::default(),
@@ -98,53 +104,91 @@ impl App {
         if app.settings.solver.preload {
             search::preload(&app.settings.solver);
         }
-        app.show(Shown::End(End::From));
+        // Nothing is shown yet, so there is no session to keep.
+        app.load();
         app
     }
 
-    /// Shows an end or the path, with a fresh session.
+    /// Shows an end or the path, with the caret at the end of an end's twists, and at
+    /// the start of a path.
     fn show(&mut self, what: Shown) {
+        self.keep();
         self.shown = what;
+        self.load();
+    }
+
+    /// Puts the shown end's session away, for when it is shown again.
+    fn keep(&mut self) {
+        if let Shown::End(end) = self.shown {
+            self.kept[end as usize] = Some(std::mem::take(&mut self.session));
+        }
+    }
+
+    /// Fills the session with what is shown.
+    fn load(&mut self) {
         self.timeline = Timeline::default();
-        self.session = Session::default();
         self.synced.clear();
-        match what {
+        match self.shown {
             Shown::End(end) => {
                 let e = end.of(&self.problem);
                 // Paint first; twisting needs a finished painting anyway.
                 self.painting = e.base == Base::Painted && e.start().is_err();
+                let kept = self.kept[end as usize].take();
+                let fresh = kept.is_none();
+                self.session = kept.unwrap_or_default();
                 if let Ok(start) = e.start() {
-                    self.session = Session::starting_at(start, e.base.name());
+                    self.session.set_start(start, e.base.name());
+                }
+                if fresh {
                     self.session.set_timeline(&e.twists);
+                } else {
+                    // They may have changed since, which can be undone.
+                    self.session.edit_to(&e.twists);
+                    self.session.jump(e.twists.len());
                 }
                 self.synced.clone_from(&e.twists);
                 self.view.settle(&self.settings.camera);
             }
-            Shown::Path => self.load_path(),
+            Shown::Path => {
+                self.painting = false;
+                self.load_path();
+            }
         }
         self.session.take_animation();
     }
 
-    /// Puts the shown path in the session, at its start.
+    /// Puts the path to show in the session, at its start: From alone until there is
+    /// one.
     fn load_path(&mut self) {
-        if let (Ok(from), Some(path)) = (self.problem.from.state(), self.path()) {
-            self.session = Session::starting_at(from, "From");
+        self.loaded = self.path();
+        let Ok(from) = self.problem.from.state() else {
+            return;
+        };
+        self.session = Session::starting_at(from, "From");
+        if let Some(path) = self.loaded.as_ref().and_then(|m| self.problem.path(m).ok()) {
             self.session.set_history(&path, 0);
-            self.session.take_animation();
+        }
+        self.session.take_animation();
+    }
+
+    /// The path chosen, or the shortest found.
+    fn path(&self) -> Option<Vec<Move>> {
+        match &self.picked {
+            Some(m) => Some(m.clone()),
+            None => self.search.as_ref()?.status().paths.first().cloned(),
         }
     }
 
-    /// The path chosen, or the shortest found, as twists.
-    fn path(&self) -> Option<Vec<Twist>> {
-        let moves = match &self.picked {
-            Some(m) => m.clone(),
-            None => self.search.as_ref()?.status().paths.first()?.clone(),
-        };
-        self.problem.path(&moves).ok()
+    /// What to search, or why the problem isn't ready for that.
+    fn cube(&self) -> Result<Cube, String> {
+        match self.ends.unreadable() {
+            Some(end) => Err(format!("{}: the twists can't be read", end.name())),
+            None => self.problem.cube(),
+        }
     }
 
     fn find(&mut self) {
-        let Ok(cube) = self.problem.cube() else {
+        let Ok(cube) = self.cube() else {
             return;
         };
         let s = &self.settings;
@@ -197,9 +241,13 @@ impl App {
                 self.painting &= e.base == Base::Painted;
             }
             Shown::Path => {
-                // A shorter path arrived.
-                if self.path().is_some_and(|p| p != self.session.timeline()) {
-                    self.load_path();
+                if self.path() != self.loaded {
+                    // A shorter path arrived. It can wait if this one is being played.
+                    if self.session.cursor() > 0 || self.timeline.playing {
+                        self.picked.clone_from(&self.loaded);
+                    } else {
+                        self.load_path();
+                    }
                 }
             }
         }
@@ -250,35 +298,44 @@ impl App {
         ui.horizontal(|ui| {
             match self.shown {
                 Shown::End(end) => {
-                    ui.strong(end.name());
+                    let done = twists(self.session.twists());
+                    let all = twists(self.session.timeline());
+                    let name = end.name();
+                    ui.strong(if self.painting || !self.session.can_step_forward() {
+                        name.to_owned()
+                    } else if done < all {
+                        format!("{name} after {done} of its {all} twists")
+                    } else {
+                        format!("{name} before its last rotation")
+                    });
                     if end.of(&self.problem).base == Base::Painted {
                         ui.separator();
                         ui.selectable_value(&mut self.painting, true, "Paint");
                         ui.add_enabled_ui(self.start_error().is_none(), |ui| {
-                            ui.selectable_value(&mut self.painting, false, "Twist");
+                            let twist = ui.selectable_value(&mut self.painting, false, "Twist");
+                            if twist.changed() {
+                                // Turning the camera to paint isn't a rotation.
+                                self.view.settle(&self.settings.camera);
+                            }
                         });
                     }
                 }
+                Shown::Path if self.loaded.is_none() => {
+                    ui.strong("From");
+                }
                 Shown::Path => {
-                    let n = self
-                        .session
-                        .timeline()
-                        .iter()
-                        .filter(|t| !t.is_rotation())
-                        .count();
+                    let n = twists(self.session.timeline());
                     ui.strong(format!("Path, {n} twist{}", if n == 1 { "" } else { "s" }));
-                    if self.path().is_some() {
-                        if ui.button("Copy").clicked() {
-                            ui.ctx()
-                                .copy_text(crate::state::format_twists(self.session.timeline()));
-                        }
-                        if ui
-                            .button("Continue from here")
-                            .on_hover_text("Make the state shown the new From")
-                            .clicked()
-                        {
-                            self.use_step_as_from();
-                        }
+                    if ui.button("Copy").clicked() {
+                        ui.ctx()
+                            .copy_text(crate::state::format_twists(self.session.timeline()));
+                    }
+                    if ui
+                        .button("Continue from here")
+                        .on_hover_text("Make the state shown the new From")
+                        .clicked()
+                    {
+                        self.use_step_as_from();
                     }
                 }
             }
@@ -381,17 +438,21 @@ impl eframe::App for App {
         match action {
             Some(ends::Action::Show(end)) => self.show(Shown::End(end)),
             Some(ends::Action::Swap) => {
+                self.keep();
                 self.problem.swap();
-                self.show(Shown::End(End::From));
+                self.kept.swap(0, 1);
+                self.shown = Shown::End(End::From);
+                self.load();
             }
             Some(ends::Action::Shorten(end)) => {
-                self.problem = Problem::shorten(end.of(&self.problem));
+                self.problem.shorten(end);
                 self.find();
             }
             Some(ends::Action::Details(end)) => self.details_of = Some(end),
             None => {}
         }
 
+        let cube = self.cube();
         let action = egui::Panel::right("search")
             .resizable(true)
             .default_size(300.0)
@@ -400,6 +461,7 @@ impl eframe::App for App {
                 results::ui(
                     ui,
                     &self.problem,
+                    cube.err(),
                     &mut self.settings.limits,
                     self.search.as_ref(),
                     self.picked.as_deref(),

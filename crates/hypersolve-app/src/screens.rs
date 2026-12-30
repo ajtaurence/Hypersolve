@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use eframe::egui;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use hypersolve_core::notation::parse_sequence;
 
 use crate::app::App;
@@ -45,6 +45,152 @@ fn finish(h: &mut Harness<'_, App>) {
         h.step();
     }
     settle(h);
+}
+
+/// The window without solvers, so nothing is loaded.
+fn plain() -> Harness<'static, App> {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .build_eframe(|cc| App::new(cc));
+    let solver = &mut h.state_mut().settings().solver;
+    (solver.fast, solver.optimal) = (false, false);
+    settle(&mut h);
+    h
+}
+
+/// Types into an end's box in place of what is there.
+fn retype(h: &mut Harness<'_, App>, end: usize, text: &str) {
+    h.get_all_by_role(egui::accesskit::Role::TextInput)
+        .nth(end)
+        .unwrap()
+        .click();
+    settle(h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    settle(h);
+    h.get_all_by_role(egui::accesskit::Role::TextInput)
+        .nth(end)
+        .unwrap()
+        .type_text(text);
+    settle(h);
+}
+
+/// Text that isn't twists must not start a search for the twists before it.
+#[test]
+fn unreadable_twists_are_not_searched() {
+    let mut h = plain();
+    let find = |h: &mut Harness<'_, App>| {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+        settle(h);
+        h.query_by_label("Paths between the two states show up here.")
+            .is_none()
+    };
+    retype(&mut h, 0, "RU IF2");
+    assert_eq!(h.state_mut().problem().from.twists.len(), 2);
+    retype(&mut h, 0, "RU IF2 Q");
+    assert!(h.query_by_label("From: the twists can't be read").is_some());
+    assert!(!find(&mut h));
+    // It goes along when the ends are swapped.
+    h.state_mut().problem().to.twists = parse_sequence("UF").unwrap();
+    settle(&mut h);
+    click(&mut h, "⇄");
+    assert!(h.query_by_label("To: the twists can't be read").is_some());
+    // Shortening either end would replace it.
+    for shorten in h.get_all_by_label("Shorten") {
+        assert!(shorten.accesskit_node().is_disabled());
+    }
+    retype(&mut h, 1, "RU IF2 LB");
+    assert!(find(&mut h));
+}
+
+/// Showing the other end, swapping and shortening keep an end's edits undoable.
+#[test]
+fn edits_can_be_undone_after_looking_elsewhere() {
+    let mut h = plain();
+    let undo = |h: &mut Harness<'_, App>| {
+        h.get_by_label("Undo").click();
+        settle(h);
+    };
+    let show = |h: &mut Harness<'_, App>, end: &str| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, end)
+            .click();
+        settle(h);
+    };
+    let twists = |h: &mut Harness<'_, App>| {
+        let p = h.state_mut().problem();
+        [&p.from, &p.to].map(|e| e.twists.len())
+    };
+    h.state_mut().problem().from.twists = parse_sequence("RU IF2").unwrap();
+    settle(&mut h);
+    h.state_mut().problem().from.twists = parse_sequence("RU IF2 LB").unwrap();
+    settle(&mut h);
+    show(&mut h, "To");
+    show(&mut h, "From");
+    undo(&mut h);
+    assert_eq!(twists(&mut h), [2, 0]);
+
+    // Where the caret is.
+    h.key_press(egui::Key::ArrowLeft);
+    settle(&mut h);
+    assert!(h.query_by_label("From after 1 of its 2 twists").is_some());
+
+    h.get_all_by_label("Shorten").next().unwrap().click();
+    settle(&mut h);
+    assert_eq!(twists(&mut h), [0, 2]);
+    show(&mut h, "From");
+    undo(&mut h);
+    assert_eq!(twists(&mut h), [2, 2]);
+
+    // The histories go along when the ends are swapped.
+    undo(&mut h);
+    assert_eq!(twists(&mut h), [0, 2]);
+    click(&mut h, "⇄");
+    assert_eq!(twists(&mut h), [2, 0]);
+    show(&mut h, "To");
+    h.get_by_label("Redo").click();
+    settle(&mut h);
+    assert_eq!(twists(&mut h), [2, 2]);
+}
+
+/// Orbiting while painting leaves no rotation in the twists.
+#[test]
+fn turning_a_painting_records_nothing() {
+    let mut h = plain();
+    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    h.state_mut().problem().from.painting = solved.map(Some);
+    h.get_all_by_label("Painted").next().unwrap().click();
+    settle(&mut h);
+    click(&mut h, "Paint");
+    h.state_mut().settings().camera.yaw += std::f32::consts::PI;
+    settle(&mut h);
+    click(&mut h, "Twist");
+    assert!(h.state_mut().problem().from.twists.is_empty());
+    // While twisting, it does.
+    h.state_mut().settings().camera.yaw += std::f32::consts::PI;
+    settle(&mut h);
+    assert_eq!(h.state_mut().problem().from.twists.len(), 1);
+}
+
+/// Twists typed while the painting under them isn't finished are kept.
+#[test]
+fn twists_can_change_under_an_unfinished_painting() {
+    let mut h = plain();
+    let uf = parse_sequence("UF").unwrap();
+    h.state_mut().problem().from.twists = parse_sequence("RU").unwrap();
+    settle(&mut h);
+    h.get_all_by_label("Painted").next().unwrap().click();
+    settle(&mut h);
+    h.state_mut().problem().from.twists.clone_from(&uf);
+    settle(&mut h);
+    for end in ["To", "From"] {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, end)
+            .click();
+        settle(&mut h);
+    }
+    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    h.state_mut().problem().from.painting = solved.map(Some);
+    settle(&mut h);
+    click(&mut h, "Twist");
+    assert_eq!(h.state_mut().problem().from.twists, uf);
 }
 
 #[test]

@@ -13,7 +13,7 @@ use std::ops::Range;
 
 use eframe::egui::{self, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 
-use crate::state::{Session, format_twists};
+use crate::state::{Session, count_twists, format_twists};
 
 #[derive(Debug, Default)]
 pub struct Timeline {
@@ -93,7 +93,12 @@ impl Timeline {
         ui.horizontal(|ui| {
             self.transport(ui, session);
             ui.separator();
-            ui.label(format!("{} / {}", session.cursor(), len));
+            ui.label(format!(
+                "{} / {}",
+                count_twists(session.twists()),
+                count_twists(session.timeline())
+            ))
+            .on_hover_text("Not counting whole-puzzle rotations");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.copy_menu(ui, session);
                 if self.editable {

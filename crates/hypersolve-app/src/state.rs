@@ -363,6 +363,11 @@ impl Session {
     }
 }
 
+/// How many of `twists` count as moves, rather than rotating the whole puzzle.
+pub fn count_twists(twists: &[Twist]) -> usize {
+    twists.iter().filter(|t| !t.is_rotation()).count()
+}
+
 /// Twists in the one display notation.
 pub fn format_twists(twists: &[Twist]) -> String {
     Notation::Standard.format_sequence(twists)
