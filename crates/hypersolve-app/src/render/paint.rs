@@ -11,7 +11,9 @@ use hypersolve_core::geometry::{Face, SignedPerm, position_index, position_vecto
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::stickers::{N_STICKERS, Painting, sticker, sticker_side};
 
-use super::geometry::{BLANK, Camera, Projection, Quad, StickerId, Style, pick, project_with};
+use super::geometry::{
+    BLANK, Camera, Projection, Quad, StickerId, Style, pale, pick, project_with,
+};
 use super::gizmo;
 use super::widget::{Controls, shapes};
 
@@ -192,12 +194,6 @@ fn outline(painter: &egui::Painter, q: &Quad, stroke: Stroke) {
             stroke,
         ));
     }
-}
-
-/// A forced (not painted) color: halfway to gray.
-fn pale(c: Color32) -> Color32 {
-    let mix = |x: u8| ((u16::from(x) + 128) / 2) as u8;
-    Color32::from_rgb(mix(c.r()), mix(c.g()), mix(c.b()))
 }
 
 #[cfg(test)]

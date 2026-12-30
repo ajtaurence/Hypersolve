@@ -38,6 +38,14 @@ pub fn sticker_side(i: usize) -> Face {
     Face::from_axis(Axis::ALL[a], position_vector(p)[a] > 0)
 }
 
+/// Where sticker `i` of a solved puzzle is in `state`.
+pub fn place(state: &Oracle, i: usize) -> usize {
+    let g = state.pieces[i / 4];
+    let side = Face::from_vector(g.apply(sticker_side(i).vector())).expect("a cell");
+    let p = position_index(g.apply(position_vector((i / 4) as u8)));
+    sticker(p, side.axis().index())
+}
+
 /// The colors a piece with rotation `g` shows at position `p`, by axis: the color on
 /// axis `a` is the home side that `g` turned to face out along `a`.
 pub(crate) fn piece_colors(g: SignedPerm, p: u8) -> [Face; 4] {
@@ -188,7 +196,7 @@ pub(crate) type ByHome = [[Vec<SignedPerm>; N_POSITIONS]; N_POSITIONS];
 
 /// Whether every open position can get its own piece: a perfect matching between
 /// positions and the pieces each could hold (`masks`), by augmenting paths.
-fn has_matching(masks: &[u16]) -> bool {
+pub(crate) fn has_matching(masks: &[u16]) -> bool {
     fn augment(p: usize, masks: &[u16], seen: &mut u16, owner: &mut [Option<usize>; 16]) -> bool {
         let mut m = masks[p] & !*seen;
         while m != 0 {

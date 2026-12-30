@@ -20,6 +20,17 @@ The puzzle is turned so that the position with the fewest choices is the one the
 don't touch. Each choice there is one way to hold the start (at most 192), and a sequence works
 if every position looks right in one of them (`Backward::matches`, a bit for each).
 
+## From a goal to a goal
+
+The start can be a goal too (`GoalSolver::between`). A sequence is right if some state that
+meets the first ends up meeting the second. Each goal says which pieces each position may
+hold, and how turned, leaving out those that no way of filling the other positions allows: if
+all eight O stickers are painted, no blank can be O. A position looks right after `y` if some piece may
+be both where it came from and here. That says nothing about all positions at once, so it only
+gives bounds, and a sequence that passes is checked by looking for a whole state (`Towards`). There is
+no `Near` table. So a state is used as the start where that does as well: if the start has painted all
+that the goal is about (`Goal::stand_in`), and if just one end is open, from the other.
+
 ## Tables
 
 - **`Bound`**: the fewest moves until three positions look right, for all 192³ triples of

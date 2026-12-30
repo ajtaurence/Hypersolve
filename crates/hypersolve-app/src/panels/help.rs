@@ -20,6 +20,10 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "Choose Painted in To and paint only what you want. Blank stickers can be any color, and the puzzle can end up held any way; the path ends with the rotation that makes it look as painted. The distance is to the nearest state that does.",
             ),
             (
+                "Solve a pattern",
+                "Leave blanks in From, for example to orient pieces without caring which is which. A path starts from one state that looks like From, with the colors you didn't paint shown pale, and the shortest is over all of them. With other colors there, the same twists still bring the stickers you painted to the same places, but the pale ones may end up differently. Both From and To can have blanks: then the painted stickers of the two have to fit on one puzzle when the path is done.",
+            ),
+            (
                 "Distance",
                 "The length of the shortest path. The solver lowers the top of the range and the exhaustive search raises the bottom. When they meet, the path is optimal. For far apart states that can take too long to happen.",
             ),

@@ -6,7 +6,6 @@ use hypersolve_core::Face;
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::stickers::Painting;
 
-use crate::panels::ends::End;
 use crate::problem::deduced;
 use crate::render::geometry::{Camera, Projection, Style};
 use crate::render::paint::{Area, Brush, PaintSettings, PaintView};
@@ -43,7 +42,6 @@ impl PaintPanel {
         ui: &mut egui::Ui,
         painting: &mut Painting,
         live_fill: &mut bool,
-        end: End,
         view: ViewParts<'_>,
     ) {
         self.keys(ui);
@@ -141,14 +139,11 @@ impl PaintPanel {
                 None if left == 0 => {
                     ui.colored_label(Color32::from_rgb(80, 200, 120), "· a complete state");
                 }
-                None if end == End::To && left < painting.len() => {
+                None if left < painting.len() => {
                     ui.label(format!("· {left} blank, which can be any color"));
                 }
-                None if end == End::To => {
-                    ui.label("· Paint what To should look like. The rest can be any color.");
-                }
                 None => {
-                    ui.label(format!("· {left} left"));
+                    ui.label("· Paint what matters. The rest can be any color.");
                 }
             }
             if !deduction.exact {

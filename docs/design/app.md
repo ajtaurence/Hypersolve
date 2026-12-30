@@ -28,12 +28,20 @@ another**, or bound how long the shortest is. So that is the window:
 - **Continue from here** makes a path's current step the new From.
 - **Partial goals** are To painted with blanks, which can be any color
   ([goals.md](goals.md)). Its twists move the painted stickers and the blanks along. Forced
-  colors count as painted. From has to be one state, so there blanks are still to paint.
+  colors count as painted.
+- **Patterns** are From painted with blanks. A path starts from any one state that looks like it,
+  and what wasn't painted is pale while it plays. Whatever the
+  blanks really are, the painted stickers end up in the same places, so From with the last
+  pieces' orientations painted and To solved gives algorithms that orient them. The
+  search goes from To to the pattern, and the path is that backwards.
+- **Both** can have blanks. A path is right if some state that looks like From is brought to one
+  that looks like To. So a sticker painted in both has to agree, and all painted stickers together have to
+  fit a real puzzle.
 - **Tools** on an end's twists (Edit menu): invert, mirror, merge and cancel, copy
   (Standard or MC4D), and Details (order, symmetry class, index and so on).
 
-`Problem::query` is `To⁻¹` then `From` with To normalized (or, for a partial goal, From and
-the goal), so a search's results stay valid however either end is held; `Problem::path`
+`Problem::query` is `To⁻¹` then `From` with To normalized (or a state and a goal, or two
+goals), so a search's results stay valid however either end is held; `Problem::path`
 turns a solution into physical twists of From. A path ends with a whole-puzzle rotation if To needs it to match
 exactly, unless To is solved.
 

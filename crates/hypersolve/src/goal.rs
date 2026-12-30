@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::time::{Duration, Instant};
 
 use hypersolve_core::a4::MUL;
-use hypersolve_core::goal::{BYTES, Backward, Keys};
+use hypersolve_core::goal::{BYTES, Backward, Keys, Towards};
 use hypersolve_core::moves::to_moves;
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::sequence::SequenceFilter;
@@ -292,9 +292,18 @@ impl Near {
     }
 }
 
-/// Finds sequences that take a state to a goal.
+/// Where sequences start.
+#[derive(Debug)]
+enum Start {
+    State(Oracle),
+    /// Any state that meets a goal, and for checking sequences from there.
+    Open(Goal, Box<Towards>),
+}
+
+/// Finds sequences that take a state to a goal, or some state that meets one goal to one
+/// that meets another.
 pub struct GoalSolver {
-    state: Oracle,
+    start: Start,
     goal: Goal,
     back: Backward,
     /// The positions something is wanted at, without the one that moves leave alone.
@@ -417,6 +426,10 @@ impl Worker<'_, '_> {
 
     /// Records the sequence, if it leads to the goal and not before its end.
     fn report(&mut self, y: &Cube) {
+        if matches!(self.solver.start, Start::Open(..)) {
+            // Checking it can take as long as thousands of nodes.
+            self.next_check = 0;
+        }
         let found = self.solver.solutions(y, &self.path);
         if found.is_empty() {
             return;
@@ -447,9 +460,28 @@ impl GoalSolver {
     /// Makes the tables for getting from `cube` to `goal`, or `None` if nothing can look
     /// like the goal at some position.
     pub fn new(cube: &Cube, goal: &Goal, threads: usize) -> Option<GoalSolver> {
-        let threads = threads.max(1);
         let state = Oracle::from_cube(cube);
         let back = goal.backward(&state);
+        GoalSolver::with(Start::State(state), goal, back, threads)
+    }
+
+    /// Makes the tables for getting from any state that meets `from`, as it is held, to `to`.
+    /// A sequence is a solution if it does that for at least one state.
+    pub fn between(from: &Goal, to: &Goal, threads: usize) -> Option<GoalSolver> {
+        if let Some(state) = from.stand_in(to) {
+            let back = to.backward(&state);
+            return GoalSolver::with(Start::State(state), to, back, threads);
+        }
+        GoalSolver::with(
+            Start::Open(from.clone(), Box::new(from.towards(to))),
+            to,
+            to.backward_from(from),
+            threads,
+        )
+    }
+
+    fn with(start: Start, goal: &Goal, back: Backward, threads: usize) -> Option<GoalSolver> {
+        let threads = threads.max(1);
         if back.holds.is_empty() {
             return None;
         }
@@ -470,7 +502,7 @@ impl GoalSolver {
         });
         let near = back.keys().map(|k| Near::new(&back.starts, k, threads));
         Some(GoalSolver {
-            state,
+            start,
             goal: goal.clone(),
             near,
             back,
@@ -523,21 +555,36 @@ impl GoalSolver {
             }
         }
         out.retain(|moves| {
-            let mut state = self.state;
-            for m in moves {
-                // It may look right held another way.
-                if self.goal.is_met(&state) {
-                    return false;
-                }
-                state.twist(m.twist());
+            // Every position may look right by itself, but not all at once.
+            let open = matches!(self.start, Start::Open(..));
+            if open && !self.is_met_after(moves) {
+                return false;
+            }
+            // It may look right earlier held another way.
+            if (0..moves.len()).any(|n| self.is_met_after(&moves[..n])) {
+                return false;
             }
             assert!(
-                self.goal.is_met(&state),
+                open || self.is_met_after(moves),
                 "goal solver produced a wrong solution"
             );
             true
         });
         out
+    }
+
+    /// Whether `moves` get to the goal.
+    fn is_met_after(&self, moves: &[Move]) -> bool {
+        let after = |mut state: Oracle| {
+            for m in moves {
+                state.twist(m.twist());
+            }
+            state
+        };
+        match &self.start {
+            Start::State(state) => self.goal.is_met(&after(*state)),
+            Start::Open(_, towards) => towards.start(&after(Oracle::SOLVED)).is_some(),
+        }
     }
 
     /// Searches for the shortest sequences. The options and the result are those of
@@ -706,11 +753,18 @@ impl GoalSolver {
                     stop: stop.cloned(),
                     ..FastOptions::default()
                 };
-                let Some(end) = self.goal.random_state(&mut rand::rng()) else {
+                let from = match &self.start {
+                    Start::State(state) => Some(*state),
+                    Start::Open(from, _) => from.random_state(&mut rand::rng()),
+                };
+                let Some((from, end)) = from.zip(self.goal.random_state(&mut rand::rng())) else {
                     break;
                 };
-                let rest = end.to_cube().inverse().then(&self.state.to_cube());
+                let rest = end.to_cube().inverse().then(&from.to_cube());
                 if let Some(path) = fast.solve(&rest, &options).solution {
+                    // As `from` is held.
+                    let held = from.pieces[15];
+                    let (path, _) = to_moves(path.iter().map(|m| m.twist().conjugated(held)));
                     best = path.len();
                     on_solution(&path);
                 }
@@ -762,7 +816,8 @@ impl GoalSolver {
                 .collect();
             ends.sort_unstable();
             for (n, (d, i)) in ends.into_iter().enumerate() {
-                if n % 4096 == 4095 && stopped() {
+                let slow = matches!(self.start, Start::Open(..));
+                if (slow || n % 4096 == 4095) && stopped() {
                     return None;
                 }
                 // From the first move so far to the last one.
@@ -1090,6 +1145,76 @@ mod tests {
             assert!(expected.iter().filter(alone).all(|p| got.contains(p)));
         }
         assert!(earlier > 0);
+    }
+
+    /// From a goal to another: the same as going through every sequence, and as what is found
+    /// from each state if one of them is.
+    #[test]
+    fn finds_the_closest_between_goals() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let mut seen = [0; 3];
+        let mut open = 0;
+        for i in 0..24 {
+            let state = Cube::random(&mut rng);
+            let near = scramble(&mut rng, state, i % 3);
+            let keep = rng.random_range(0.2..0.9);
+            let from = if i % 4 == 0 {
+                // All that the second is about, and more.
+                goal(&mut rng, &state, 0, 0.95)
+            } else {
+                goal(&mut rng, &state, i / 3 % 3, keep)
+            };
+            let to = goal(&mut rng, &near, i / 9 % 3, keep);
+            let towards = from.towards(&to);
+            let leads = |path: &[Move]| {
+                let mut moved = Oracle::SOLVED;
+                for m in path {
+                    moved.twist(m.twist());
+                }
+                let found = towards.start(&moved);
+                if let Some((start, r)) = found {
+                    assert!(from.shows(&start));
+                    let mut end = start;
+                    for m in path {
+                        end.twist(m.twist());
+                    }
+                    end.rotate(r);
+                    assert!(to.shows(&end));
+                }
+                found.is_some()
+            };
+            let mut paths = vec![vec![]];
+            let mut d = 0;
+            let expected: Vec<Vec<Move>> = loop {
+                let right: Vec<_> = paths.iter().filter(|p| leads(p)).cloned().collect();
+                if !right.is_empty() {
+                    break right;
+                }
+                d += 1;
+                let longer = paths.iter().flat_map(|p| {
+                    Move::all().map(move |m| p.iter().copied().chain([m]).collect::<Vec<_>>())
+                });
+                paths = longer.collect();
+            };
+            seen[d] += 1;
+            let ends = |paths: &[Vec<Move>]| -> HashSet<Cube> {
+                paths.iter().map(|p| end(&Cube::SOLVED, p)).collect()
+            };
+            let solver = GoalSolver::between(&from, &to, 8).unwrap();
+            open += u32::from(matches!(solver.start, Start::Open(..)));
+            let r = solver.solve(&OptimalOptions {
+                max_solutions: usize::MAX,
+                max_length: Some(d),
+                ..OptimalOptions::default()
+            });
+            assert!(r.finished);
+            assert_eq!(r.lower_bound, d);
+            assert_eq!(ends(&r.solutions), ends(&expected));
+            let time = Some(Duration::from_millis(20));
+            solver.improve(None, 8, None, time, None, &mut |p| assert!(leads(p)));
+        }
+        assert!(seen.iter().all(|&n| n >= 2), "{seen:?}");
+        assert!((8..22).contains(&open), "{open}");
     }
 
     /// Farther away, the search with the table around the start agrees with the one

@@ -1,16 +1,17 @@
 //! How far searches for partial goals reach.
 //!
-//! `cargo run --release -p hypersolve --example bench_goal -- [states] [seconds] [goal]`
+//! `cargo run --release -p hypersolve --example bench_goal -- [states] [seconds] [goal] [open]`
 //!
 //! Runs both searches of the goal solver on random states for a few goals (or those whose
-//! name contains `goal`), each for the time given.
+//! name contains `goal`), each for the time given. With `open`, from any state whose stickers
+//! of the goal's colors, or on its pieces, are where the random state has them.
 
 use std::time::{Duration, Instant};
 
 use hypersolve::goal::GoalSolver;
 use hypersolve::{BuildOptions, FastSolver, FastTables, OptimalOptions, TableStore};
 use hypersolve_core::oracle::Oracle;
-use hypersolve_core::stickers::sticker_side;
+use hypersolve_core::stickers::{place, sticker_side};
 use hypersolve_core::{Cube, Face, Goal};
 use rand::SeedableRng;
 
@@ -19,6 +20,7 @@ fn main() {
     let states: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(2);
     let secs: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1.0);
     let only = args.get(3).cloned().unwrap_or_default();
+    let open = args.get(4).is_some_and(|s| s == "open");
     let limit = Duration::from_secs_f64(secs);
     let solved = Oracle::SOLVED.stickers();
     let colors = |faces: &[Face]| {
@@ -51,7 +53,25 @@ fn main() {
         for _ in 0..states {
             let c = Cube::random(&mut rng);
             let start = Instant::now();
-            let solver = GoalSolver::new(&c, goal, threads).expect("possible");
+            let solver = if open {
+                let state = Oracle::from_cube(&c);
+                let shown = state.stickers();
+                let mut painting = [None; 64];
+                for (i, color) in solved.iter().enumerate() {
+                    let about = if name.ends_with("pieces") {
+                        let n: usize = name.trim()[..2].trim().parse().expect("a number");
+                        15 - i / 4 < n
+                    } else {
+                        name.contains(color.symbol())
+                    };
+                    let at = place(&state, i);
+                    painting[at] = about.then_some(shown[at]);
+                }
+                GoalSolver::between(&Goal::painted(&painting), goal, threads)
+            } else {
+                GoalSolver::new(&c, goal, threads)
+            }
+            .expect("possible");
             let setup = start.elapsed();
             let start = Instant::now();
             let mut quick = String::new();

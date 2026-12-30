@@ -1,5 +1,7 @@
 //! The paths found, grouped by length and written out in full.
 
+use std::collections::HashMap;
+
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{self, Color32, FontId, Rect, Role, Sense, TextStyle, WidgetInfo, vec2};
 use hypersolve_core::Move;
@@ -15,6 +17,7 @@ const MARGIN: egui::Vec2 = vec2(6.0, 3.0);
 #[derive(Debug, Default)]
 pub struct PathList {
     problem: Problem,
+    written: Written,
     paths: Vec<Vec<Move>>,
     lines: Vec<Line>,
     /// What the heights were measured for.
@@ -70,8 +73,11 @@ impl Line {
     }
 }
 
+/// The twists and last rotation of paths written out already.
+type Written = HashMap<Vec<Move>, (String, String)>;
+
 /// `paths` (shortest first) under a heading for each length.
-fn lines(problem: &Problem, paths: &[Vec<Move>]) -> Vec<Line> {
+fn lines(problem: &Problem, paths: &[Vec<Move>], written: &mut Written) -> Vec<Line> {
     let mut lines = Vec::new();
     let mut index = 0;
     for group in paths.chunk_by(|a, b| a.len() == b.len()) {
@@ -82,7 +88,7 @@ fn lines(problem: &Problem, paths: &[Vec<Move>]) -> Vec<Line> {
         }
         lines.push(Line::Heading(heading));
         for m in group {
-            let (twists, rotation) = match problem.path(m) {
+            let write = || match problem.path(m) {
                 Ok(path) => {
                     let end = path.iter().rposition(|t| !t.is_rotation());
                     let (twists, rotation) = path.split_at(end.map_or(0, |i| i + 1));
@@ -90,6 +96,7 @@ fn lines(problem: &Problem, paths: &[Vec<Move>]) -> Vec<Line> {
                 }
                 Err(e) => (e, String::new()),
             };
+            let (twists, rotation) = written.entry(m.clone()).or_insert_with(write).clone();
             let nothing = twists.is_empty() && rotation.is_empty();
             lines.push(Line::Path {
                 index,
@@ -116,9 +123,12 @@ impl PathList {
         shown: Option<&[Move]>,
     ) -> Option<Vec<Move>> {
         if self.paths != paths || self.problem != *problem {
-            self.problem = problem.clone();
+            if self.problem != *problem {
+                self.problem = problem.clone();
+                self.written.clear();
+            }
             self.paths = paths.to_vec();
-            self.lines = lines(problem, paths);
+            self.lines = lines(problem, paths, &mut self.written);
             self.measured = None;
         }
         if paths.len() > 1 {
@@ -255,7 +265,7 @@ mod tests {
             .map(|p: Vec<u8>| p.into_iter().map(|i| Move::new(i).unwrap()).collect())
             .into();
         let list = PathList {
-            lines: lines(&problem, &paths),
+            lines: lines(&problem, &paths, &mut Written::new()),
             ..PathList::default()
         };
         let headings = list.lines.iter().filter_map(|l| match l {
@@ -271,7 +281,7 @@ mod tests {
             assert_eq!(text, format_twists(&problem.path(m).unwrap()));
         }
         assert_eq!(list.text().lines().count(), 3);
-        let lines = lines(&Problem::default(), &[Vec::new()]);
+        let lines = lines(&Problem::default(), &[Vec::new()], &mut Written::new());
         let texts: Vec<String> = lines.iter().map(Line::text).collect();
         assert_eq!(texts, ["0 twists", "Nothing to do"]);
     }

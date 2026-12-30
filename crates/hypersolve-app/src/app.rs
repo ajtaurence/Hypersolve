@@ -2,7 +2,6 @@
 //! in the middle, and the search on the right.
 
 use eframe::egui;
-use hypersolve_core::stickers::Painting;
 use hypersolve_core::{Move, Twist};
 use serde::{Deserialize, Serialize};
 
@@ -11,8 +10,8 @@ use crate::panels::facts::Details;
 use crate::panels::paint::{PaintPanel, ViewParts};
 use crate::panels::paths::PathList;
 use crate::panels::{results, settings, timeline::Timeline};
-use crate::problem::{Base, Problem, Query};
-use crate::render::geometry::{Camera, Projection, Style};
+use crate::problem::{Base, Problem, Query, after};
+use crate::render::geometry::{Camera, Look, Projection, Style};
 use crate::render::widget::{Controls, PuzzleView, ViewSettings};
 use crate::search::{self, Limits, Search, SolverSettings};
 use crate::state::{Session, count_twists as twists};
@@ -57,6 +56,8 @@ pub struct App {
     loaded: Option<Vec<Move>>,
     /// The problem it was written out for, since the same moves can need another rotation.
     loaded_for: Problem,
+    /// Its colors, if From is open.
+    look: Option<Look>,
     /// The path chosen from the list; the shortest until one is.
     picked: Option<Vec<Move>>,
     ends: Ends,
@@ -96,6 +97,7 @@ impl App {
             search: None,
             loaded: None,
             loaded_for: Problem::default(),
+            look: None,
             picked: None,
             ends: Ends::default(),
             timeline: Timeline::default(),
@@ -169,11 +171,16 @@ impl App {
     fn load_path(&mut self) {
         self.loaded = self.path();
         self.loaded_for = self.problem.clone();
-        let Ok(from) = self.problem.from.state() else {
+        let from = &self.problem.from;
+        let Ok(start) = from.shown_start() else {
             return;
         };
-        self.session = Session::starting_at(from, "From");
-        if let Some(path) = self.loaded.as_ref().and_then(|m| self.problem.path(m).ok()) {
+        self.look = from.open_start().map(Look::painted);
+        self.session = Session::starting_at(after(start, &from.twists), "From");
+        let route = self.loaded.as_ref().map(|m| self.problem.route(m));
+        if let Some(Ok((start, path))) = route {
+            self.look = self.problem.filled_in(&start);
+            self.session.set_start(start, "From");
             self.session.set_history(&path, 0);
         }
         self.session.take_animation();
@@ -220,12 +227,19 @@ impl App {
         }
     }
 
-    /// The colors to show in place of a solved puzzle's, if the shown end is open.
-    fn colors(&self) -> Option<Painting> {
+    /// The colors to show in place of a solved puzzle's, if an open end is shown or the path
+    /// starts from one.
+    fn look(&self) -> Option<Look> {
         match self.shown {
-            Shown::End(end) => end.of(&self.problem).open_start(),
-            Shown::Path => None,
+            Shown::End(end) => end.of(&self.problem).open_start().map(Look::painted),
+            Shown::Path => self.look.clone(),
         }
+    }
+
+    /// Whether what is shown is a solved puzzle, rather than one with blanks.
+    fn is_solved(&self) -> bool {
+        let blank = self.look().is_some_and(|l| l.painting.contains(&None));
+        !self.painting && !blank && self.session.is_solved()
     }
 
     /// Brings the session in line with the problem and search, which may have changed
@@ -365,7 +379,7 @@ impl App {
                     }
                 }
             }
-            if !self.painting && self.colors().is_none() && self.session.is_solved() {
+            if self.is_solved() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Solved");
                 });
@@ -521,7 +535,7 @@ impl eframe::App for App {
                 .resizable(false)
                 .show(ui, |ui| self.timeline.ui(ui, &mut self.session));
         }
-        let colors = self.colors();
+        let look = self.look();
         egui::CentralPanel::default().show(ui, |ui| {
             self.caption(ui);
             let s = &mut self.settings;
@@ -531,7 +545,6 @@ impl eframe::App for App {
                     ui,
                     &mut e.painting,
                     &mut e.live_fill,
-                    end,
                     ViewParts {
                         camera: &mut s.camera,
                         projection: &s.projection,
@@ -547,7 +560,7 @@ impl eframe::App for App {
                 style: &s.style,
                 controls: &s.controls,
                 editable,
-                colors: colors.as_ref(),
+                look: look.as_ref(),
             };
             self.view.ui(ui, &mut self.session, view);
         });

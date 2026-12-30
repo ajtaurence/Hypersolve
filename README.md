@@ -52,6 +52,7 @@ Set **From** to the state you have and **To** to the state you want, then press
 | Solve a scramble | Type or paste it into From |
 | Solve a puzzle in your hands | Choose Painted in From and copy its stickers |
 | Solve only some pieces or colors | Choose Painted in To and paint what you want; blank stickers can be any color |
+| Find an algorithm for a pattern | Choose Painted in From and leave blank what doesn't matter |
 | Shorten a sequence | Type it into From and press Shorten |
 | Get from one state to another | Set both From and To |
 | Make a random-state scramble | Choose Random in To, with no twists after it, and find paths from solved |

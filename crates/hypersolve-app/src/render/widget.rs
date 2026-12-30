@@ -29,12 +29,11 @@ use eframe::egui::{self, Color32, CursorIcon, PointerButton, Pos2, Sense, Shape,
 use hypersolve_core::geometry::Vec4;
 use hypersolve_core::moves::rotation_twists;
 use hypersolve_core::oracle::Oracle;
-use hypersolve_core::stickers::Painting;
 use hypersolve_core::{Face, Layer, SignedPerm, Twist};
 use serde::{Deserialize, Serialize};
 
 use super::geometry::{
-    Camera, Motion, Projection, Projector, Quad, Style, pick, project, sticker_cell,
+    Camera, Look, Motion, Projection, Projector, Quad, Style, pick, project, sticker_cell,
 };
 use super::gizmo::{self, Element};
 use crate::state::Session;
@@ -144,7 +143,7 @@ pub struct ViewSettings<'a> {
     /// Whether clicks twist the puzzle; otherwise it is only shown, with no gizmo.
     pub editable: bool,
     /// The colors to start from in place of a solved puzzle's.
-    pub colors: Option<&'a Painting>,
+    pub look: Option<&'a Look>,
 }
 
 /// What the pointer is over.
@@ -342,7 +341,7 @@ impl PuzzleView {
             style,
             controls,
             editable,
-            colors,
+            look,
         } = view;
         self.sync(session);
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -425,7 +424,7 @@ impl PuzzleView {
         if motion.is_some() {
             ui.ctx().request_repaint();
         }
-        self.quads = project(&drawn, motion, camera, projection, style, rect, colors);
+        self.quads = project(&drawn, motion, camera, projection, style, rect, look);
         let painter = ui.painter_at(rect);
         painter.extend(shapes(&self.quads, style));
 

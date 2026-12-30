@@ -65,10 +65,17 @@ pub fn ui(
         Ok(query) if query.is_met() => {
             ui.colored_label(
                 GOOD,
-                match query.goal {
-                    Some(_) => "From already looks like To",
-                    None => "From and To are the same state",
+                if query.is_open() {
+                    "From and To already match"
+                } else {
+                    "From and To are the same state"
                 },
+            );
+        }
+        Ok(_) if problem.from.open_start().is_some() => {
+            ui.weak(
+                "Each path shows one way to fill in From's blanks, pale. Whatever they really \
+                 are, its twists bring the painted stickers to the same places.",
             );
         }
         Ok(_) => {}

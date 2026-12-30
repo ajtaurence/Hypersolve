@@ -351,9 +351,15 @@ struct Task {
 impl Task {
     /// The solver for the goal, if there is one.
     fn goal_solver(&self) -> Option<&GoalSolver> {
-        let goal = self.query.goal.as_ref()?;
+        if !self.query.is_open() {
+            return None;
+        }
         Some(self.tables.get_or_init(|| {
-            let solver = GoalSolver::new(&self.query.cube, goal, cpus());
+            let solver = match &self.query {
+                Query::Solve(_) => unreachable!("it has no goal"),
+                Query::Reach(cube, goal) => GoalSolver::new(cube, goal, cpus()),
+                Query::Between(from, to) => GoalSolver::between(from, to, cpus()),
+            };
             solver.expect("a painting without errors fits some state")
         }))
     }
@@ -374,7 +380,18 @@ fn run_fast(task: &Task, settings: &SolverSettings, limits: &Limits, shared: &Sh
             shared.update(|s| s.add(m));
             settle(shared, limits);
         };
-        if let Some(goal) = goal_solver {
+        if let Query::Solve(cube) = &task.query {
+            let options = FastOptions {
+                threads,
+                images: None,
+                time_limit: time_limit(limits),
+                max_length: limits.length,
+                stop: Some(shared.fast.clone()),
+                ..FastOptions::default()
+            };
+            let r = solver.solve_with(cube, &options, &mut found);
+            shared.update(|s| s.exhausted = r.exhausted);
+        } else if let Some(goal) = goal_solver {
             let (time, stop) = (time_limit(limits), Some(&shared.fast));
             let done = goal.improve(
                 Some(&solver),
@@ -385,17 +402,6 @@ fn run_fast(task: &Task, settings: &SolverSettings, limits: &Limits, shared: &Sh
                 &mut found,
             );
             shared.update(|s| s.exhausted = done);
-        } else {
-            let options = FastOptions {
-                threads,
-                images: None,
-                time_limit: time_limit(limits),
-                max_length: limits.length,
-                stop: Some(shared.fast.clone()),
-                ..FastOptions::default()
-            };
-            let r = solver.solve_with(&task.query.cube, &options, &mut found);
-            shared.update(|s| s.exhausted = r.exhausted);
         }
     }
     shared.update(|s| {
@@ -410,7 +416,10 @@ fn run_optimal(task: &Task, settings: &SolverSettings, limits: &Limits, shared: 
         std::thread::sleep(Duration::from_millis(5));
     }
     // A goal has tables of its own.
-    let solver = task.query.goal.is_none().then(|| optimal_solver(settings));
+    let solver = match &task.query {
+        Query::Solve(cube) => Some((optimal_solver(settings), cube)),
+        _ => None,
+    };
     let goal_solver = (!shared.optimal.is_stopped())
         .then(|| task.goal_solver())
         .flatten();
@@ -441,8 +450,8 @@ fn run_optimal(task: &Task, settings: &SolverSettings, limits: &Limits, shared: 
         };
         let r = match (goal_solver, solver) {
             (Some(goal), _) => goal.solve_with_progress(&options, &mut found, &mut depth),
-            (None, Some(solver)) => {
-                solver.solve_with_progress(&task.query.cube, &options, &mut found, &mut depth)
+            (None, Some((solver, cube))) => {
+                solver.solve_with_progress(cube, &options, &mut found, &mut depth)
             }
             (None, None) => unreachable!("a goal has its solver"),
         };
@@ -767,7 +776,29 @@ mod tests {
             let end = after(p.from.state().unwrap(), &path).stickers().map(Some);
             assert_eq!(end[..16], p.to.painting[..16]);
         }
-        p.to = Endpoint::default();
+        // Between two paintings, the four pieces moved to other places.
+        let moved = after(
+            hypersolve_core::oracle::Oracle::SOLVED,
+            &parse_sequence("RU LF2 OB").unwrap(),
+        );
+        p.from = p.to.clone();
+        p.from.painting = moved.stickers().map(Some);
+        p.from.painting[..24].fill(None);
+        let s = finish(&p, &on, &limits);
+        assert!(s.is_exact() && s.upper().unwrap() <= 3, "{s:?}");
+        for m in &s.paths {
+            let (start, path) = p.route(m).unwrap();
+            let end = after(start, &path).stickers().map(Some);
+            assert_eq!(start.stickers().map(Some)[24..], p.from.painting[24..]);
+            assert_eq!(end[..16], p.to.painting[..16]);
+        }
+        p = Problem {
+            from: Endpoint {
+                base: Base::Random,
+                ..Endpoint::default()
+            },
+            ..Problem::default()
+        };
 
         // Changing tables replaces them; unloading frees them.
         let large = loaded_bytes().1;

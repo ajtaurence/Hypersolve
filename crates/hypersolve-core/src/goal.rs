@@ -3,16 +3,19 @@
 //! A [`Goal`] says which colors each sticker may be, such as a painting with blanks: a
 //! state meets it if, turned as a whole in some way, every sticker is one of its colors.
 
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use rand::seq::SliceRandom;
 
+use crate::a4::MUL;
 use crate::geometry::{
     Face, N_POSITIONS, SignedPerm, position_frame, position_index, position_vector,
 };
+use crate::moves::rotation_twists;
 use crate::oracle::{Oracle, orientation, orientation_rotation};
 use crate::stickers::{
-    ByHome, N_STICKERS, Painting, Search, home, piece_colors, sticker, sticker_side,
+    ByHome, N_STICKERS, Painting, Search, has_matching, home, piece_colors, sticker, sticker_side,
 };
 use crate::{A4, Cube};
 
@@ -23,6 +26,49 @@ const FIXED: u8 = 15;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Goal {
     colors: [Colors; N_STICKERS],
+}
+
+/// What may be where in the states that meet a goal, and those that meet another.
+#[derive(Clone, Debug)]
+pub struct Towards {
+    from: [Pieces; N_POSITIONS],
+    to: [Pieces; N_POSITIONS],
+}
+
+impl Towards {
+    /// A state that meets the first goal as it is held, and that twists doing `moved` to a solved
+    /// puzzle, then the rotation returned, bring to one that meets the second as it is held. Of the
+    /// rotations that do, it is one that takes the fewest twists. `None` if there is no such
+    /// state.
+    pub fn start(&self, moved: &Oracle) -> Option<(Oracle, SignedPerm)> {
+        /// Every rotation, those of the fewest twists first, and what it does to each
+        /// position.
+        static ROTATIONS: LazyLock<Vec<(SignedPerm, [u8; N_POSITIONS])>> = LazyLock::new(|| {
+            let mut all = SignedPerm::rotations().to_vec();
+            all.sort_by_key(|&r| rotation_twists(r).len());
+            all.iter().map(|&r| (r, bytes_of(&rotated(r)))).collect()
+        });
+        let moved_bytes = bytes_of(moved);
+        ROTATIONS.iter().find_map(|&(r, turn)| {
+            // Which piece of the start is brought to each position, and how it is turned.
+            let whole = turn.map(|b| after(moved_bytes[usize::from(b & 15)], b));
+            let mut both = [NONE; N_POSITIONS];
+            for (p, both) in both.iter_mut().enumerate() {
+                *both = and(&brought(&self.from, whole[p]), &self.to[p]);
+                if *both == NONE {
+                    return None;
+                }
+            }
+            let end = some_state(&both)?;
+            let mut start = end;
+            for (h, g) in start.pieces.iter_mut().enumerate() {
+                let at = whole[usize::from(end.position_of(h as u8))] & 15;
+                let way = r.compose(moved.pieces[usize::from(at)]);
+                *g = way.inverse().compose(*g);
+            }
+            Some((start, r))
+        })
+    }
 }
 
 /// A set of colors: bit `i` for [`Face`] number `i`.
@@ -46,7 +92,7 @@ pub struct Backward {
     /// The ways to hold the puzzle, as rotations from how it was.
     pub holds: Vec<SignedPerm>,
     /// What is where in each of them. (Not normalized states: the reference piece may be
-    /// anywhere.)
+    /// anywhere.) Empty if it isn't one state.
     pub starts: Vec<Cube>,
     matches: Vec<[HoldSet; BYTES]>,
     keys: Option<Keys>,
@@ -153,14 +199,9 @@ impl Goal {
     /// A state that looks right, filling in at random what is open. `None` if there is none,
     /// or in contrived cases if none was found in time.
     pub fn random_state<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> Option<Oracle> {
-        let mut by_home: ByHome = Default::default();
-        for (p, by_home) in by_home.iter_mut().enumerate() {
-            for (g, h) in self.choices(p as u8) {
-                by_home[h as usize].push(g);
-            }
-            for rotations in by_home {
-                rotations.shuffle(rng);
-            }
+        let mut by_home = self.by_home();
+        for rotations in by_home.iter_mut().flatten() {
+            rotations.shuffle(rng);
         }
         let mut search = Search::new(&by_home, Instant::now() + Duration::from_millis(40));
         search.order.shuffle(rng);
@@ -172,6 +213,60 @@ impl Goal {
             state.pieces[*h as usize] = *g;
         }
         Some(state)
+    }
+
+    fn by_home(&self) -> ByHome {
+        let mut by_home: ByHome = Default::default();
+        for (p, by_home) in by_home.iter_mut().enumerate() {
+            for (g, h) in self.choices(p as u8) {
+                by_home[h as usize].push(g);
+            }
+        }
+        by_home
+    }
+
+    /// A state that meets this goal, if every other one is as good for getting to `to`, since
+    /// all that `to` is about is painted.
+    pub fn stand_in(&self, to: &Goal) -> Option<Oracle> {
+        let keys = to.keys()?;
+        let pieces = self.pieces();
+        let alike = pieces.iter().zip(&keys.state).all(|(pieces, keys)| {
+            let mut wiped = (0..BYTES as u8)
+                .filter(|b| pieces[usize::from(b & 15)] >> (b >> 4) & 1 == 1)
+                .map(|b| keys[usize::from(b)]);
+            wiped.next().is_some_and(|k| wiped.all(|other| other == k))
+        });
+        alike.then(|| some_state(&pieces)).flatten()
+    }
+
+    /// For checking sequences from states that meet this goal to `to`.
+    pub fn towards(&self, to: &Goal) -> Towards {
+        Towards {
+            from: self.pieces(),
+            to: to.pieces(),
+        }
+    }
+
+    /// The pieces each position may hold in some state that looks right, or at least with
+    /// pieces that go to different positions everywhere.
+    fn pieces(&self) -> [Pieces; N_POSITIONS] {
+        let mut pieces = [NONE; N_POSITIONS];
+        for (p, pieces) in pieces.iter_mut().enumerate() {
+            for (g, h) in self.choices(p as u8) {
+                pieces[usize::from(h)] |= 1 << (byte(g, h, p as u8) >> 4);
+            }
+        }
+        let homes = homes(&pieces);
+        for (p, pieces) in pieces.iter_mut().enumerate() {
+            for (h, orientations) in pieces.iter_mut().enumerate() {
+                let mut homes = homes;
+                homes[p] &= 1 << h;
+                if !has_matching(&homes) {
+                    *orientations = 0;
+                }
+            }
+        }
+        pieces
     }
 
     /// The pieces position `p` may hold, as their rotations and homes.
@@ -206,10 +301,45 @@ impl Goal {
         let anchor = (0..N_POSITIONS as u8)
             .min_by_key(|&p| self.choices(p).len())
             .expect("positions");
-        *SignedPerm::rotations()
-            .iter()
-            .find(|r| position_index(r.apply(position_vector(anchor))) == FIXED)
-            .expect("rotations reach every position")
+        turn_to_fixed(anchor)
+    }
+
+    /// The goal as seen from any state that meets `from`. That a position looks right then
+    /// means that a piece could be there that does for both, whatever the other positions
+    /// hold, so sequences found this way need checking ([`Goal::towards`]).
+    pub fn backward_from(&self, from: &Goal) -> Backward {
+        let turns = SignedPerm::rotations();
+        let turn_bytes: Vec<_> = turns.iter().map(|&r| bytes_of(&rotated(r))).collect();
+        // The ways to hold `from` in which position `p` looks right.
+        let holds = |from: &[Pieces; N_POSITIONS], to: &[Pieces; N_POSITIONS], p: usize| {
+            let fits = |&i: &usize| and(&brought(from, turn_bytes[i][p]), &to[p]) != NONE;
+            (0..turns.len()).filter(fits).collect::<Vec<_>>()
+        };
+        let (a, b) = (from.pieces(), self.pieces());
+        let anchor = (0..N_POSITIONS)
+            .min_by_key(|&p| holds(&a, &b, p).len())
+            .expect("positions");
+        let turn = turn_to_fixed(anchor as u8);
+        let (from, to) = (from.turned(turn).pieces(), self.turned(turn).pieces());
+        let holds = holds(&from, &to, usize::from(FIXED));
+        let mut matches = vec![[[0; 3]; BYTES]; N_POSITIONS];
+        for (i, &hold) in holds.iter().enumerate() {
+            let held: [Pieces; N_POSITIONS] =
+                std::array::from_fn(|p| brought(&from, turn_bytes[hold][p]));
+            for (matches, to) in matches.iter_mut().zip(&to) {
+                for (b, matches) in matches.iter_mut().enumerate() {
+                    if and(&brought(&held, b as u8), to) != NONE {
+                        matches[i / 64] |= 1 << (i % 64);
+                    }
+                }
+            }
+        }
+        Backward {
+            holds: holds.iter().map(|&i| turns[i].compose(turn)).collect(),
+            starts: Vec::new(),
+            matches,
+            keys: None,
+        }
     }
 
     /// The goal as seen from `state`.
@@ -230,12 +360,7 @@ impl Goal {
             let hold = g.compose(state.pieces[h as usize].inverse());
             let mut held = state;
             held.rotate(hold);
-            let mut at = [0; N_POSITIONS];
-            for h in 0..N_POSITIONS as u8 {
-                let p = held.position_of(h);
-                at[p as usize] = byte(held.pieces[h as usize], h, p);
-            }
-            let at = Cube::from_bytes_unchecked(at);
+            let at = Cube::from_bytes_unchecked(bytes_of(&held));
             for (p, matches) in matches.iter_mut().enumerate() {
                 for (b, matches) in matches.iter_mut().enumerate() {
                     // Only position `p` of the result is looked at.
@@ -354,6 +479,129 @@ impl Goal {
     }
 }
 
+/// Pieces that may be at a position: by home, a bit for each orientation.
+type Pieces = [u16; N_POSITIONS];
+
+const NONE: Pieces = [0; N_POSITIONS];
+
+fn and(a: &Pieces, b: &Pieces) -> Pieces {
+    std::array::from_fn(|h| a[h] & b[h])
+}
+
+/// The homes of the pieces that may be at each position.
+fn homes(pieces: &[Pieces; N_POSITIONS]) -> [u16; N_POSITIONS] {
+    let mask = |p: &Pieces| (0..N_POSITIONS).fold(0, |m, h| m | u16::from(p[h] != 0) << h);
+    pieces.each_ref().map(mask)
+}
+
+/// The byte of a piece that has byte `b` where it is, once it is moved as byte `way` says.
+fn after(b: u8, way: u8) -> u8 {
+    b & 15 | MUL[usize::from(way >> 4)][usize::from(b >> 4)] << 4
+}
+
+/// The pieces that may be where a move brings what is at another position, as byte `way`
+/// says.
+fn brought(from: &[Pieces; N_POSITIONS], way: u8) -> Pieces {
+    /// Sets of orientations, each turned by an orientation.
+    static TURNED: LazyLock<Vec<[u16; 1 << 12]>> = LazyLock::new(|| {
+        let turned = |by: u8, set: usize| {
+            (0..12u8)
+                .filter(|o| set >> o & 1 == 1)
+                .fold(0, |s, o| s | 1 << (after(o << 4, by << 4) >> 4))
+        };
+        (0..12)
+            .map(|by| std::array::from_fn(|set| turned(by, set)))
+            .collect()
+    });
+    let turned = &TURNED[usize::from(way >> 4)];
+    from[usize::from(way & 15)].map(|set| turned[usize::from(set)])
+}
+
+/// A state with one of `pieces` at each position, if there is one.
+fn some_state(pieces: &[Pieces; N_POSITIONS]) -> Option<Oracle> {
+    /// The orientations with each image in C3.
+    const CLASSES: [u16; 3] = {
+        let mut classes = [0; 3];
+        let mut o = 0;
+        while let Some(a) = A4::new(o) {
+            classes[a.c3() as usize] |= 1 << o;
+            o += 1;
+        }
+        classes
+    };
+    /// Fills in the positions from `p` on, if that can be done. All that matters about those
+    /// before is which pieces they took, whether that is an odd permutation so far, and the
+    /// sum of their orientations in C3. `failed` has a bit for each of the last two, by the
+    /// pieces taken, so nothing is tried twice.
+    fn fill(
+        pieces: &[Pieces; N_POSITIONS],
+        (p, used, odd, turned): (usize, u16, bool, usize),
+        failed: &mut [u8],
+        bytes: &mut [u8; N_POSITIONS],
+    ) -> bool {
+        if p == N_POSITIONS {
+            return !odd && turned == 0;
+        }
+        let bit = 1 << (3 * usize::from(odd) + turned);
+        if failed[usize::from(used)] & bit != 0 {
+            return false;
+        }
+        for h in (0..N_POSITIONS).filter(|h| used >> h & 1 == 0) {
+            let odd = odd ^ ((used >> h).count_ones() % 2 == 1);
+            for (c, class) in CLASSES.iter().enumerate() {
+                let o = pieces[p][h] & class;
+                if o != 0 {
+                    bytes[p] = h as u8 | (o.trailing_zeros() as u8) << 4;
+                    let next = (p + 1, used | 1 << h, odd, (turned + c) % 3);
+                    if fill(pieces, next, failed, bytes) {
+                        return true;
+                    }
+                }
+            }
+        }
+        failed[usize::from(used)] |= bit;
+        false
+    }
+    // Most impossible ones are told by this alone.
+    if !has_matching(&homes(pieces)) {
+        return None;
+    }
+    let mut bytes = [0; N_POSITIONS];
+    if !fill(pieces, (0, 0, false, 0), &mut [0; 1 << 16], &mut bytes) {
+        return None;
+    }
+    let mut state = Oracle::SOLVED;
+    for (p, b) in bytes.into_iter().enumerate() {
+        state.pieces[usize::from(b & 15)] = rotation(b, p as u8);
+    }
+    Some(state)
+}
+
+/// What is at each position, as bytes of a [`Cube`] (not normalized).
+fn bytes_of(state: &Oracle) -> [u8; N_POSITIONS] {
+    let mut at = [0; N_POSITIONS];
+    for h in 0..N_POSITIONS as u8 {
+        let p = state.position_of(h);
+        at[usize::from(p)] = byte(state.pieces[usize::from(h)], h, p);
+    }
+    at
+}
+
+/// The solved puzzle, turned as a whole.
+fn rotated(r: SignedPerm) -> Oracle {
+    let mut state = Oracle::SOLVED;
+    state.rotate(r);
+    state
+}
+
+/// A rotation that brings position `p` to the fixed one.
+fn turn_to_fixed(p: u8) -> SignedPerm {
+    let mut rotations = SignedPerm::rotations().iter();
+    *rotations
+        .find(|r| position_index(r.apply(position_vector(p))) == FIXED)
+        .expect("rotations reach every position")
+}
+
 /// The byte of a [`Cube`] for the piece with home `h` and rotation `g` at position `p`.
 fn byte(g: SignedPerm, h: u8, p: u8) -> u8 {
     h | orientation(g, h, p).index() << 4
@@ -413,6 +661,71 @@ mod tests {
     use super::*;
     use crate::Move;
     use rand::{Rng, SeedableRng};
+
+    /// Turning the whole puzzle keeps what twists can't change, which [`some_state`] goes by.
+    #[test]
+    fn rotations_are_even() {
+        for &r in SignedPerm::rotations() {
+            let bytes = bytes_of(&rotated(r));
+            let turned: u32 = bytes
+                .iter()
+                .map(|b| u32::from(A4::new(b >> 4).unwrap().c3()))
+                .sum();
+            assert!(turned.is_multiple_of(3));
+            let larger = |p: usize| {
+                bytes[..p]
+                    .iter()
+                    .filter(|&b| b & 15 > bytes[p] & 15)
+                    .count()
+            };
+            assert_eq!((0..16).map(larger).sum::<usize>() % 2, 0);
+        }
+    }
+
+    /// Finds a state among a few choices for each position exactly when there is one, though
+    /// the first ones tried leave an odd permutation.
+    #[test]
+    fn finds_a_state_if_there_is_one() {
+        let all = 0xfff;
+        let mut pieces: [Pieces; N_POSITIONS] =
+            std::array::from_fn(|p| std::array::from_fn(|h| if h == p { all } else { 0 }));
+        // Two swapped, and two that can be either way.
+        (pieces[2], pieces[3]) = (pieces[3], pieces[2]);
+        assert_eq!(some_state(&pieces), None);
+        for p in [0, 1] {
+            (pieces[p][0], pieces[p][1]) = (all, all);
+        }
+        let state = some_state(&pieces).expect("both swapped");
+        assert!(state.to_cube().validate().is_ok());
+        // One piece turned by a third can't be made up for.
+        for (p, pieces) in pieces.iter_mut().enumerate() {
+            let turned = |o: &u8| A4::new(*o).unwrap().c3() == u8::from(p == 5);
+            let only = (0..12).filter(turned).fold(0, |s, o| s | 1 << o);
+            for set in pieces {
+                *set &= only;
+            }
+        }
+        assert_eq!(some_state(&pieces), None);
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(4);
+        for _ in 0..200 {
+            // Around a state there always is one.
+            let cube = Cube::random(&mut rng);
+            let mut pieces = [NONE; N_POSITIONS];
+            for (p, pieces) in pieces.iter_mut().enumerate() {
+                let b = cube.bytes()[p];
+                pieces[usize::from(b & 15)] = 1 << (b >> 4);
+                for _ in 0..rng.random_range(0..4) {
+                    pieces[rng.random_range(0..16)] |= rng.random_range(0..1 << 12);
+                }
+            }
+            let state = some_state(&pieces).expect("the one it is around");
+            assert!(state.to_cube().validate().is_ok());
+            for (p, b) in bytes_of(&state).into_iter().enumerate() {
+                assert_ne!(pieces[p][usize::from(b & 15)] >> (b >> 4) & 1, 0);
+            }
+        }
+    }
 
     /// The backward view agrees with looking at the stickers.
     #[test]

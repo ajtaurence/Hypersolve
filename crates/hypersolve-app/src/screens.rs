@@ -297,9 +297,9 @@ fn twists_can_change_under_an_unfinished_painting() {
     assert_eq!(h.state_mut().problem().from.twists, uf);
 }
 
-/// To may be left partly open, and twisted like that; From may not.
+/// Either end may be left partly open, and twisted like that.
 #[test]
-fn to_can_be_painted_in_part() {
+fn an_end_can_be_painted_in_part() {
     let mut h = plain();
     let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
     let some: Painting = std::array::from_fn(|i| (i < 16).then(|| solved[i]));
@@ -312,7 +312,7 @@ fn to_can_be_painted_in_part() {
     assert!(h.query_by_label("To: Nothing is painted yet").is_some());
     h.state_mut().problem().to.painting = some;
     settle(&mut h);
-    let done = "From already looks like To";
+    let done = "From and To already match";
     assert!(h.query_by_label(done).is_some());
     click(&mut h, "Twist");
     h.state_mut().problem().to.twists = parse_sequence("RU").unwrap();
@@ -329,11 +329,18 @@ fn to_can_be_painted_in_part() {
     settle(&mut h);
     assert!(h.query_by_label("Distance").is_none());
 
+    // So may From, or both.
     click(&mut h, "⇄");
-    assert!(
-        h.query_by_label("From: 52 stickers still to paint")
-            .is_some()
-    );
+    find(&mut h);
+    assert!(h.query_by_label("Distance").is_some());
+    let p = h.state_mut().problem();
+    p.to = p.from.clone();
+    settle(&mut h);
+    assert!(h.query_by_label(done).is_some());
+    h.state_mut().problem().to.twists = parse_sequence("LF").unwrap();
+    settle(&mut h);
+    find(&mut h);
+    assert!(h.query_by_label("Distance").is_some());
 }
 
 /// The path shown keeps up with how the ends are held.
@@ -427,6 +434,36 @@ fn screens() {
     finish(&mut h);
     h.key_press(egui::Key::End);
     save(&mut h, "9c-goal-path");
+
+    // An algorithm for a pattern: the I cell's pieces but for one sticker each.
+    h.state_mut().problem().to = Default::default();
+    let state = crate::problem::after(
+        hypersolve_core::oracle::Oracle::SOLVED,
+        &parse_sequence("OB LU OF2 LD OR LB2 UF").unwrap(),
+    );
+    let from = &mut h.state_mut().problem().from;
+    from.base = crate::problem::Base::Painted;
+    from.painting = std::array::from_fn(|i| (i % 8 != 1).then(|| state.stickers()[i]));
+    from.painting[32..].fill(None);
+    settle(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "From")
+        .click();
+    save(&mut h, "9d-pattern");
+    click(&mut h, "Find paths");
+    finish(&mut h);
+    save(&mut h, "9e-pattern-path");
+    h.key_press(egui::Key::End);
+    save(&mut h, "9f-pattern-end");
+
+    // To a pattern: only what is painted, on the same stickers.
+    let to = &mut h.state_mut().problem().to;
+    to.base = crate::problem::Base::Painted;
+    to.painting = std::array::from_fn(|i| (i < 32 && i % 4 != 2).then(|| solved[i]));
+    settle(&mut h);
+    click(&mut h, "Find paths");
+    finish(&mut h);
+    h.key_press(egui::Key::End);
+    save(&mut h, "9g-between");
 
     click(&mut h, "⚙ Settings");
     save(&mut h, "7-settings");

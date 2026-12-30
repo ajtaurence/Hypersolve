@@ -17,7 +17,7 @@
 use eframe::egui::{Color32, Pos2, Rect, Vec2, pos2};
 use hypersolve_core::geometry::{N_POSITIONS, position_vector};
 use hypersolve_core::oracle::Oracle;
-use hypersolve_core::stickers::{Painting, sticker};
+use hypersolve_core::stickers::{N_STICKERS, Painting, sticker};
 use hypersolve_core::{Face, Layer, SignedPerm, Twist};
 use serde::{Deserialize, Serialize};
 
@@ -636,11 +636,34 @@ impl Projector {
     }
 }
 
+/// Colors in place of a solved puzzle's.
+#[derive(Clone, Debug)]
+pub struct Look {
+    pub painting: Painting,
+    /// Those to show pale, since they aren't painted.
+    pub pale: [bool; N_STICKERS],
+}
+
+impl Look {
+    pub fn painted(painting: Painting) -> Look {
+        Look {
+            painting,
+            pale: [false; N_STICKERS],
+        }
+    }
+}
+
+/// A color that isn't painted: halfway to gray.
+pub fn pale(c: Color32) -> Color32 {
+    let mix = |x: u8| ((u16::from(x) + 128) / 2) as u8;
+    Color32::from_rgb(mix(c.r()), mix(c.g()), mix(c.b()))
+}
+
 /// The color of an unpainted sticker.
 pub const BLANK: Color32 = Color32::from_gray(70);
 
 /// Every visible sticker face of `oracle` (with `motion` applied), in the order to
-/// paint them, in `rect`. A solved puzzle has the colors of `painting`, if there is one.
+/// paint them, in `rect`. A solved puzzle has the colors of `look`, if there is one.
 pub fn project(
     oracle: &Oracle,
     motion: Option<Motion>,
@@ -648,14 +671,18 @@ pub fn project(
     proj: &Projection,
     style: &Style,
     rect: Rect,
-    painting: Option<&Painting>,
+    look: Option<&Look>,
 ) -> Vec<Quad> {
     let color = |id: StickerId| {
-        let shown = match painting {
-            Some(p) => p[sticker(id.piece, id.home.axis() as usize)],
-            None => Some(id.home),
+        let Some(look) = look else {
+            return style.colors[id.home as usize];
         };
-        shown.map_or(BLANK, |c| style.colors[c as usize])
+        let i = sticker(id.piece, id.home.axis() as usize);
+        match look.painting[i].map(|c| style.colors[c as usize]) {
+            Some(c) if look.pale[i] => pale(c),
+            Some(c) => c,
+            None => BLANK,
+        }
     };
     project_with(oracle, motion, camera, proj, style, rect, &color)
 }

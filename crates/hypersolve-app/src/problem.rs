@@ -1,19 +1,20 @@
 //! The problem: get from one state to another. Each end is a start (solved, painted
-//! or random) followed by twists. The state to get to may be left partly open, by a
-//! painting with blanks.
+//! or random) followed by twists. Either may be left partly open, by a painting with
+//! blanks: any state that looks like it will do.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use hypersolve::scramble::{self, SEED_BYTES, Seed};
-use hypersolve_core::geometry::{position_index, position_vector};
+use hypersolve_core::goal::Towards;
 use hypersolve_core::moves::rotation_twists;
 use hypersolve_core::oracle::Oracle;
-use hypersolve_core::stickers::{Deduction, N_STICKERS, Painting, deduce, sticker};
-use hypersolve_core::{Cube, Goal, Move, Twist};
+use hypersolve_core::stickers::{Deduction, N_STICKERS, Painting, deduce, place};
+use hypersolve_core::{Cube, Goal, Move, SignedPerm, Twist};
 use serde::{Deserialize, Serialize};
 
 use crate::panels::ends::End;
+use crate::render::geometry::Look;
 
 /// What an end's twists are applied to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,47 +113,22 @@ impl Endpoint {
         (d.problem.is_none() && (1..N_STICKERS).contains(&blank)).then_some(d.colors)
     }
 
+    /// The colors after the twists if some are left open, as the puzzle is held or, if
+    /// `normalized`, without the rotations among the twists.
+    fn open_look(&self, normalized: bool) -> Option<Painting> {
+        let mut moved = after(Oracle::SOLVED, &self.twists);
+        if normalized {
+            moved.normalize();
+        }
+        Some(carried(&self.open_start()?, &moved))
+    }
+
     /// The puzzle to show before the twists. What is painted of an open start is the
     /// colors of a solved puzzle's stickers, and moves with them.
     pub fn shown_start(&self) -> Result<Oracle, String> {
         match self.open_start() {
             Some(_) => Ok(Oracle::SOLVED),
             None => self.start(),
-        }
-    }
-}
-
-/// Where the colors of `painting` end up when its puzzle goes through what takes a solved
-/// puzzle to `moved`.
-fn carried(painting: &Painting, moved: &Oracle) -> Painting {
-    let solved = Oracle::SOLVED.stickers();
-    let mut out = [None; N_STICKERS];
-    for p in 0..16u8 {
-        let g = moved.pieces[usize::from(p)];
-        let to = position_index(g.apply(position_vector(p)));
-        for axis in 0..4 {
-            let from = sticker(p, axis);
-            let side = g.apply(solved[from].vector());
-            let axis = side.iter().position(|&x| x != 0).expect("a side");
-            out[sticker(to, axis)] = painting[from];
-        }
-    }
-    out
-}
-
-/// What a search is asked: to solve a state, or to bring it to a goal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Query {
-    pub cube: Cube,
-    pub goal: Option<Goal>,
-}
-
-impl Query {
-    /// Whether there is nothing to do.
-    pub fn is_met(&self) -> bool {
-        match &self.goal {
-            Some(goal) => goal.is_met(&Oracle::from_cube(&self.cube)),
-            None => self.cube.is_solved(),
         }
     }
 }
@@ -165,6 +141,63 @@ pub fn after(mut state: Oracle, twists: &[Twist]) -> Oracle {
     state
 }
 
+/// Where the colors of `painting` end up when its puzzle goes through what takes a solved
+/// puzzle to `moved`.
+fn carried(painting: &Painting, moved: &Oracle) -> Painting {
+    let mut out = [None; N_STICKERS];
+    for (i, &color) in painting.iter().enumerate() {
+        out[place(moved, i)] = color;
+    }
+    out
+}
+
+/// What a search is asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Query {
+    /// To solve a state.
+    Solve(Cube),
+    /// To bring a state to a goal.
+    Reach(Cube, Goal),
+    /// To bring some state that meets the first goal to one that meets the second.
+    Between(Goal, Goal),
+}
+
+impl Query {
+    /// Whether there is nothing to do.
+    pub fn is_met(&self) -> bool {
+        match self {
+            Query::Solve(cube) => cube.is_solved(),
+            Query::Reach(cube, goal) => goal.is_met(&Oracle::from_cube(cube)),
+            Query::Between(from, to) => {
+                // Asked for every frame, and slow for some paintings.
+                static LAST: Mutex<Option<(Query, bool)>> = Mutex::new(None);
+                let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                match &*last {
+                    Some((query, met)) if query == self => *met,
+                    _ => {
+                        let met = from.towards(to).start(&Oracle::SOLVED).is_some();
+                        *last = Some((self.clone(), met));
+                        met
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether an end is open.
+    pub fn is_open(&self) -> bool {
+        !matches!(self, Query::Solve(_))
+    }
+}
+
+/// The state whose solutions are the paths: `to⁻¹` then `from`, physically. `to` is
+/// normalized, so holding either end differently changes nothing but how the result is
+/// turned.
+fn difference(from: &Oracle, mut to: Oracle) -> Oracle {
+    to.normalize();
+    to.inverse().then(from)
+}
+
 /// Find paths from one state to another.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -174,55 +207,89 @@ pub struct Problem {
 }
 
 impl Problem {
-    /// The state whose solutions are the paths: `to⁻¹` then `from`, physically. `to`
-    /// is normalized, so holding either end differently changes nothing but how the
-    /// result is turned. If `to` is open, `from` itself.
-    fn difference(&self) -> Result<Oracle, String> {
-        let from = self.from.state().map_err(|e| format!("From: {e}"))?;
-        if self.to.open_start().is_some() {
-            return Ok(from);
-        }
-        let mut to = self.to.state().map_err(|e| format!("To: {e}"))?;
-        to.normalize();
-        Ok(to.inverse().then(&from))
-    }
-
     /// What to give the solvers. The same problem gives the same query however the
-    /// whole puzzle is turned at either end.
+    /// whole puzzle is turned at either end, and so does the problem with its ends swapped
+    /// if one of them is open, since the goal is searched for from the other.
     pub fn query(&self) -> Result<Query, String> {
-        let cube = self.difference()?.to_cube();
-        let goal = self.to.open_start().map(|painting| {
-            let mut moved = after(Oracle::SOLVED, &self.to.twists);
-            moved.normalize();
-            Goal::painted(&carried(&painting, &moved))
-        });
-        Ok(Query { cube, goal })
+        let from = || self.from.state().map_err(|e| format!("From: {e}"));
+        let to = || self.to.state().map_err(|e| format!("To: {e}"));
+        let (open_from, open_to) = (self.from.open_look(true), self.to.open_look(true));
+        Ok(match (open_from.as_ref(), open_to.as_ref()) {
+            (Some(a), Some(b)) => Query::Between(Goal::painted(a), Goal::painted(b)),
+            (Some(look), None) => Query::Reach(to()?.to_cube(), Goal::painted(look)),
+            (None, Some(look)) => Query::Reach(from()?.to_cube(), Goal::painted(look)),
+            (None, None) => Query::Solve(difference(&from()?, to()?).to_cube()),
+        })
     }
 
-    /// A solution of [`Problem::query`] as twists of the `from` puzzle as it is held.
-    /// It ends with the whole-puzzle rotation that makes it match `to` exactly, unless
-    /// `to` is solved, when which way up doesn't matter.
-    pub fn path(&self, solution: &[Move]) -> Result<Vec<Twist>, String> {
-        let frame = self.difference()?.pieces[15];
-        let mut path: Vec<Twist> = solution
-            .iter()
-            .map(|m| m.twist().conjugated(frame))
-            .collect();
-        if let Some(painting) = self.to.open_start() {
-            let end = after(self.from.state()?, &path);
-            let goal = Goal::painted(&carried(&painting, &after(Oracle::SOLVED, &self.to.twists)));
-            let turns = goal.rotations(&end).map(rotation_twists);
-            path.extend(turns.min_by_key(Vec::len).unwrap_or_default());
-            return Ok(path);
+    /// A solution of [`Problem::query`] as the state it starts from, which is one that looks
+    /// like `from` if that is open, and twists of the puzzle as it is held there. They end
+    /// with the whole-puzzle rotation that makes it match `to` exactly, unless `to` is
+    /// solved, when which way up doesn't matter.
+    pub fn route(&self, solution: &[Move]) -> Result<(Oracle, Vec<Twist>), String> {
+        let turned = |frame: SignedPerm| solution.iter().map(move |m| m.twist().conjugated(frame));
+        // The rotation after which a state looks right that takes the fewest twists.
+        let hold = |look: &Painting, state: &Oracle| {
+            let goal = Goal::painted(look);
+            let holds = goal.rotations(state).map(|r| (rotation_twists(r).len(), r));
+            let best = holds.min_by_key(|&(n, _)| n);
+            best.map(|(_, r)| r).ok_or("Not a solution".to_owned())
+        };
+        let (open_from, open_to) = (self.from.open_look(false), self.to.open_look(false));
+        if let (Some(from), Some(to)) = (&open_from, &open_to) {
+            let frame = after(Oracle::SOLVED, &self.from.twists).pieces[15];
+            let mut path: Vec<Twist> = turned(frame).collect();
+            let moved = after(Oracle::SOLVED, &path);
+            let (start, r) = towards(from, to).start(&moved).ok_or("Not a solution")?;
+            path.extend(rotation_twists(r));
+            return Ok((start, path));
+        }
+        if let Some(look) = open_to {
+            let from = self.from.state()?;
+            let mut path: Vec<Twist> = turned(from.pieces[15]).collect();
+            let r = hold(&look, &after(from, &path))?;
+            path.extend(rotation_twists(r));
+            return Ok((from, path));
         }
         let to = self.to.state()?;
+        let (from, mut path) = match open_from {
+            Some(look) => {
+                // The solution leads from To to a state like From: go back.
+                let twists: Vec<Twist> = turned(to.pieces[15]).collect();
+                let mut from = after(to, &twists);
+                let r = hold(&look, &from)?;
+                from.rotate(r);
+                let back = twists.iter().rev().map(|t| t.inverse().conjugated(r));
+                (from, back.collect())
+            }
+            None => {
+                let from = self.from.state()?;
+                let frame = difference(&from, to).pieces[15];
+                (from, turned(frame).collect::<Vec<Twist>>())
+            }
+        };
         if !to.is_solved() {
-            let end = after(self.from.state()?, &path);
+            let end = after(from, &path);
             // `end` is `to` turned by one rotation of the whole puzzle.
             let turned = to.inverse().then(&end);
             path.extend(rotation_twists(turned.pieces[0].inverse()));
         }
-        Ok(path)
+        Ok((from, path))
+    }
+
+    /// The twists of [`Problem::route`].
+    pub fn path(&self, solution: &[Move]) -> Result<Vec<Twist>, String> {
+        self.route(solution).map(|(_, path)| path)
+    }
+
+    /// If `from` is open, how to show paths from the state `start` that looks like it: with
+    /// what isn't painted pale.
+    pub fn filled_in(&self, start: &Oracle) -> Option<Look> {
+        let painted = self.from.open_look(false)?;
+        Some(Look {
+            painting: Oracle::SOLVED.stickers().map(Some),
+            pale: std::array::from_fn(|i| painted[place(start, i)].is_none()),
+        })
     }
 
     /// Becomes the problem of finding twists that lead to `end` from solved.
@@ -246,6 +313,21 @@ impl Problem {
         self.to.copy_start(&e);
         self.to.twists = e.twists;
     }
+}
+
+/// For checking paths between two paintings, remembered: every path of a list asks for it.
+fn towards(from: &Painting, to: &Painting) -> Arc<Towards> {
+    type Last = Option<(Painting, Painting, Arc<Towards>)>;
+    static LAST: Mutex<Last> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((a, b, towards)) = &*last
+        && (a, b) == (from, to)
+    {
+        return towards.clone();
+    }
+    let towards = Arc::new(Goal::painted(from).towards(&Goal::painted(to)));
+    *last = Some((*from, *to, towards.clone()));
+    towards
 }
 
 /// [`deduce`], remembered: it is asked for several times a frame.
@@ -387,7 +469,7 @@ mod tests {
                     from: end(f),
                     to: end(t),
                 };
-                let solution = known_solution(&p.query().unwrap().cube, &p);
+                let solution = known_solution(&solve(&p), &p);
                 let path = p.path(&solution).unwrap();
                 let got = after(p.from.state().unwrap(), &path);
                 let want = p.to.state().unwrap();
@@ -397,6 +479,13 @@ mod tests {
                     assert_eq!(got, want, "{f:?} to {t:?}");
                 }
             }
+        }
+    }
+
+    fn solve(p: &Problem) -> Cube {
+        match p.query().unwrap() {
+            Query::Solve(cube) => cube,
+            q => panic!("{q:?}"),
         }
     }
 
@@ -505,9 +594,10 @@ mod tests {
         let query = p.query().unwrap();
         assert!(!query.is_met());
         // From is one twist away from RU LF, and To's twists lead one farther.
-        let goal = query.goal.as_ref().unwrap();
+        let Query::Reach(start, goal) = &query else {
+            panic!("{query:?}");
+        };
         let all = || Move::all();
-        let start = query.cube;
         let solution = all()
             .flat_map(|a| all().map(move |b| [a, b]))
             .find(|s| goal.is_met(&Oracle::from_cube(&start.apply_all(s.iter().copied()))))
@@ -525,6 +615,102 @@ mod tests {
                 .twists
                 .extend(parse_sequence("zw xy").unwrap());
             assert_eq!(q.query(), Ok(query.clone()));
+        }
+    }
+
+    /// A path from an open painting starts from a state that looks like it, and does as
+    /// much for every other: the painted stickers end up where To has them.
+    #[test]
+    fn paths_lead_from_an_open_painting() {
+        for (to, twists) in [("", ""), ("RU xy", "zw OB")] {
+            let mut p = Problem {
+                to: end(to),
+                ..Problem::default()
+            };
+            let shown = after(p.to.state().unwrap(), &parse_sequence("LF UO yz").unwrap());
+            p.from.base = Base::Painted;
+            p.from.painting = std::array::from_fn(|i| (i < 32).then(|| shown.stickers()[i]));
+            p.from.twists = parse_sequence(twists).unwrap();
+            let query = p.query().unwrap();
+            let Query::Reach(cube, goal) = &query else {
+                panic!("{query:?}");
+            };
+            let found =
+                |s: &[Move]| goal.is_met(&Oracle::from_cube(&cube.apply_all(s.iter().copied())));
+            let solution = Move::all()
+                .flat_map(|a| Move::all().map(move |b| vec![a, b]))
+                .chain(
+                    // One more for the twist after the painting.
+                    Move::all().flat_map(|a| {
+                        Move::all().flat_map(move |b| Move::all().map(move |c| vec![a, b, c]))
+                    }),
+                )
+                .find(|s| found(s))
+                .unwrap();
+            let (start, path) = p.route(&solution).unwrap();
+            let painted = p.from.open_look(false).unwrap();
+            for (want, got) in painted.iter().zip(start.stickers()) {
+                assert!(want.is_none_or(|c| c == got));
+            }
+            let last = after(start, &path);
+            if to.is_empty() {
+                assert!(last.is_solved());
+            } else {
+                assert_eq!(last, p.to.state().unwrap());
+            }
+            let look = p.filled_in(&start).unwrap();
+            let blank = painted.iter().filter(|c| c.is_none()).count();
+            assert_eq!(look.pale.iter().filter(|&&x| x).count(), blank);
+            // The other way is the same search.
+            let mut q = p.clone();
+            q.swap();
+            assert_eq!(q.query(), Ok(query.clone()));
+            assert!(q.route(&solution).is_ok());
+        }
+    }
+
+    /// Both ends open, held differently: a path starts from a state that looks like From, and
+    /// ends at one that looks like To.
+    #[test]
+    fn paths_lead_from_a_painting_to_another() {
+        let painted = |twists: &str, stickers: std::ops::Range<usize>, then: &str| {
+            let shown = after(Oracle::SOLVED, &parse_sequence(twists).unwrap()).stickers();
+            Endpoint {
+                base: Base::Painted,
+                painting: std::array::from_fn(|i| stickers.contains(&i).then(|| shown[i])),
+                ..end(then)
+            }
+        };
+        let p = Problem {
+            from: painted("RU LF xw", 0..30, "OB yz"),
+            to: painted("RU LF UO", 20..64, "xy"),
+        };
+        let query = p.query().unwrap();
+        assert!(!query.is_met());
+        let Query::Between(from, to) = &query else {
+            panic!("{query:?}");
+        };
+        let towards = from.towards(to);
+        let solution = (1..=2)
+            .flat_map(|n| {
+                (0..92usize.pow(n)).map(move |i| {
+                    let digits = (0..n).map(|k| i / 92usize.pow(k) % 92);
+                    let moves = digits.map(|m| Move::new(m as u8).unwrap());
+                    moves.collect::<Vec<_>>()
+                })
+            })
+            .find(|s| {
+                let twists: Vec<Twist> = s.iter().map(|m| m.twist()).collect();
+                let moved = after(Oracle::SOLVED, &twists);
+                towards.start(&moved).is_some()
+            })
+            .unwrap();
+        let (start, path) = p.route(&solution).unwrap();
+        for (e, state) in [(&p.from, start), (&p.to, after(start, &path))] {
+            let look = e.open_look(false).unwrap();
+            for (want, got) in look.iter().zip(state.stickers()) {
+                assert!(want.is_none_or(|c| c == got));
+            }
         }
     }
 
