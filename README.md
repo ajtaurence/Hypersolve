@@ -62,9 +62,8 @@ Help (F1) lists the mouse and keyboard controls. Twists can be written in
 ## Using the library
 
 ```rust,no_run
+use hypersolve::{BuildOptions, Cube, TableStore, parse_sequence, to_moves};
 use hypersolve::{FastOptions, FastSolver, FastTables, OptimalOptions, OptimalSolver, OptimalTables};
-use hypersolve_core::{Cube, moves::to_moves, notation::parse_sequence};
-use hypersolve_tables::{store::TableStore, table::BuildOptions};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (moves, _rotation) = to_moves(parse_sequence("RU IF2 LB UO DF RB OU IR")?);

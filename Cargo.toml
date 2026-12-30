@@ -10,7 +10,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+# What egui needs, for the app.
+rust-version = "1.95"
 license-file = "LICENSE"
 repository = "https://github.com/ajtaurence/Hypersolve"
 
@@ -18,6 +19,7 @@ repository = "https://github.com/ajtaurence/Hypersolve"
 hypersolve-core = { path = "crates/hypersolve-core" }
 hypersolve-tables = { path = "crates/hypersolve-tables" }
 hypersolve = { path = "crates/hypersolve" }
+rand = "0.9"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

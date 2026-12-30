@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 hypersolve-core.workspace = true
 hypersolve-tables.workspace = true
-rand = "0.9"
+rand.workspace = true
 sha2 = "0.10"
 
 [lints]
