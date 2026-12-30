@@ -245,11 +245,7 @@ impl Shared {
 
 impl Search {
     pub fn start(query: Query, settings: &SolverSettings, limits: &Limits) -> Search {
-        let mut limits = *limits;
-        if query.is_met() {
-            // Already there: longer ways to do nothing aren't wanted.
-            limits.wanted = 1;
-        }
+        let limits = *limits;
         let phase = |on: bool| if on { Phase::Loading } else { Phase::Off };
         let shared = Arc::new(Shared {
             status: Mutex::new(Status {
@@ -776,6 +772,23 @@ mod tests {
             let end = after(p.from.state().unwrap(), &path).stickers().map(Some);
             assert_eq!(end[..16], p.to.painting[..16]);
         }
+        // From a painting to itself: nothing to do, then ways that keep it.
+        let kept = Problem {
+            from: p.to.clone(),
+            to: p.to.clone(),
+        };
+        let s = finish(&kept, &on, &limits);
+        assert!(
+            s.complete && s.paths[0].is_empty() && s.paths.len() == 4,
+            "{s:?}"
+        );
+        for m in &s.paths {
+            let (start, path) = kept.route(m).unwrap();
+            for state in [start, after(start, &path)] {
+                assert_eq!(state.stickers().map(Some)[..16], p.to.painting[..16]);
+            }
+        }
+
         // Between two paintings, the four pieces moved to other places.
         let moved = after(
             hypersolve_core::oracle::Oracle::SOLVED,

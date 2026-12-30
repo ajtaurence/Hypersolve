@@ -535,7 +535,7 @@ impl GoalSolver {
     }
 
     /// The sequences of [`GoalSolver::new`]'s state that a node stands for, one for each way
-    /// to hold the puzzle in which it looks right, without those that get there earlier.
+    /// to hold the puzzle in which it looks right, without those that get there on the way.
     fn solutions(&self, y: &Cube, path: &[Move]) -> Vec<Vec<Move>> {
         let mut holds = self.back.holds_after(y);
         let mut out: Vec<Vec<Move>> = Vec::new();
@@ -560,8 +560,8 @@ impl GoalSolver {
             if open && !self.is_met_after(moves) {
                 return false;
             }
-            // It may look right earlier held another way.
-            if (0..moves.len()).any(|n| self.is_met_after(&moves[..n])) {
+            // It may look right on the way, held another way.
+            if (1..moves.len()).any(|n| self.is_met_after(&moves[..n])) {
                 return false;
             }
             assert!(
@@ -589,7 +589,8 @@ impl GoalSolver {
 
     /// Searches for the shortest sequences. The options and the result are those of
     /// [`crate::OptimalSolver`], with the goal in place of solved. Sequences that get there
-    /// earlier are left out.
+    /// on the way are left out. If the goal is met from the start, the first is empty, and the
+    /// others are ways to leave it and come back.
     pub fn solve(&self, options: &OptimalOptions) -> OptimalResult {
         self.solve_with_progress(options, &mut |_| {}, &mut |_| {})
     }
@@ -627,9 +628,9 @@ impl GoalSolver {
                 on_depth(d);
             }
             nodes += self.iteration(d, options.threads.max(1), &shared);
-            // From where the goal is met already, every longer sequence was there earlier.
-            let met = d == 0 && !shared.found.lock().unwrap().is_empty();
-            if met || shared.stop.load(Ordering::Relaxed) {
+            // If any one move does it, every longer sequence was there on the way.
+            let all = d == 1 && Move::all().all(|m| self.is_met_after(&[m]));
+            if all || shared.stop.load(Ordering::Relaxed) {
                 break;
             }
             if none && shared.found.lock().unwrap().is_empty() {
@@ -1106,7 +1107,17 @@ mod tests {
                 goal[rng.random_range(0..64)] = rng.random_range(1..255);
             }
         }
+        // One cell's pieces, which look right already.
+        let solved = Oracle::SOLVED.stickers();
+        for (i, colors) in goals[1].iter_mut().enumerate() {
+            *colors = if i < 32 {
+                1 << solved[i] as u8
+            } else {
+                u8::MAX
+            };
+        }
         let mut earlier = 0;
+        let mut any_does = false;
         for goal in goals.into_iter().map(Goal::new) {
             let start = Cube::SOLVED;
             let Some(solver) = GoalSolver::new(&start, &goal, 8) else {
@@ -1122,7 +1133,12 @@ mod tests {
             let first: Vec<bool> = Move::all().map(|a| met(&[a])).collect();
             let mut expected = HashSet::new();
             if met(&[]) {
-                assert_eq!(got.solutions, [vec![]]);
+                expected.insert(Vec::new());
+                assert_eq!(got.solutions[0], []);
+            }
+            if first.iter().all(|&x| x) {
+                assert_eq!(got.solutions.len(), 1 + N_MOVES);
+                any_does = true;
                 continue;
             }
             for a in Move::all() {
@@ -1144,7 +1160,7 @@ mod tests {
             assert!(got.is_subset(&expected));
             assert!(expected.iter().filter(alone).all(|p| got.contains(p)));
         }
-        assert!(earlier > 0);
+        assert!(earlier > 0 && any_does);
     }
 
     /// From a goal to another: the same as going through every sequence, and as what is found

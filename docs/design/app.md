@@ -37,6 +37,11 @@ another**, or bound how long the shortest is. So that is the window:
 - **Both** can have blanks. A path is right if some state that looks like From is brought to one
   that looks like To. So a sticker painted in both has to agree, and all painted stickers together have to
   fit a real puzzle.
+- **Nothing to do** is still a problem. The shortest path is empty, and those after it are ways
+  to come back: from a pattern to itself, sequences that keep it and change the rest. As
+  for any pattern, that is for one way to fill in the blanks: a blank sticker may take the
+  place of a painted one of its color. Paths that look like To on the way are left out, since
+  they are shorter ones in a row, or if only From is open, those that look like From again.
 - **Tools** on an end's twists (Edit menu): invert, mirror, merge and cancel, copy
   (Standard or MC4D), and Details (order, symmetry class, index and so on).
 

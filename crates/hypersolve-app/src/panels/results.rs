@@ -61,7 +61,7 @@ pub fn ui(
     });
     let ready = query.is_ok();
     match query {
-        // Known without a search.
+        // Known without a search, which can still find longer ways.
         Ok(query) if query.is_met() => {
             ui.colored_label(
                 GOOD,
@@ -71,17 +71,20 @@ pub fn ui(
                     "From and To are the same state"
                 },
             );
-        }
-        Ok(_) if problem.from.open_start().is_some() => {
-            ui.weak(
-                "Each path shows one way to fill in From's blanks, pale. Whatever they really \
-                 are, its twists bring the painted stickers to the same places.",
-            );
+            if settings.limits.wanted == 1 {
+                ui.weak("Ask for more paths to find ways to come back to it.");
+            }
         }
         Ok(_) => {}
         Err(e) => {
             ui.colored_label(ui.visuals().warn_fg_color, e);
         }
+    }
+    if ready && problem.from.open_start().is_some() {
+        ui.weak(
+            "Each path shows one way to fill in From's blanks, pale. Whatever they really \
+                 are, its twists bring the painted stickers to the same places.",
+        );
     }
     if let Some(e) = search::not_saved(&settings.solver) {
         ui.colored_label(ui.visuals().warn_fg_color, e);
@@ -192,8 +195,9 @@ fn proof(status: &Status) -> Option<String> {
 /// What the search is doing, or why it ended if that needs saying.
 fn progress(status: &Status, limits: &Limits) -> Option<String> {
     let secs = seconds(status.elapsed());
-    let (found, wanted) = (status.proven, limits.wanted);
     let exact = status.is_exact();
+    // The fast solver's path can be known to be a shortest too, such as an empty one.
+    let (found, wanted) = (status.proven.max(usize::from(exact)), limits.wanted);
     if status.is_loading() {
         return Some(search::loading().unwrap_or_else(|| "Loading tables".to_owned()));
     }
@@ -234,7 +238,9 @@ fn progress(status: &Status, limits: &Limits) -> Option<String> {
     } else {
         format!("Time limit reached ({secs})")
     };
-    Some(if exact {
+    Some(if exact && found < wanted && status.optimal == Phase::Off {
+        format!("{why} with {found} of {wanted} paths. Only the exhaustive search finds more.")
+    } else if exact {
         format!("{why} with {found} of {wanted} paths")
     } else if status.paths.is_empty() {
         format!("{why}. No path found.")
@@ -285,6 +291,13 @@ mod tests {
             progress(&alone, &limited).unwrap(),
             "No path of 5 twists or fewer found"
         );
+
+        // Nothing to do, and no search for more.
+        let mut met = Status::default();
+        (met.fast, met.exhausted) = (Phase::Done, true);
+        met.paths.push(Vec::new());
+        let text = progress(&met, &limits).unwrap();
+        assert!(text.contains("1 of 10 paths. Only"), "{text}");
 
         // Ruled out.
         limits.length = Some(5);

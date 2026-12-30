@@ -24,6 +24,10 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "Leave blanks in From, for example to orient pieces without caring which is which. A path starts from one state that looks like From, with the colors you didn't paint shown pale, and the shortest is over all of them. With other colors there, the same twists still bring the stickers you painted to the same places, but the pale ones may end up differently. Both From and To can have blanks: then the painted stickers of the two have to fit on one puzzle when the path is done.",
             ),
             (
+                "Keep a pattern",
+                "Paint the same in From and To and ask for more than one path. The first does nothing. The others change what is blank and bring back what is painted, such as moving the last pieces without turning them. Paint every sticker that has to stay: a blank one of the same color may take the place of one you painted.",
+            ),
+            (
                 "Distance",
                 "The length of the shortest path. The solver lowers the top of the range and the exhaustive search raises the bottom. When they meet, the path is optimal. For far apart states that can take too long to happen.",
             ),
