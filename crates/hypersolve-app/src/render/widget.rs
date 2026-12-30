@@ -29,6 +29,7 @@ use eframe::egui::{self, Color32, CursorIcon, PointerButton, Pos2, Sense, Shape,
 use hypersolve_core::geometry::Vec4;
 use hypersolve_core::moves::rotation_twists;
 use hypersolve_core::oracle::Oracle;
+use hypersolve_core::stickers::Painting;
 use hypersolve_core::{Face, Layer, SignedPerm, Twist};
 use serde::{Deserialize, Serialize};
 
@@ -142,6 +143,8 @@ pub struct ViewSettings<'a> {
     pub controls: &'a Controls,
     /// Whether clicks twist the puzzle; otherwise it is only shown, with no gizmo.
     pub editable: bool,
+    /// The colors to start from in place of a solved puzzle's.
+    pub colors: Option<&'a Painting>,
 }
 
 /// What the pointer is over.
@@ -339,6 +342,7 @@ impl PuzzleView {
             style,
             controls,
             editable,
+            colors,
         } = view;
         self.sync(session);
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -421,7 +425,7 @@ impl PuzzleView {
         if motion.is_some() {
             ui.ctx().request_repaint();
         }
-        self.quads = project(&drawn, motion, camera, projection, style, rect);
+        self.quads = project(&drawn, motion, camera, projection, style, rect, colors);
         let painter = ui.painter_at(rect);
         painter.extend(shapes(&self.quads, style));
 
@@ -699,7 +703,7 @@ mod tests {
         let style = Style::default();
         let mut worst: f32 = 0.0;
         for (o, m, camera, proj) in views() {
-            for q in project(&o, m, &camera, &proj, &style, rect) {
+            for q in project(&o, m, &camera, &proj, &style, rect, None) {
                 let bounds = Rect::from_points(&q.points).expand(2.0);
                 let mut t = Tessellator::new(1.0, TessellationOptions::default(), [1, 1], vec![]);
                 for shape in shapes(std::slice::from_ref(&q), &style) {

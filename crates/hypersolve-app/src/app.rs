@@ -2,7 +2,8 @@
 //! in the middle, and the search on the right.
 
 use eframe::egui;
-use hypersolve_core::{Cube, Move, Twist};
+use hypersolve_core::stickers::Painting;
+use hypersolve_core::{Move, Twist};
 use serde::{Deserialize, Serialize};
 
 use crate::panels::ends::{self, End, Ends};
@@ -10,7 +11,7 @@ use crate::panels::facts::Details;
 use crate::panels::paint::{PaintPanel, ViewParts};
 use crate::panels::paths::PathList;
 use crate::panels::{results, settings, timeline::Timeline};
-use crate::problem::{Base, Problem};
+use crate::problem::{Base, Problem, Query};
 use crate::render::geometry::{Camera, Projection, Style};
 use crate::render::widget::{Controls, PuzzleView, ViewSettings};
 use crate::search::{self, Limits, Search, SolverSettings};
@@ -54,6 +55,8 @@ pub struct App {
     search: Option<Search>,
     /// The path in the session, when one is shown.
     loaded: Option<Vec<Move>>,
+    /// The problem it was written out for, since the same moves can need another rotation.
+    loaded_for: Problem,
     /// The path chosen from the list; the shortest until one is.
     picked: Option<Vec<Move>>,
     ends: Ends,
@@ -92,6 +95,7 @@ impl App {
             kept: [None, None],
             search: None,
             loaded: None,
+            loaded_for: Problem::default(),
             picked: None,
             ends: Ends::default(),
             timeline: Timeline::default(),
@@ -139,7 +143,7 @@ impl App {
                 let kept = self.kept[end as usize].take();
                 let fresh = kept.is_none();
                 self.session = kept.unwrap_or_default();
-                if let Ok(start) = e.start() {
+                if let Ok(start) = e.shown_start() {
                     self.session.set_start(start, e.base.name());
                 }
                 if fresh {
@@ -164,6 +168,7 @@ impl App {
     /// one.
     fn load_path(&mut self) {
         self.loaded = self.path();
+        self.loaded_for = self.problem.clone();
         let Ok(from) = self.problem.from.state() else {
             return;
         };
@@ -183,21 +188,21 @@ impl App {
     }
 
     /// What to search, or why the problem isn't ready for that.
-    fn cube(&self) -> Result<Cube, String> {
+    fn query(&self) -> Result<Query, String> {
         match self.ends.unreadable(&self.problem) {
             Some(e) => Err(e),
-            None => self.problem.cube(),
+            None => self.problem.query(),
         }
     }
 
     fn find(&mut self) {
-        let Ok(cube) = self.cube() else {
+        let Ok(query) = self.query() else {
             return;
         };
         let s = &self.settings;
         // Stop the old search before starting the new one.
         self.search = None;
-        self.search = Some(Search::start(cube, &s.solver, &s.limits));
+        self.search = Some(Search::start(query, &s.solver, &s.limits));
         self.picked = None;
         self.show(Shown::Path);
     }
@@ -210,7 +215,15 @@ impl App {
     /// Why the shown end has no state to twist, if it hasn't.
     fn start_error(&self) -> Option<String> {
         match self.shown {
-            Shown::End(end) => end.of(&self.problem).start().err(),
+            Shown::End(end) => end.of(&self.problem).shown_start().err(),
+            Shown::Path => None,
+        }
+    }
+
+    /// The colors to show in place of a solved puzzle's, if the shown end is open.
+    fn colors(&self) -> Option<Painting> {
+        match self.shown {
+            Shown::End(end) => end.of(&self.problem).open_start(),
             Shown::Path => None,
         }
     }
@@ -220,7 +233,7 @@ impl App {
     fn sync(&mut self) {
         // Results answer the problem they were found for, however it is held.
         if let Some(s) = &self.search
-            && self.problem.cube() != Ok(s.cube)
+            && self.problem.query().as_ref() != Ok(&s.query)
         {
             self.search = None;
             self.picked = None;
@@ -231,7 +244,7 @@ impl App {
         match self.shown {
             Shown::End(end) => {
                 let e = end.of(&self.problem);
-                if let Ok(start) = e.start() {
+                if let Ok(start) = e.shown_start() {
                     self.session.set_start(start, e.base.name());
                     if e.twists != self.synced {
                         // Changed outside the view: an edit that can be undone.
@@ -244,7 +257,9 @@ impl App {
                 self.painting &= e.base == Base::Painted;
             }
             Shown::Path => {
-                if self.path() != self.loaded {
+                if self.problem != self.loaded_for {
+                    self.load_path();
+                } else if self.path() != self.loaded {
                     // A shorter path arrived. It can wait if this one is being played.
                     if self.session.cursor() > 0 || self.timeline.playing {
                         self.picked.clone_from(&self.loaded);
@@ -304,7 +319,15 @@ impl App {
                     let done = twists(self.session.twists());
                     let all = twists(self.session.timeline());
                     let name = end.name();
-                    ui.strong(if self.painting || !self.session.can_step_forward() {
+                    let after = &end.of(&self.problem).twists;
+                    ui.strong(if self.painting && !after.is_empty() {
+                        // They aren't in the painting.
+                        match twists(after) {
+                            0 => format!("{name} before its rotation"),
+                            1 => format!("{name} before its 1 twist"),
+                            n => format!("{name} before its {n} twists"),
+                        }
+                    } else if self.painting || !self.session.can_step_forward() {
                         name.to_owned()
                     } else if done < all {
                         format!("{name} after {done} of its {all} twists")
@@ -342,7 +365,7 @@ impl App {
                     }
                 }
             }
-            if !self.painting && self.session.is_solved() {
+            if !self.painting && self.colors().is_none() && self.session.is_solved() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "Solved");
                 });
@@ -459,7 +482,7 @@ impl eframe::App for App {
             None => {}
         }
 
-        let cube = self.cube();
+        let query = self.query();
         let action = egui::Panel::right("search")
             .resizable(true)
             .default_size(300.0)
@@ -468,7 +491,7 @@ impl eframe::App for App {
                 results::ui(
                     ui,
                     &self.problem,
-                    cube,
+                    query,
                     &mut self.settings,
                     self.search.as_ref(),
                     self.picked.as_deref(),
@@ -498,6 +521,7 @@ impl eframe::App for App {
                 .resizable(false)
                 .show(ui, |ui| self.timeline.ui(ui, &mut self.session));
         }
+        let colors = self.colors();
         egui::CentralPanel::default().show(ui, |ui| {
             self.caption(ui);
             let s = &mut self.settings;
@@ -507,6 +531,7 @@ impl eframe::App for App {
                     ui,
                     &mut e.painting,
                     &mut e.live_fill,
+                    end,
                     ViewParts {
                         camera: &mut s.camera,
                         projection: &s.projection,
@@ -522,6 +547,7 @@ impl eframe::App for App {
                 style: &s.style,
                 controls: &s.controls,
                 editable,
+                colors: colors.as_ref(),
             };
             self.view.ui(ui, &mut self.session, view);
         });
@@ -569,6 +595,10 @@ impl App {
 impl App {
     pub fn problem(&mut self) -> &mut Problem {
         &mut self.problem
+    }
+
+    pub fn shown_state(&self) -> hypersolve_core::oracle::Oracle {
+        *self.session.oracle()
     }
 
     pub fn searching(&self) -> bool {

@@ -6,14 +6,16 @@ use hypersolve_core::Face;
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::stickers::Painting;
 
+use crate::panels::ends::End;
 use crate::problem::deduced;
 use crate::render::geometry::{Camera, Projection, Style};
-use crate::render::paint::{Brush, PaintSettings, PaintView};
+use crate::render::paint::{Area, Brush, PaintSettings, PaintView};
 use crate::render::widget::Controls;
 
 #[derive(Debug)]
 pub struct PaintPanel {
     brush: Brush,
+    area: Area,
     view: PaintView,
 }
 
@@ -21,6 +23,7 @@ impl Default for PaintPanel {
     fn default() -> Self {
         PaintPanel {
             brush: Brush::Color(Face::R),
+            area: Area::default(),
             view: PaintView::default(),
         }
     }
@@ -40,6 +43,7 @@ impl PaintPanel {
         ui: &mut egui::Ui,
         painting: &mut Painting,
         live_fill: &mut bool,
+        end: End,
         view: ViewParts<'_>,
     ) {
         self.keys(ui);
@@ -68,20 +72,41 @@ impl PaintPanel {
                     .on_hover_text(format!("Key {}", f.symbol()))
                     .clicked()
                 {
-                    self.brush = Brush::Color(f);
+                    self.pick(Brush::Color(f));
                 }
             }
-            let erase = egui::Button::new("Erase")
-                .min_size(vec2(0.0, 26.0))
-                .stroke(selection_stroke(ui, self.brush == Brush::Erase));
-            if ui
-                .add(erase)
-                .on_hover_text("Key E (or right-click a sticker)")
-                .clicked()
-            {
-                self.brush = Brush::Erase;
+            for (brush, name, help) in [
+                (
+                    Brush::Solved,
+                    "As solved",
+                    "Paint stickers the colors they have on a solved puzzle. Key S",
+                ),
+                (Brush::Erase, "Erase", "Key E (or right-click)"),
+            ] {
+                let button = egui::Button::new(name)
+                    .min_size(vec2(0.0, 26.0))
+                    .stroke(selection_stroke(ui, self.brush == brush));
+                if ui.add(button).on_hover_text(help).clicked() {
+                    self.pick(brush);
+                }
             }
             ui.separator();
+            ui.label("Click paints a");
+            for (area, name) in [
+                (Area::Sticker, "sticker"),
+                (Area::Piece, "piece"),
+                (Area::Cell, "cell"),
+            ] {
+                if ui.selectable_label(self.area == area, name).clicked() {
+                    self.area = area;
+                    if area == Area::Piece && matches!(self.brush, Brush::Color(_)) {
+                        // No piece is all one color.
+                        self.brush = Brush::Solved;
+                    }
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(live_fill, "Show forced colors")
                 .on_hover_text("Colors the painted ones leave no choice for, shown pale");
             if ui
@@ -91,11 +116,11 @@ impl PaintPanel {
                 *painting = deduction.colors;
             }
             ui.separator();
-            if ui.button("Solved").clicked() {
+            if ui.button("Paint all as solved").clicked() {
                 *painting = Oracle::SOLVED.stickers().map(Some);
             }
             if ui
-                .add_enabled(painted > 0, egui::Button::new("Clear"))
+                .add_enabled(painted > 0, egui::Button::new("Erase all"))
                 .clicked()
             {
                 *painting = [None; 64];
@@ -115,6 +140,12 @@ impl PaintPanel {
                 }
                 None if left == 0 => {
                     ui.colored_label(Color32::from_rgb(80, 200, 120), "· a complete state");
+                }
+                None if end == End::To && left < painting.len() => {
+                    ui.label(format!("· {left} blank, which can be any color"));
+                }
+                None if end == End::To => {
+                    ui.label("· Paint what To should look like. The rest can be any color.");
                 }
                 None => {
                     ui.label(format!("· {left} left"));
@@ -141,6 +172,7 @@ impl PaintPanel {
                 style: view.style,
                 controls: view.controls,
                 brush: self.brush,
+                area: self.area,
                 forced: if *live_fill {
                     &deduction.colors
                 } else {
@@ -151,7 +183,15 @@ impl PaintPanel {
         );
     }
 
-    /// Letter keys pick colors; E erases.
+    fn pick(&mut self, brush: Brush) {
+        self.brush = brush;
+        if self.area == Area::Piece && matches!(brush, Brush::Color(_)) {
+            // No piece is all one color.
+            self.area = Area::Sticker;
+        }
+    }
+
+    /// Letter keys pick colors; S is as solved, and E erases.
     fn keys(&mut self, ui: &egui::Ui) {
         if ui.ctx().egui_wants_keyboard_input() {
             return;
@@ -163,9 +203,11 @@ impl PaintPanel {
                     if let (Some(c), None) = (chars.next(), chars.next()) {
                         let c = c.to_ascii_uppercase();
                         if c == 'E' {
-                            self.brush = Brush::Erase;
+                            self.pick(Brush::Erase);
+                        } else if c == 'S' {
+                            self.pick(Brush::Solved);
                         } else if let Some(f) = Face::from_symbol(c) {
-                            self.brush = Brush::Color(f);
+                            self.pick(Brush::Color(f));
                         }
                     }
                 }

@@ -9,9 +9,9 @@
 use eframe::egui::{self, Color32, CursorIcon, PointerButton, Sense, Shape, Stroke};
 use hypersolve_core::geometry::{Face, SignedPerm, position_index, position_vector};
 use hypersolve_core::oracle::Oracle;
-use hypersolve_core::stickers::{Painting, sticker};
+use hypersolve_core::stickers::{N_STICKERS, Painting, sticker, sticker_side};
 
-use super::geometry::{Camera, Projection, Quad, StickerId, Style, pick, project_with};
+use super::geometry::{BLANK, Camera, Projection, Quad, StickerId, Style, pick, project_with};
 use super::gizmo;
 use super::widget::{Controls, shapes};
 
@@ -19,7 +19,30 @@ use super::widget::{Controls, shapes};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Brush {
     Color(Face),
+    /// The colors of a solved puzzle.
+    Solved,
     Erase,
+}
+
+/// How much a click paints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Area {
+    #[default]
+    Sticker,
+    Piece,
+    /// The eight stickers on one side.
+    Cell,
+}
+
+impl Area {
+    /// The stickers painted by a click on sticker `i`.
+    fn around(self, i: usize) -> impl Iterator<Item = usize> {
+        (0..N_STICKERS).filter(move |&j| match self {
+            Area::Sticker => j == i,
+            Area::Piece => j / 4 == i / 4,
+            Area::Cell => sticker_side(j) == sticker_side(i),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -45,14 +68,12 @@ pub struct PaintSettings<'a> {
     pub style: &'a Style,
     pub controls: &'a Controls,
     pub brush: Brush,
+    pub area: Area,
     /// Colors filled in because they are forced, drawn paler than painted ones.
     pub forced: &'a Painting,
     /// Positions to outline as wrong.
     pub problems: &'a [u8],
 }
-
-/// Unpainted stickers.
-const BLANK: Color32 = Color32::from_gray(70);
 
 impl PaintView {
     /// The physical sticker drawn as `id` in the view's frame.
@@ -68,19 +89,15 @@ impl PaintView {
         self.frame = self.frame.compose(r.inverse());
     }
 
-    /// Draws `painting` and paints it where clicked; returns whether it changed.
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        painting: &mut Painting,
-        view: PaintSettings<'_>,
-    ) -> bool {
+    /// Draws `painting` and paints it where clicked.
+    pub fn ui(&mut self, ui: &mut egui::Ui, painting: &mut Painting, view: PaintSettings<'_>) {
         let PaintSettings {
             camera,
             projection,
             style,
             controls,
             brush,
+            area,
             forced,
             problems,
         } = view;
@@ -99,7 +116,6 @@ impl PaintView {
         let pointer = response.hover_pos().filter(|_| !response.dragged());
         let mods = ui.input(|i| i.modifiers);
         let hovered = pointer.and_then(|p| pick(&self.quads, p));
-        let mut changed = false;
         if let Some(id) = hovered {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
             let i = self.sticker_of(id);
@@ -109,15 +125,9 @@ impl PaintView {
                     self.turn(t.rotation());
                 }
             } else if response.clicked_by(PointerButton::Primary) {
-                let new = match brush {
-                    Brush::Color(f) => Some(f),
-                    Brush::Erase => None,
-                };
-                changed = painting[i] != new;
-                painting[i] = new;
+                paint(painting, brush, area, i);
             } else if response.clicked_by(PointerButton::Secondary) {
-                changed = painting[i].is_some();
-                painting[i] = None;
+                paint(painting, Brush::Erase, area, i);
             }
         }
         if response.double_clicked() && hovered.is_none() {
@@ -145,7 +155,7 @@ impl PaintView {
 
         let painter = ui.painter_at(rect);
         painter.extend(shapes(&self.quads, style));
-        // Wrong pieces in red, and the sticker under the pointer.
+        // Wrong pieces in red, and what a click would paint.
         let bad = Stroke::new(2.5, Color32::from_rgb(230, 60, 60));
         for q in &self.quads {
             let p = (self.sticker_of(q.sticker) / 4) as u8;
@@ -155,11 +165,23 @@ impl PaintView {
         }
         if let Some(id) = hovered {
             let hover = Stroke::new(2.0, ui.visuals().strong_text_color());
-            for q in self.quads.iter().filter(|q| q.sticker == id) {
-                outline(&painter, q, hover);
+            let on = area.around(self.sticker_of(id)).collect::<Vec<_>>();
+            for q in &self.quads {
+                if on.contains(&self.sticker_of(q.sticker)) {
+                    outline(&painter, q, hover);
+                }
             }
         }
-        changed
+    }
+}
+
+fn paint(painting: &mut Painting, brush: Brush, area: Area, at: usize) {
+    for i in area.around(at) {
+        painting[i] = match brush {
+            Brush::Color(f) => Some(f),
+            Brush::Solved => Some(sticker_side(i)),
+            Brush::Erase => None,
+        };
     }
 }
 
@@ -181,7 +203,6 @@ fn pale(c: Color32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hypersolve_core::stickers::{N_STICKERS, sticker_side};
 
     /// Every physical sticker is drawn exactly once, in any frame: so every one can
     /// be painted, given a turn to bring the O cell into view.
@@ -212,6 +233,21 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_click_paints_a_sticker_a_piece_or_a_cell() {
+        let solved = Oracle::SOLVED.stickers();
+        for (area, n) in [(Area::Sticker, 1), (Area::Piece, 4), (Area::Cell, 8)] {
+            let mut painting = [None; N_STICKERS];
+            paint(&mut painting, Brush::Solved, area, 21);
+            assert_eq!(painting.iter().flatten().count(), n);
+            for (i, c) in painting.iter().enumerate() {
+                assert!(c.is_none_or(|c| c == solved[i]));
+            }
+            paint(&mut painting, Brush::Erase, area, 21);
+            assert_eq!(painting, [None; N_STICKERS]);
         }
     }
 
@@ -252,6 +288,7 @@ mod tests {
                         style: &style,
                         controls: &controls,
                         brush: Brush::Color(Face::B),
+                        area: Area::Sticker,
                         forced: &forced,
                         problems: &[],
                     },

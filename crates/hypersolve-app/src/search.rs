@@ -13,14 +13,17 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use hypersolve::goal::GoalSolver;
 use hypersolve::{
     DistanceTable, FastConfig, FastOptions, FastSolver, FastTables, OptimalConfig, OptimalOptions,
     OptimalSolver, OptimalTables, Stop,
 };
-use hypersolve_core::{Cube, Move};
+use hypersolve_core::Move;
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::{BuildOptions, TableEvent, TableStage};
 use serde::{Deserialize, Serialize};
+
+use crate::problem::Query;
 
 /// The distance table of the lower bound search.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,8 +217,8 @@ impl Status {
 /// A search in the background. Dropping it stops it.
 #[derive(Debug)]
 pub struct Search {
-    /// The state being solved: the search answers any problem with this cube.
-    pub cube: Cube,
+    /// What it answers, for any problem that asks this.
+    pub query: Query,
     /// The limits it was started with.
     pub limits: Limits,
     shared: Arc<Shared>,
@@ -241,9 +244,9 @@ impl Shared {
 }
 
 impl Search {
-    pub fn start(cube: Cube, settings: &SolverSettings, limits: &Limits) -> Search {
+    pub fn start(query: Query, settings: &SolverSettings, limits: &Limits) -> Search {
         let mut limits = *limits;
-        if cube.is_solved() {
+        if query.is_met() {
             // Already there: longer ways to do nothing aren't wanted.
             limits.wanted = 1;
         }
@@ -257,10 +260,15 @@ impl Search {
             fast: Stop::new(),
             optimal: Stop::new(),
         });
+        // Both searches for a goal use the tables made for it.
+        let task = Arc::new(Task {
+            query: query.clone(),
+            tables: OnceLock::new(),
+        });
         if settings.fast {
-            let (s, settings, limits) = (shared.clone(), settings.clone(), limits);
+            let (s, settings, task) = (shared.clone(), settings.clone(), task.clone());
             std::thread::spawn(move || {
-                let run = || run_fast(cube, &settings, &limits, &s);
+                let run = || run_fast(&task, &settings, &limits, &s);
                 if catch_unwind(AssertUnwindSafe(run)).is_err() {
                     s.update(|s| {
                         s.fast = Phase::Failed("The solver crashed".to_owned());
@@ -270,9 +278,9 @@ impl Search {
             });
         }
         if settings.optimal {
-            let (s, settings, limits) = (shared.clone(), settings.clone(), limits);
+            let (s, settings) = (shared.clone(), settings.clone());
             std::thread::spawn(move || {
-                let run = || run_optimal(cube, &settings, &limits, &s);
+                let run = || run_optimal(&task, &settings, &limits, &s);
                 if catch_unwind(AssertUnwindSafe(run)).is_err() {
                     s.update(|s| {
                         s.optimal = Phase::Failed("The solver crashed".to_owned());
@@ -282,7 +290,7 @@ impl Search {
             });
         }
         Search {
-            cube,
+            query,
             limits,
             shared,
         }
@@ -334,26 +342,61 @@ fn end(s: &mut Status) {
     }
 }
 
-fn run_fast(cube: Cube, settings: &SolverSettings, limits: &Limits, shared: &Shared) {
+/// A query, and the solver for its goal once it is made.
+struct Task {
+    query: Query,
+    tables: OnceLock<GoalSolver>,
+}
+
+impl Task {
+    /// The solver for the goal, if there is one.
+    fn goal_solver(&self) -> Option<&GoalSolver> {
+        let goal = self.query.goal.as_ref()?;
+        Some(self.tables.get_or_init(|| {
+            let solver = GoalSolver::new(&self.query.cube, goal, cpus());
+            solver.expect("a painting without errors fits some state")
+        }))
+    }
+}
+
+fn run_fast(task: &Task, settings: &SolverSettings, limits: &Limits, shared: &Shared) {
     let solver = fast_solver(settings);
+    let goal_solver = (!shared.fast.is_stopped())
+        .then(|| task.goal_solver())
+        .flatten();
     if !shared.fast.is_stopped() {
         shared.update(|s| {
             s.fast = Phase::Running;
             begin(s);
         });
-        let options = FastOptions {
-            threads: settings.fast_threads.unwrap_or_else(cpus),
-            images: None,
-            time_limit: time_limit(limits),
-            max_length: limits.length,
-            stop: Some(shared.fast.clone()),
-            ..FastOptions::default()
-        };
-        let r = solver.solve_with(&cube, &options, &mut |m| {
+        let threads = settings.fast_threads.unwrap_or_else(cpus);
+        let mut found = |m: &[Move]| {
             shared.update(|s| s.add(m));
             settle(shared, limits);
-        });
-        shared.update(|s| s.exhausted = r.exhausted);
+        };
+        if let Some(goal) = goal_solver {
+            let (time, stop) = (time_limit(limits), Some(&shared.fast));
+            let done = goal.improve(
+                Some(&solver),
+                threads,
+                limits.length,
+                time,
+                stop,
+                &mut found,
+            );
+            shared.update(|s| s.exhausted = done);
+        } else {
+            let options = FastOptions {
+                threads,
+                images: None,
+                time_limit: time_limit(limits),
+                max_length: limits.length,
+                stop: Some(shared.fast.clone()),
+                ..FastOptions::default()
+            };
+            let r = solver.solve_with(&task.query.cube, &options, &mut found);
+            shared.update(|s| s.exhausted = r.exhausted);
+        }
     }
     shared.update(|s| {
         s.fast = Phase::Done;
@@ -361,12 +404,16 @@ fn run_fast(cube: Cube, settings: &SolverSettings, limits: &Limits, shared: &Sha
     });
 }
 
-fn run_optimal(cube: Cube, settings: &SolverSettings, limits: &Limits, shared: &Shared) {
+fn run_optimal(task: &Task, settings: &SolverSettings, limits: &Limits, shared: &Shared) {
     // The fast solver's tables first: they give a path while the others load.
     while shared.status().fast == Phase::Loading {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let solver = optimal_solver(settings);
+    // A goal has tables of its own.
+    let solver = task.query.goal.is_none().then(|| optimal_solver(settings));
+    let goal_solver = (!shared.optimal.is_stopped())
+        .then(|| task.goal_solver())
+        .flatten();
     if !shared.optimal.is_stopped() {
         shared.update(|s| {
             s.optimal = Phase::Running;
@@ -379,23 +426,26 @@ fn run_optimal(cube: Cube, settings: &SolverSettings, limits: &Limits, shared: &
             time_limit: time_limit(limits),
             stop: Some(shared.optimal.clone()),
         };
-        let r = solver.solve_with_progress(
-            &cube,
-            &options,
-            &mut |m| {
-                shared.update(|s| {
-                    s.add(m);
-                    s.proven += 1;
-                    // In order of length, so the first one is a shortest.
-                    s.lower = s.lower.max(s.paths[0].len());
-                });
-                settle(shared, limits);
-            },
-            &mut |d| {
-                shared.update(|s| s.lower = s.lower.max(d));
-                settle(shared, limits);
-            },
-        );
+        let mut found = |m: &[Move]| {
+            shared.update(|s| {
+                s.add(m);
+                s.proven += 1;
+                // In order of length, so the first one is a shortest.
+                s.lower = s.lower.max(s.paths[0].len());
+            });
+            settle(shared, limits);
+        };
+        let mut depth = |d: usize| {
+            shared.update(|s| s.lower = s.lower.max(d));
+            settle(shared, limits);
+        };
+        let r = match (goal_solver, solver) {
+            (Some(goal), _) => goal.solve_with_progress(&options, &mut found, &mut depth),
+            (None, Some(solver)) => {
+                solver.solve_with_progress(&task.query.cube, &options, &mut found, &mut depth)
+            }
+            (None, None) => unreachable!("a goal has its solver"),
+        };
         shared.update(|s| {
             s.lower = s.lower.max(r.lower_bound);
             s.complete |= r.finished;
@@ -590,7 +640,7 @@ mod tests {
     use hypersolve_core::notation::parse_sequence;
 
     fn finish(p: &Problem, settings: &SolverSettings, limits: &Limits) -> Status {
-        let search = Search::start(p.cube().unwrap(), settings, limits);
+        let search = Search::start(p.query().unwrap(), settings, limits);
         loop {
             let s = search.status();
             if !s.is_running() {
@@ -690,6 +740,34 @@ mod tests {
         };
         let s = finish(&p, &fast_only, &near);
         assert!(s.exhausted && s.paths.is_empty(), "{s:?}");
+
+        // To a goal: both searches agree, and each does alone.
+        let mut p = p;
+        p.to.base = Base::Painted;
+        p.to.painting = hypersolve_core::oracle::Oracle::SOLVED.stickers().map(Some);
+        p.to.painting[16..].fill(None);
+        let mut distance = None;
+        for (fast, optimal) in [(true, true), (false, true), (true, false)] {
+            let settings = SolverSettings {
+                fast,
+                optimal,
+                ..on.clone()
+            };
+            let limits = Limits {
+                wanted: 1,
+                ..limits
+            };
+            let s = finish(&p, &settings, &limits);
+            assert_eq!(s.complete, optimal, "{s:?}");
+            // Proven by the first, and all the last has to do is get there.
+            let d = *distance.get_or_insert(s.upper().unwrap());
+            assert!(s.upper() >= Some(d) && (!optimal || s.upper() == Some(d)));
+            assert!(optimal || s.exhausted, "{s:?}");
+            let path = p.path(&s.paths[0]).unwrap();
+            let end = after(p.from.state().unwrap(), &path).stickers().map(Some);
+            assert_eq!(end[..16], p.to.painting[..16]);
+        }
+        p.to = Endpoint::default();
 
         // Changing tables replaces them; unloading frees them.
         let large = loaded_bytes().1;

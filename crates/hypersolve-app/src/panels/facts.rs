@@ -59,6 +59,10 @@ type Fact = (&'static str, String, &'static str);
 
 impl Details {
     pub fn ui(&mut self, ui: &mut egui::Ui, end: &Endpoint) {
+        if end.open_start().is_some() {
+            ui.label("Partly painted, so it isn't one state.");
+            return;
+        }
         let state = match end.state() {
             Ok(o) => o,
             Err(e) => {

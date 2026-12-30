@@ -3,11 +3,11 @@
 use std::time::Duration;
 
 use eframe::egui::{self, RichText, vec2};
-use hypersolve_core::{Cube, Move};
+use hypersolve_core::Move;
 
 use crate::app::Settings;
 use crate::panels::paths::PathList;
-use crate::problem::Problem;
+use crate::problem::{Problem, Query};
 use crate::search::{self, Limits, Phase, Search, Status};
 
 /// The color of good news.
@@ -26,7 +26,7 @@ pub fn ui(
     ui: &mut egui::Ui,
     problem: &Problem,
     // What to search, or why it can't be.
-    cube: Result<Cube, String>,
+    query: Result<Query, String>,
     settings: &mut Settings,
     search: Option<&Search>,
     picked: Option<&[Move]>,
@@ -52,18 +52,24 @@ pub fn ui(
                 action = Some(Action::Stop);
             }
         } else if ui
-            .add_enabled(cube.is_ok(), button("Find paths"))
+            .add_enabled(query.is_ok(), button("Find paths"))
             .on_hover_text("Ctrl+Enter")
             .clicked()
         {
             action = Some(Action::Find);
         }
     });
-    let ready = cube.is_ok();
-    match cube {
+    let ready = query.is_ok();
+    match query {
         // Known without a search.
-        Ok(cube) if cube.is_solved() => {
-            ui.colored_label(GOOD, "From and To are the same state");
+        Ok(query) if query.is_met() => {
+            ui.colored_label(
+                GOOD,
+                match query.goal {
+                    Some(_) => "From already looks like To",
+                    None => "From and To are the same state",
+                },
+            );
         }
         Ok(_) => {}
         Err(e) => {

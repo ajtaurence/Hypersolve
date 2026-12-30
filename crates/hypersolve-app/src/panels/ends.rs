@@ -140,6 +140,8 @@ impl Ends {
         shown: bool,
         ready: bool,
     ) -> Option<Action> {
+        // An open painting can be reached, but nothing else can be done from it.
+        let reachable = ready && e.shown_start().is_ok();
         let ready = ready && e.start().is_ok();
         let mut action = None;
         ui.horizontal(|ui| {
@@ -156,7 +158,7 @@ impl Ends {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("Edit ⏷", |ui| {
-                    action = action.or(edit_menu(ui, end, e, ready));
+                    action = action.or(edit_menu(ui, end, e, reachable));
                 });
                 if ui
                     .add_enabled(ready && !e.twists.is_empty(), egui::Button::new("Shorten"))
@@ -207,7 +209,7 @@ impl Ends {
 }
 
 /// Tools for an end's twists.
-fn edit_menu(ui: &mut egui::Ui, end: End, e: &mut Endpoint, ready: bool) -> Option<Action> {
+fn edit_menu(ui: &mut egui::Ui, end: End, e: &mut Endpoint, reachable: bool) -> Option<Action> {
     let mut action = None;
     let any = !e.twists.is_empty();
     let item =
@@ -240,7 +242,7 @@ fn edit_menu(ui: &mut egui::Ui, end: End, e: &mut Endpoint, ready: bool) -> Opti
     }
     ui.separator();
     if ui
-        .add_enabled(ready, egui::Button::new("Find twists from solved"))
+        .add_enabled(reachable, egui::Button::new("Find twists from solved"))
         .on_hover_text("Twists that bring a solved puzzle to this state, such as a scramble")
         .clicked()
     {

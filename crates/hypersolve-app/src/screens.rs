@@ -10,6 +10,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use hypersolve_core::Move;
 use hypersolve_core::notation::parse_sequence;
+use hypersolve_core::stickers::Painting;
 
 use crate::app::App;
 use crate::panels::paths::PathList;
@@ -296,6 +297,65 @@ fn twists_can_change_under_an_unfinished_painting() {
     assert_eq!(h.state_mut().problem().from.twists, uf);
 }
 
+/// To may be left partly open, and twisted like that; From may not.
+#[test]
+fn to_can_be_painted_in_part() {
+    let mut h = plain();
+    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    let some: Painting = std::array::from_fn(|i| (i < 16).then(|| solved[i]));
+    let find = |h: &mut Harness<'_, App>| {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+        settle(h);
+    };
+    h.get_all_by_label("Painted").nth(1).unwrap().click();
+    settle(&mut h);
+    assert!(h.query_by_label("To: Nothing is painted yet").is_some());
+    h.state_mut().problem().to.painting = some;
+    settle(&mut h);
+    let done = "From already looks like To";
+    assert!(h.query_by_label(done).is_some());
+    click(&mut h, "Twist");
+    h.state_mut().problem().to.twists = parse_sequence("RU").unwrap();
+    settle(&mut h);
+    assert!(h.query_by_label(done).is_none());
+    find(&mut h);
+    assert!(h.query_by_label("Distance").is_some());
+    // Another goal needs another search.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "To")
+        .click();
+    settle(&mut h);
+    assert!(h.query_by_label("To before its 1 twist").is_some());
+    h.state_mut().problem().to.painting[..4].fill(None);
+    settle(&mut h);
+    assert!(h.query_by_label("Distance").is_none());
+
+    click(&mut h, "⇄");
+    assert!(
+        h.query_by_label("From: 52 stickers still to paint")
+            .is_some()
+    );
+}
+
+/// The path shown keeps up with how the ends are held.
+#[test]
+fn a_shown_path_follows_rotations() {
+    let mut h = plain();
+    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    let to = &mut h.state_mut().problem().to;
+    to.base = crate::problem::Base::Painted;
+    to.painting = std::array::from_fn(|i| (i < 4).then(|| solved[i]));
+    h.state_mut().problem().from.twists = parse_sequence("xy").unwrap();
+    settle(&mut h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    settle(&mut h);
+    let from = |h: &mut Harness<'_, App>| h.state_mut().shown_state().stickers();
+    let before = from(&mut h);
+    h.state_mut().problem().from.twists = parse_sequence("yx").unwrap();
+    settle(&mut h);
+    assert_ne!(from(&mut h), before);
+    assert!(h.query_by_label("Distance").is_some());
+}
+
 #[test]
 #[ignore = "renders with wgpu and loads solver tables; writes target/screens"]
 fn screens() {
@@ -350,6 +410,24 @@ fn screens() {
     click(&mut h, "Find paths");
     finish(&mut h);
     save(&mut h, "6-random");
+
+    // Two cells' colors, from the same random state.
+    h.get_all_by_label("Painted").nth(1).unwrap().click();
+    settle(&mut h);
+    click(&mut h, "As solved");
+    save(&mut h, "9-goal-blank");
+    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    h.state_mut().problem().to.painting = std::array::from_fn(|i| (i % 4 == 3).then(|| solved[i]));
+    save(&mut h, "9a-goal");
+    h.state_mut().problem().to.twists = parse_sequence("RU").unwrap();
+    settle(&mut h);
+    click(&mut h, "Twist");
+    save(&mut h, "9b-goal-twisted");
+    click(&mut h, "Find paths");
+    finish(&mut h);
+    h.key_press(egui::Key::End);
+    save(&mut h, "9c-goal-path");
+
     click(&mut h, "⚙ Settings");
     save(&mut h, "7-settings");
 

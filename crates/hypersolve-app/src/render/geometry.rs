@@ -17,6 +17,7 @@
 use eframe::egui::{Color32, Pos2, Rect, Vec2, pos2};
 use hypersolve_core::geometry::{N_POSITIONS, position_vector};
 use hypersolve_core::oracle::Oracle;
+use hypersolve_core::stickers::{Painting, sticker};
 use hypersolve_core::{Face, Layer, SignedPerm, Twist};
 use serde::{Deserialize, Serialize};
 
@@ -635,8 +636,11 @@ impl Projector {
     }
 }
 
+/// The color of an unpainted sticker.
+pub const BLANK: Color32 = Color32::from_gray(70);
+
 /// Every visible sticker face of `oracle` (with `motion` applied), in the order to
-/// paint them, in `rect`.
+/// paint them, in `rect`. A solved puzzle has the colors of `painting`, if there is one.
 pub fn project(
     oracle: &Oracle,
     motion: Option<Motion>,
@@ -644,8 +648,15 @@ pub fn project(
     proj: &Projection,
     style: &Style,
     rect: Rect,
+    painting: Option<&Painting>,
 ) -> Vec<Quad> {
-    let color = |id: StickerId| style.colors[id.home as usize];
+    let color = |id: StickerId| {
+        let shown = match painting {
+            Some(p) => p[sticker(id.piece, id.home.axis() as usize)],
+            None => Some(id.home),
+        };
+        shown.map_or(BLANK, |c| style.colors[c as usize])
+    };
     project_with(oracle, motion, camera, proj, style, rect, &color)
 }
 
@@ -898,6 +909,7 @@ pub mod tests {
             &Projection::default(),
             &Style::default(),
             rect,
+            None,
         );
         // 56 stickers are shown (O's 8 hidden), each with 1 to 3 faces towards us.
         let stickers: std::collections::HashSet<_> = quads.iter().map(|q| q.sticker).collect();
@@ -952,6 +964,7 @@ pub mod tests {
             &Projection::default(),
             &Style::default(),
             rect,
+            None,
         );
         let key = |p: Pos2| ((p.x * 10.0).round() as i32, (p.y * 10.0).round() as i32);
         let mut a: Vec<_> = quads.iter().flat_map(|q| q.points.map(key)).collect();
@@ -1046,7 +1059,7 @@ pub mod tests {
     fn faces_are_convex_with_area_and_on_screen() {
         let rect = Rect::from_center_size(Pos2::ZERO, eframe::egui::vec2(500.0, 500.0));
         for (o, m, camera, proj) in views() {
-            for q in project(&o, m, &camera, &proj, &Style::default(), rect) {
+            for q in project(&o, m, &camera, &proj, &Style::default(), rect, None) {
                 let p = q.points;
                 assert!(signed_area(&p) >= 1.0, "{camera:?} {proj:?}");
                 for i in 0..4 {
@@ -1076,7 +1089,7 @@ pub mod tests {
         // onto I and stickers intersect: no paint order is right, so skip it.
         for (o, m, camera, proj) in views().into_iter().filter(|v| v.3.fov_4d > 10.0) {
             let (w0, c0) = (wrong, covered);
-            let quads = project(&o, m, &camera, &proj, &Style::default(), rect);
+            let quads = project(&o, m, &camera, &proj, &Style::default(), rect, None);
             let (eye, _) = Projector::new(&camera, &proj, rect).ray(Pos2::ZERO);
             let ray = |p| Projector::new(&camera, &proj, rect).ray(p).1;
             for i in 0..60 {

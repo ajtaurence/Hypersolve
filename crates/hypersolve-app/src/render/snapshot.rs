@@ -25,7 +25,7 @@ pub fn svg(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\">\
          <rect width=\"100%\" height=\"100%\" fill=\"#1b1b1b\"/>"
     );
-    for q in project(oracle, motion, camera, proj, &Style::default(), rect) {
+    for q in project(oracle, motion, camera, proj, &Style::default(), rect, None) {
         let points: Vec<String> = q
             .points
             .iter()

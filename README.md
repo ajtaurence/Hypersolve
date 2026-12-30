@@ -51,6 +51,7 @@ Set **From** to the state you have and **To** to the state you want, then press
 |---|---|
 | Solve a scramble | Type or paste it into From |
 | Solve a puzzle in your hands | Choose Painted in From and copy its stickers |
+| Solve only some pieces or colors | Choose Painted in To and paint what you want; blank stickers can be any color |
 | Shorten a sequence | Type it into From and press Shorten |
 | Get from one state to another | Set both From and To |
 | Make a random-state scramble | Choose Random in To, with no twists after it, and find paths from solved |
@@ -116,7 +117,8 @@ The [design notes](docs/design/README.md) have the details and measurements.
 
 ## Goals
 
-- **Partial goals**: solve some pieces and ignore the rest, such as orientation only.
+- **Partial goals**: several colors for one sticker, such as for orienting pieces, and
+  shorter paths to goals far away.
 - **Restricted moves**: search with only the twists you allow.
 - **[Hyperspeedcube](https://hypercubing.xyz/software/hyperspeedcube/) logs**: import a
   solve, and see where it could have been shorter.

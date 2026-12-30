@@ -16,6 +16,10 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "Looks for twists that lead from one to the other. With To solved, that solves From.",
             ),
             (
+                "Solve only some of it",
+                "Choose Painted in To and paint only what you want. Blank stickers can be any color, and the puzzle can end up held any way; the path ends with the rotation that makes it look as painted. The distance is to the nearest state that does.",
+            ),
+            (
                 "Distance",
                 "The length of the shortest path. The solver lowers the top of the range and the exhaustive search raises the bottom. When they meet, the path is optimal. For far apart states that can take too long to happen.",
             ),
@@ -67,7 +71,11 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "Paint",
                 "Pick a color (or press R L U D F B O I) and click stickers.",
             ),
-            ("Erase", "Right-click a sticker, or press E for the eraser."),
+            (
+                "As solved",
+                "Paints the colors of a solved puzzle (or press S). A click can paint a sticker, a whole piece, or the eight stickers of a cell.",
+            ),
+            ("Erase", "Right-click, or press E for the eraser."),
             (
                 "Forced colors",
                 "Colors with only one possibility are shown pale and count toward the state. Fill in forced paints them.",

@@ -26,12 +26,15 @@ another**, or bound how long the shortest is. So that is the window:
   in From and its seed in To. The results say when the two are the same state, without a
   search. Edit → Find twists from solved sets up From solved for any end.
 - **Continue from here** makes a path's current step the new From.
+- **Partial goals** are To painted with blanks, which can be any color
+  ([goals.md](goals.md)). Its twists move the painted stickers and the blanks along. Forced
+  colors count as painted. From has to be one state, so there blanks are still to paint.
 - **Tools** on an end's twists (Edit menu): invert, mirror, merge and cancel, copy
   (Standard or MC4D), and Details (order, symmetry class, index and so on).
 
-`Problem::cube` is `To⁻¹` then `From` with To normalized, so a search's results stay
-valid however either end is held; `Problem::path` turns a solution into physical
-twists of From. A path ends with a whole-puzzle rotation if To needs it to match
+`Problem::query` is `To⁻¹` then `From` with To normalized (or, for a partial goal, From and
+the goal), so a search's results stay valid however either end is held; `Problem::path`
+turns a solution into physical twists of From. A path ends with a whole-puzzle rotation if To needs it to match
 exactly, unless To is solved.
 
 ## Searching
@@ -40,7 +43,11 @@ exactly, unless To is solved.
 short paths, and the optimal one rules out lengths and lists the shortest. When the
 two meet, the path is optimal and the search stops, unless more than one of the
 shortest paths was asked for. Both obey the limits on path length and time. With a
-length limit, finishing without a path proves that none exists.
+length limit, the exhaustive search finishing without a path proves that none exists.
+
+For a partial goal the two run `GoalSolver::improve` and `GoalSolver::solve_with_progress`,
+with one set of tables made for the goal. The fast solver's tables are used too, but not the
+optimal solver's.
 
 Paths are listed in full under a heading for each length, and only as many as were asked
 for: the fast solver leaves longer ones on its way to a short one. The list (`paths.rs`)
@@ -94,8 +101,8 @@ Ctrl-click there only changes the view, since a painting has no twists to record
 
 ## Not done
 
-- **Partial goals** ("solve these pieces, ignore the rest"): To could be a painting
-  with blanks. Needs new solver work.
+- **Several colors for one sticker** in a partial goal, such as "O or I", for orienting
+  pieces. The solver takes any set of colors; painting them needs a design.
 - **Limiting the moves allowed.** Filtering results is easy; searching that way needs
   tables for those moves.
 - Importing Hyperspeedcube logs, and showing the distance at each step of a solve.
