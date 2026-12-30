@@ -3,6 +3,8 @@
 //! A [`Goal`] says which colors each sticker may be, such as a painting with blanks: a
 //! state meets it if, turned as a whole in some way, every sticker is one of its colors.
 
+use std::ops::ControlFlow;
+
 use std::sync::LazyLock;
 
 use rand::seq::SliceRandom;
@@ -95,6 +97,19 @@ impl Fillings {
             *b = *b & 15 | (set.trailing_zeros() as u8) << 4;
         }
         Some(state_of(&bytes))
+    }
+
+    /// All of them, or `None` if there are more than `most`.
+    pub fn all(&self, most: usize) -> Option<Vec<Oracle>> {
+        let mut all = Vec::new();
+        let done = visit(&self.pieces, &Order::default(), &mut |bytes| {
+            all.push(state_of(bytes));
+            match all.len() > most {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        });
+        done.is_continue().then_some(all)
     }
 }
 
@@ -570,47 +585,73 @@ fn state_of(bytes: &[u8; N_POSITIONS]) -> Oracle {
 
 /// A byte of `pieces` for each position that make a state, if there are any.
 fn some_bytes(pieces: &[Pieces; N_POSITIONS], order: &Order) -> Option<[u8; N_POSITIONS]> {
-    /// Fills in the positions from `p` on, if that can be done. All that matters about those
-    /// before is which pieces they took, whether that is an odd permutation so far, and the
-    /// sum of their orientations in C3. `failed` has a bit for each of the last two, by the
-    /// pieces taken, so nothing is tried twice.
+    let mut found = None;
+    let _ = visit(pieces, order, &mut |bytes| {
+        found = Some(*bytes);
+        ControlFlow::Break(())
+    });
+    found
+}
+
+/// Calls `each` with every choice of a byte of `pieces` for each position that makes a state,
+/// until it breaks.
+fn visit(
+    pieces: &[Pieces; N_POSITIONS],
+    order: &Order,
+    each: &mut dyn FnMut(&[u8; N_POSITIONS]) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    /// Fills in the positions from `p` on, and returns whether that can be done. All that
+    /// matters about those before is which pieces they took, whether that is an odd
+    /// permutation so far, and the sum of their orientations in C3. `failed` has a bit for
+    /// each of the last two, by the pieces taken, so nothing is tried in vain twice.
     fn fill(
         pieces: &[Pieces; N_POSITIONS],
         order: &Order,
         (p, used, odd, turned): (usize, u16, bool, usize),
         failed: &mut [u8],
         bytes: &mut [u8; N_POSITIONS],
-    ) -> bool {
+        each: &mut dyn FnMut(&[u8; N_POSITIONS]) -> ControlFlow<()>,
+    ) -> ControlFlow<(), bool> {
         if p == N_POSITIONS {
-            return !odd && turned == 0;
+            let fits = !odd && turned == 0;
+            if fits {
+                each(bytes)?;
+            }
+            return ControlFlow::Continue(fits);
         }
         let bit = 1 << (3 * usize::from(odd) + turned);
         if failed[usize::from(used)] & bit != 0 {
-            return false;
+            return ControlFlow::Continue(false);
         }
+        let mut any = false;
         for h in order.homes.into_iter().filter(|h| used >> h & 1 == 0) {
             let odd = odd ^ ((used >> h).count_ones() % 2 == 1);
             for c in (0..3).map(|c| (c + order.classes[p]) % 3) {
-                let o = pieces[p][usize::from(h)] & CLASSES[c];
-                if o != 0 {
+                let mut o = pieces[p][usize::from(h)] & CLASSES[c];
+                while o != 0 {
                     bytes[p] = h | (o.trailing_zeros() as u8) << 4;
+                    o &= o - 1;
                     let next = (p + 1, used | 1 << h, odd, (turned + c) % 3);
-                    if fill(pieces, order, next, failed, bytes) {
-                        return true;
+                    if !fill(pieces, order, next, failed, bytes, each)? {
+                        // Nor with another orientation in the same class.
+                        break;
                     }
+                    any = true;
                 }
             }
         }
-        failed[usize::from(used)] |= bit;
-        false
+        if !any {
+            failed[usize::from(used)] |= bit;
+        }
+        ControlFlow::Continue(any)
     }
     // Most impossible ones are told by this alone.
-    if !has_matching(&homes(pieces)) {
-        return None;
+    if has_matching(&homes(pieces)) {
+        let mut bytes = [0; N_POSITIONS];
+        let start = (0, 0, false, 0);
+        fill(pieces, order, start, &mut [0; 1 << 16], &mut bytes, each)?;
     }
-    let mut bytes = [0; N_POSITIONS];
-    let start = (0, 0, false, 0);
-    fill(pieces, order, start, &mut [0; 1 << 16], &mut bytes).then_some(bytes)
+    ControlFlow::Continue(())
 }
 
 /// What is at each position, as bytes of a [`Cube`] (not normalized).
@@ -801,6 +842,29 @@ mod tests {
             }
         }
         assert!(seen.len() > 1800, "{}", seen.len());
+    }
+
+    #[test]
+    fn counts_the_ways_to_fill_in() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(6);
+        // With `n` pieces unknown, half their arrangements with a third of their turns.
+        let solved = Oracle::SOLVED.stickers();
+        for (n, ways) in [(1, 4), (2, 48), (3, 1728)] {
+            let colors = std::array::from_fn(|i| match i / 4 < n {
+                true => ANY,
+                false => 1 << solved[i] as u8,
+            });
+            let fillings = Goal::new(colors).fillings();
+            let all = fillings.all(ways).unwrap();
+            assert!(fillings.all(ways - 1).is_none());
+            assert!(all.iter().all(|s| s.to_cube().validate().is_ok()));
+            let all: std::collections::HashSet<_> = all.iter().map(bytes_of).collect();
+            assert_eq!(all.len(), ways);
+            for _ in 0..100 {
+                assert!(all.contains(&bytes_of(&fillings.random(&mut rng).unwrap())));
+            }
+        }
+        assert!(Goal::new([ANY; N_STICKERS]).fillings().all(5000).is_none());
     }
 
     /// Finding a start for what twists do agrees with twisting states that look right.

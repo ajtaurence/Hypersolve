@@ -646,6 +646,43 @@ impl OptimalSolver {
         }
     }
 
+    /// About how many nodes it takes to search length `d` of one state with a filter of this
+    /// radius.
+    pub(crate) fn cost(radius: u8, d: usize) -> f64 {
+        // Two moves are always made, and each way on takes the three hashes of the other
+        // cells. Past the reach of the filter, every further move is one of about 61.
+        let past = d as f64 - f64::from(radius) - 1.0;
+        4e5 + 2.2 * 61f64.powf(past)
+    }
+
+    /// Calls `on_solution` with every solution of exactly `d` moves, whether or not there are
+    /// shorter ones, until one of `stops` is set or the `deadline` passes. Returns the number
+    /// of nodes.
+    pub(crate) fn of_length(
+        &self,
+        cube: &Cube,
+        d: usize,
+        threads: usize,
+        deadline: Option<Instant>,
+        stops: [Option<&AtomicBool>; 2],
+        on_solution: &mut (dyn FnMut(&[Move]) + Send),
+    ) -> u64 {
+        if self.lower_bound(cube) > d {
+            return 0;
+        }
+        let shared = Shared {
+            stop: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            deadline,
+            external_stop: stops[0],
+            user_stop: stops[1],
+            wanted: usize::MAX,
+            found: Mutex::new(Vec::new()),
+            on_solution: Mutex::new(on_solution),
+        };
+        self.iteration(cube, d as u8, threads, self.views(), &shared)
+    }
+
     /// One IDA* iteration: every solution of exactly `d` moves, split over threads by
     /// the first moves.
     fn iteration(

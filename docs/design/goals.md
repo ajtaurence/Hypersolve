@@ -48,15 +48,40 @@ that the goal is about (`Goal::stand_in`), and if just one end is open, from the
 
 ## Two searches
 
-- **`solve`** goes through one length after another, as the optimal solver does.
+- **`solve`** goes through one length after another, as the optimal solver does. With little
+  left open, it hands over to that solver (see below).
 - **`improve`** is a beam search: the children of the best 2^10 nodes of each length (then
   2^12 and so on), by the sum of the bounds, until one is in the `Near` table. After each
-  width, while nothing of 13 or shorter is known, it spends as long again on filling in the
+  width, while nothing of 9 or shorter is known, it spends as long again on filling in the
   blanks at random and having the fast solver go there. No such state is known to be
   better than another, so each only gets the start of the two-phase search, about a
   millisecond on one thread, and thousands are tried. Going on for 0.3 s with each found paths about
-  2 longer. A state that comes up again is searched further. If there are only a few, the full
-  fast solver takes one at random for a second at a time.
+  2 longer. A state that comes up again is searched further. If there are at most 8, the
+  full fast solver takes each in turn, for longer every time.
+
+## Little left open
+
+Some patterns say so much that no short sequence can be expected, but still leave too many to
+go through: say, last layer algorithms that place six pieces and may turn the other two any
+way. The tables here reach 4 moves from the start and there are 45 times as many nodes with every
+move, so 9 moves take 10 s and 10 are out of reach. But there are only 3 ways to fill such a pattern in,
+and the optimal solver's tables reach 7 moves for any one state. So `solve` lists all ways to fill in both
+ends (if it is given that solver), up to 65,536 of them (`Fillings::all`), and has the optimal solver search each,
+one length after another, from the length at which that takes less time. That is guessed from
+the number of nodes: about 400,000 for each way up to 9 moves, 10^6 for 10 and 3 * 10^7 for 11, at
+four times the speed. The optimal solver's tables are only loaded if it comes to that.
+
+`bench_patterns` tries last layer algorithms, with the first layer kept. The rest is as described, with 3 random
+cases of each and 4 s for either search. "One case" is what the fast solver finds for one random way to fill in the pattern:
+
+| Pattern | Ways | Shortest | Proven | Found by `improve` | One case |
+|---|---|---|---|---|---|
+| Orient all eight | many | 7 | at once | 7 | 13–16 |
+| Oriented; place four, the others anywhere | 324 | 8–9 | 0 to 0.3 s | the same | 11–13 |
+| The same for five | 27 | 9–11 | 0.1 to 1.3 s | the same | 12–13 |
+| The same for six | 3 | 10–12 | 0.3 to 1 s | the same | 10–13 |
+
+Without handing over, none longer than 9 was proven.
 
 Random states, 16 threads, searches of 2 s after the setup:
 

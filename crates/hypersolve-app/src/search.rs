@@ -433,7 +433,7 @@ fn run_optimal(task: &Task, settings: &SolverSettings, limits: &Limits, shared: 
     while shared.status().fast == Phase::Loading && !shared.dropped() {
         std::thread::sleep(Duration::from_millis(5));
     }
-    // A goal has tables of its own.
+    // A goal has tables of its own, and only needs these if little is open.
     let solver = match &task.query {
         Query::Solve(cube) => match optimal_solver(settings, &|| !shared.dropped()) {
             Some(solver) => Some((solver, cube)),
@@ -447,6 +447,7 @@ fn run_optimal(task: &Task, settings: &SolverSettings, limits: &Limits, shared: 
             s.optimal = Phase::Running;
             begin(s);
         });
+        let deadline = time_limit(limits).and_then(|t| Instant::now().checked_add(t));
         let options = OptimalOptions {
             threads: settings.optimal_threads.unwrap_or_else(cpus),
             max_solutions: limits.wanted.max(1),
@@ -468,7 +469,15 @@ fn run_optimal(task: &Task, settings: &SolverSettings, limits: &Limits, shared: 
             settle(shared, limits);
         };
         let r = match (goal_solver, solver) {
-            (Some(goal), _) => goal.solve_with_progress(&options, &mut found, &mut depth),
+            (Some(goal), _) => {
+                let load = || {
+                    shared.update(|s| s.optimal = Phase::Loading);
+                    let solver = optimal_solver_until(settings, &shared.optimal, deadline);
+                    shared.update(|s| s.optimal = Phase::Running);
+                    solver
+                };
+                goal.solve_with_progress(&options, Some(&load), &mut found, &mut depth)
+            }
             (None, Some((solver, cube))) => {
                 solver.solve_with_progress(cube, &options, &mut found, &mut depth)
             }
@@ -666,6 +675,25 @@ fn optimal_solver(
             OptimalSolver::new(OptimalTables::load_with(store, options, config))
         })
     })
+}
+
+/// The same, but only waited for until `stop` is set or the `deadline` passes.
+fn optimal_solver_until(
+    settings: &SolverSettings,
+    stop: &Stop,
+    deadline: Option<Instant>,
+) -> Option<Arc<OptimalSolver>> {
+    let loading = std::thread::spawn({
+        let (settings, stop) = (settings.clone(), stop.clone());
+        move || optimal_solver(&settings, &|| !stop.is_stopped())
+    });
+    while !loading.is_finished() {
+        if stop.is_stopped() || deadline.is_some_and(|d| Instant::now() >= d) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    loading.join().ok().flatten()
 }
 
 #[cfg(test)]

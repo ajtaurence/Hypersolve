@@ -13,7 +13,8 @@
 //! where such a state is wanted is finished by walking down its distances.
 //!
 //! - [`GoalSolver::solve`] goes through one length after another, for the shortest
-//!   sequences and proven lower bounds.
+//!   sequences and proven lower bounds. If there are few enough ways to fill in what is open,
+//!   the [`OptimalSolver`] can search each of them, which is far quicker.
 //! - [`GoalSolver::improve`] goes on from the most promising nodes of each length only,
 //!   more of them each time, for short sequences where a search of them all is hopeless.
 //!   That finds little if the goal is far. Then it fills in what is open at random, many
@@ -22,8 +23,8 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hypersolve_core::a4::MUL;
@@ -36,7 +37,7 @@ use hypersolve_tables::h1_ball::RADIUS;
 use rand::rngs::ThreadRng;
 
 use crate::fast::{FastOptions, FastSolver};
-use crate::optimal::{OptimalOptions, OptimalResult};
+use crate::optimal::{DistanceTable, OptimalOptions, OptimalResult, OptimalSolver};
 use crate::stop::{Stop, StopOnPanic};
 use crate::two_phase::ROUNDS;
 
@@ -51,13 +52,25 @@ const LARGEST_LAYER: usize = 400_000;
 /// Tests use a small table, to be quick and to search beyond it.
 const LARGEST_NEAR: usize = if cfg!(test) { 40_000 } else { 40_000_000 };
 
+/// With more ways to fill in what is open, they aren't searched one by one.
+const MOST_WAYS: usize = 1 << 16;
+
+/// Lengths whose search takes fewer nodes than this are searched as they are.
+const QUICK: f64 = 1e7;
+
+/// How many times as long as the length before it one takes to search, about.
+const GROWTH: f64 = 45.0;
+
+/// How many nodes the optimal solver searches in the time this one searches one.
+const OPTIMAL_SPEED: f64 = 4.0;
+
 /// The least time to spend at once on filling in what is open.
 const FILL_TIME: Duration = Duration::from_millis(300);
 
 /// Sequences this short are hardly found by filling in what is open.
-const FILL_ABOVE: usize = 13;
+const FILL_ABOVE: usize = 9;
 
-/// With this many states that look like the goal or fewer, each is searched in full.
+/// With this many ways to fill in what is open or fewer, each is searched in full.
 const FEW: usize = 8;
 /// For how long at once.
 const FEW_TIME: Duration = Duration::from_secs(1);
@@ -378,6 +391,24 @@ impl Shared<'_> {
         }
         self.stop.load(Ordering::Relaxed)
     }
+
+    /// Records sequences to the goal, of the length being searched.
+    fn add(&self, paths: Vec<Vec<Move>>) {
+        let mut all = self.found.lock().unwrap();
+        for path in paths {
+            if all.len() < self.wanted && !all.contains(&path) {
+                (self.on_solution.lock().unwrap())(&path);
+                all.push(path);
+                if self.user_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    self.check();
+                    return;
+                }
+            }
+        }
+        if all.len() >= self.wanted {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Part of a sequence, from the end.
@@ -466,22 +497,8 @@ impl Worker<'_, '_> {
         if found.is_empty() {
             return;
         }
-        let s = self.shared;
-        let mut all = s.found.lock().unwrap();
-        for path in found {
-            if all.len() < s.wanted && !all.contains(&path) {
-                (s.on_solution.lock().unwrap())(&path);
-                all.push(path);
-                if s.user_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                    self.stopped = s.check();
-                    break;
-                }
-            }
-        }
-        if all.len() >= s.wanted {
-            s.stop.store(true, Ordering::Relaxed);
-            self.stopped = true;
-        }
+        self.shared.add(found);
+        self.stopped = self.shared.stop.load(Ordering::Relaxed);
     }
 }
 
@@ -631,15 +648,20 @@ impl GoalSolver {
     /// on the way are left out. If the goal is met from the start, the first is empty, and the
     /// others are ways to leave it and come back.
     pub fn solve(&self, options: &OptimalOptions) -> OptimalResult {
-        self.solve_with_progress(options, &mut |_| {}, &mut |_| {})
+        self.solve_with_progress(options, None, &mut |_| {}, &mut |_| {})
     }
 
     /// Like [`GoalSolver::solve`], calling `on_solution` with each solution as it is found
     /// (in order of length), and `on_depth(d)` before searching length `d`, until one is
     /// found.
+    ///
+    /// If little is left open, its tables are no match for those of the optimal solver, which
+    /// can search every way to fill it in instead. `optimal` is called for one when that is
+    /// quicker.
     pub fn solve_with_progress(
         &self,
         options: &OptimalOptions,
+        optimal: Option<Load<'_>>,
         on_solution: &mut (dyn FnMut(&[Move]) + Send),
         on_depth: &mut dyn FnMut(usize),
     ) -> OptimalResult {
@@ -657,6 +679,13 @@ impl GoalSolver {
         let first = usize::from(self.bound(&Cube::SOLVED));
         let mut lower = first;
         let mut nodes = 0;
+        let threads = options.threads.clamp(1, MOST_THREADS);
+        let mut each = Each {
+            optimal,
+            solver: None,
+            ways: None,
+            nodes: 0.0,
+        };
         for d in first..=max_length {
             if shared.check() {
                 break;
@@ -666,7 +695,19 @@ impl GoalSolver {
                 lower = d;
                 on_depth(d);
             }
-            nodes += self.iteration(d, options.threads.clamp(1, MOST_THREADS), &shared);
+            nodes += match each.quicker(self, d) {
+                Some((solver, ways)) => {
+                    let nodes = self.each(solver, ways, d, threads, &shared);
+                    // Had it been searched the other way.
+                    each.nodes *= GROWTH;
+                    nodes
+                }
+                None => {
+                    let nodes = self.iteration(d, threads, &shared);
+                    each.nodes = nodes as f64 * GROWTH;
+                    nodes
+                }
+            };
             if shared.stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -744,6 +785,60 @@ impl GoalSolver {
             }
         });
         nodes.into_inner()
+    }
+
+    /// Every way to fill in what is open, as a state to solve, and how the start is held.
+    /// `None` if there are more than `most`.
+    fn ways(&self, most: usize) -> Option<Vec<(Cube, SignedPerm)>> {
+        let starts = match &self.start {
+            Start::State(state) => vec![*state],
+            Start::Open(from, _) => from.fillings().all(most)?,
+        };
+        let ends = self.goal.fillings().all(most)?;
+        // The same ones held another way are no others.
+        let ends: HashSet<Cube> = ends.iter().map(|end| end.to_cube().inverse()).collect();
+        if starts.len().saturating_mul(ends.len()) > most {
+            return None;
+        }
+        let way = |from: &Oracle, end: &Cube| (end.then(&from.to_cube()), from.pieces[15]);
+        let mut ways: Vec<_> = starts
+            .iter()
+            .flat_map(|from| ends.iter().map(move |end| way(from, end)))
+            .collect();
+        let mut seen = HashSet::new();
+        ways.retain(|way| seen.insert(*way));
+        Some(ways)
+    }
+
+    /// Every sequence of exactly `d` moves, by those that solve each of `ways`.
+    fn each(
+        &self,
+        solver: &OptimalSolver,
+        ways: &[(Cube, SignedPerm)],
+        d: usize,
+        threads: usize,
+        shared: &Shared<'_>,
+    ) -> u64 {
+        let mut nodes = 0;
+        for (rest, held) in ways {
+            if shared.check() {
+                break;
+            }
+            let stops = [Some(&shared.stop), shared.user_stop];
+            nodes += solver.of_length(rest, d, threads, shared.deadline, stops, &mut |path| {
+                let (path, _) = to_moves(path.iter().map(|m| m.twist().conjugated(*held)));
+                if !(1..path.len()).any(|n| self.is_met_after(&path[..n])) {
+                    assert!(
+                        self.is_met_after(&path),
+                        "goal solver produced a wrong solution"
+                    );
+                    shared.add(vec![path]);
+                }
+            });
+        }
+        // The last one may have been cut short.
+        shared.check();
+        nodes
     }
 
     /// Looks for ever shorter sequences of at most `max_length` moves until `stop` is set or
@@ -995,6 +1090,49 @@ impl GoalSolver {
     }
 }
 
+/// Gives the optimal solver, if there is one to use.
+type Load<'a> = &'a dyn Fn() -> Option<Arc<OptimalSolver>>;
+
+/// Tells when it is quicker to search every way to fill in what is open by itself.
+struct Each<'a> {
+    /// `None` when it can't be.
+    optimal: Option<Load<'a>>,
+    solver: Option<Arc<OptimalSolver>>,
+    ways: Option<Vec<(Cube, SignedPerm)>>,
+    /// About how many nodes the next length takes otherwise.
+    nodes: f64,
+}
+
+impl Each<'_> {
+    /// The solver and the ways to search, if that is quicker for length `d`.
+    fn quicker(
+        &mut self,
+        goal: &GoalSolver,
+        d: usize,
+    ) -> Option<(&OptimalSolver, &[(Cube, SignedPerm)])> {
+        let load = self.optimal.filter(|_| self.nodes >= QUICK)?;
+        if self.ways.is_none() {
+            self.ways = goal.ways(MOST_WAYS);
+        }
+        let Some(ways) = &self.ways else {
+            self.optimal = None;
+            return None;
+        };
+        let quicker = |table: u8| {
+            let nodes = OptimalSolver::cost(table, d) * ways.len() as f64;
+            nodes < self.nodes * OPTIMAL_SPEED
+        };
+        if self.solver.is_none() && quicker(DistanceTable::Large.radius()) {
+            self.solver = load();
+            if self.solver.is_none() {
+                self.optimal = None;
+            }
+        }
+        let solver = self.solver.as_deref()?;
+        quicker(solver.tables().cells.radius()).then_some((solver, ways))
+    }
+}
+
 /// What [`GoalSolver::improve`] has found, and its search of states that look like the goal,
 /// filled in at random.
 struct Fill<'a> {
@@ -1027,12 +1165,9 @@ impl Fill<'_> {
         let mut rng = rand::rng();
         // Few states are worth all the time there is, and without its table, the quick search
         // finds nothing. Otherwise, only a first solution comes from here.
-        let some: HashSet<Cube> = (0..4 * FEW)
-            .map_while(|_| (!stopped()).then(|| self.random(&mut rng))?)
-            .map(|(rest, _)| rest)
-            .collect();
-        let few = some.len() <= FEW;
-        let until = until.map(|u| u + if few { FEW_TIME } else { Duration::ZERO });
+        let few = self.solver.ways(FEW);
+        let more = few.as_ref().map_or(Duration::ZERO, |_| FEW_TIME);
+        let until = until.map(|u| u + more);
         let until = match (until, self.deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -1045,27 +1180,45 @@ impl Fill<'_> {
                 || until.is_some_and(|u| Instant::now() >= u)
                 || over.load(Ordering::Relaxed)
         };
-        let mut first = self.best.load(Ordering::Relaxed) == MAX_LENGTH + 1;
-        while (few || first || !fast.has_two_phase()) && !done() {
-            first = false;
+        let solve = |rest: &Cube, held, time: Option<Duration>| {
             let left = until.map(|u| u.saturating_duration_since(Instant::now()));
             let options = FastOptions {
                 threads: self.threads,
                 max_length: Some(self.best.load(Ordering::Relaxed) - 1),
-                time_limit: match few {
-                    true if some.len() == 1 => left,
-                    true => Some(left.map_or(FEW_TIME, |l| l.min(FEW_TIME))),
-                    false => Some(left.map_or(FILL_TIME, |l| l.min(FILL_TIME))),
+                time_limit: match (time, left) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
                 },
                 stop: self.stop.cloned(),
                 ..FastOptions::default()
             };
+            let r = fast.solve(rest, &options);
+            if let Some(path) = r.solution {
+                self.found(&path, held);
+            }
+            r.exhausted
+        };
+        if let Some(mut few) = few {
+            // As long for each, and if there is no end to it, twice as long every time.
+            let mut time = match until {
+                Some(u) => u.saturating_duration_since(Instant::now()) / few.len().max(1) as u32,
+                None => FEW_TIME,
+            };
+            while !done() && !few.is_empty() {
+                let one = few.len() == 1;
+                // Until nothing shorter is left to find for it.
+                few.retain(|(rest, held)| done() || !solve(rest, *held, (!one).then_some(time)));
+                time = time.saturating_mul(2);
+            }
+            return;
+        }
+        let mut first = self.best.load(Ordering::Relaxed) == MAX_LENGTH + 1;
+        while (first || !fast.has_two_phase()) && !done() {
+            first = false;
             let Some((rest, held)) = self.random(&mut rng) else {
                 return;
             };
-            if let Some(path) = fast.solve(&rest, &options).solution {
-                self.found(&path, held);
-            }
+            solve(&rest, held, Some(FILL_TIME));
         }
         if done() {
             return;
@@ -1168,8 +1321,11 @@ struct Scored {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::optimal::OptimalTables;
     use hypersolve_core::Face;
     use hypersolve_core::stickers::Painting;
+    use hypersolve_tables::cell_filter::CellFilter;
+    use hypersolve_tables::class_ball::ClassBall;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     use std::collections::HashMap;
@@ -1424,6 +1580,68 @@ mod tests {
         }
         assert!(seen.iter().all(|&n| n >= 2), "{seen:?}");
         assert!((8..22).contains(&open), "{open}");
+    }
+
+    /// Searching every way to fill in what is open finds what searching for the goal does.
+    #[test]
+    fn each_way_by_itself_finds_the_same() {
+        let optimal = OptimalSolver::new(OptimalTables {
+            ball: ClassBall::build(1, 8),
+            cells: CellFilter::build(2, 1 << 20, 8),
+        });
+        let mut rng = StdRng::seed_from_u64(4);
+        let (mut found, mut open) = (0, 0);
+        for i in 0..12 {
+            let a = Cube::random(&mut rng);
+            let b = scramble(&mut rng, a, 3);
+            let mut painted = |c: &Cube, open: usize| {
+                let mut painting = Oracle::from_cube(c).stickers().map(Some);
+                for p in rand::seq::index::sample(&mut rng, 16, open) {
+                    painting[4 * p..4 * p + 4].fill(None);
+                }
+                Goal::painted(&painting)
+            };
+            let solver = match i % 3 {
+                0 => GoalSolver::new(&a, &painted(&b, 2), 8),
+                1 => GoalSolver::between(&painted(&a, 2), &painted(&b, 0), 8),
+                _ => GoalSolver::between(&painted(&a, 1), &painted(&b, 2), 8),
+            };
+            let solver = solver.unwrap();
+            open += u32::from(matches!(solver.start, Start::Open(..)));
+            let ways = solver.ways(MOST_WAYS).unwrap();
+            let mut shorter = HashSet::new();
+            for d in 1..=4 {
+                let search = |each: bool| -> HashSet<Cube> {
+                    let mut ignore = |_: &[Move]| {};
+                    let shared = Shared {
+                        stop: AtomicBool::new(false),
+                        timed_out: AtomicBool::new(false),
+                        deadline: None,
+                        user_stop: None,
+                        wanted: usize::MAX,
+                        found: Mutex::new(Vec::new()),
+                        on_solution: Mutex::new(&mut ignore),
+                    };
+                    match each {
+                        true => solver.each(&optimal, &ways, d, 8, &shared),
+                        false => solver.iteration(d, 8, &shared),
+                    };
+                    let paths = shared.found.into_inner().unwrap();
+                    assert!(paths.iter().all(|p| p.len() == d));
+                    paths.iter().map(|p| end(&Cube::SOLVED, p)).collect()
+                };
+                // Either may leave out longer ways to do the same.
+                let new = |mut ends: HashSet<Cube>| {
+                    ends.retain(|e| !shorter.contains(e));
+                    ends
+                };
+                let ends = new(search(true));
+                assert_eq!(ends, new(search(false)), "case {i}, length {d}");
+                found += ends.len();
+                shorter.extend(ends);
+            }
+        }
+        assert!(found >= 12 && open >= 6, "{found}, {open}");
     }
 
     /// Farther away, the search with the table around the start agrees with the one
