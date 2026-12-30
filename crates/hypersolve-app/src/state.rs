@@ -1,24 +1,16 @@
 //! The session: the puzzle as the user holds it, and how it got there.
 //!
 //! The puzzle is kept physically, as an [`Oracle`]: any twist of any cell or layer,
-//! and whole-puzzle rotations, change it directly. The solvers work on the normalized
-//! [`Cube`] (the reference piece at home), so the session also gives that, and turns
-//! a solver's moves back into physical twists through the current frame.
+//! and whole-puzzle rotations, change it directly.
 //!
 //! The timeline edits like text: the caret ([`Session::cursor`]) sits after the
 //! twists in effect, new twists go in at the caret, and deletions remove twists
 //! before or after it. Edits (not caret moves) can be undone and redone.
 //! Every change goes through these methods, so the history and the state never
 //! disagree.
-#![allow(
-    dead_code,
-    reason = "scramble and solver hooks are for the solve panel"
-)]
 
-use hypersolve::Scramble;
-use hypersolve_core::notation::{ParseTwistError, parse_sequence};
 use hypersolve_core::oracle::Oracle;
-use hypersolve_core::{Cube, Move, Notation, SignedPerm, Twist};
+use hypersolve_core::{Notation, Twist};
 
 /// The puzzle and its history, with undo and redo.
 #[derive(Clone, Debug)]
@@ -60,19 +52,6 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
         }
-    }
-
-    /// A session starting from a scramble's state.
-    pub fn from_scramble(scramble: Scramble) -> Session {
-        let mut start = Oracle::SOLVED;
-        for m in &scramble.moves {
-            start.twist(m.twist());
-        }
-        Session::starting_at(start, format!("Scramble {}", scramble.seed))
-    }
-
-    pub fn start(&self) -> &Oracle {
-        &self.start
     }
 
     pub fn start_label(&self) -> &str {
@@ -124,16 +103,6 @@ impl Session {
         &self.current
     }
 
-    /// The normalized state, for the solvers.
-    pub fn cube(&self) -> Cube {
-        self.current.to_cube()
-    }
-
-    /// The whole-puzzle rotation of the held puzzle relative to [`Session::cube`].
-    pub fn frame(&self) -> SignedPerm {
-        self.current.pieces[15]
-    }
-
     pub fn is_solved(&self) -> bool {
         self.current.is_solved()
     }
@@ -176,15 +145,6 @@ impl Session {
         }
     }
 
-    /// Applies solver moves (generators of the normalized state) to the held puzzle:
-    /// each becomes the physical twist it is in the current frame.
-    pub fn push_moves(&mut self, moves: &[Move]) {
-        for m in moves {
-            let t = m.twist().conjugated(self.frame());
-            self.push(t);
-        }
-    }
-
     /// Replaces the `n` twists before the caret with `new`, amending the last edit
     /// rather than making another (so one undo still takes back the whole edit).
     /// Animates as undoing the old twists, then doing the new.
@@ -205,15 +165,6 @@ impl Session {
             self.animation.push(t);
         }
         self.redo.clear();
-    }
-
-    /// Parses `text` (any accepted notation, mixed freely) and inserts it. Nothing
-    /// is inserted if any twist fails to parse.
-    pub fn push_text(&mut self, text: &str) -> Result<usize, ParseTwistError> {
-        let twists = parse_sequence(text)?;
-        let n = twists.len();
-        self.push_all(twists);
-        Ok(n)
     }
 
     /// Deletes the twist before the caret (undoing it on the puzzle), like
@@ -356,11 +307,6 @@ impl Session {
     pub fn take_animation(&mut self) -> Vec<Twist> {
         std::mem::take(&mut self.animation)
     }
-
-    /// The twists since the start, in the display notation.
-    pub fn twists_text(&self) -> String {
-        format_twists(self.twists())
-    }
 }
 
 /// How many of `twists` count as moves, rather than rotating the whole puzzle.
@@ -421,7 +367,7 @@ mod tests {
 
     /// The state after the caret's twists, from scratch.
     fn expected(s: &Session) -> Oracle {
-        let mut o = *s.start();
+        let mut o = s.start;
         for &t in s.twists() {
             o.twist(t);
         }
@@ -482,47 +428,6 @@ mod tests {
     }
 
     #[test]
-    fn solver_moves_apply_in_the_current_frame() {
-        // Rotations and twists of cells next to the reference piece leave a frame.
-        let mut s = scrambled(40);
-        assert_ne!(s.frame(), SignedPerm::IDENTITY);
-        let before = s.cube();
-        let moves: Vec<Move> = Move::all().step_by(5).collect();
-        s.push_moves(&moves);
-        assert_eq!(s.cube(), before.apply_all(moves.iter().copied()));
-    }
-
-    #[test]
-    fn a_solution_solves_the_held_puzzle() {
-        let mut s = scrambled(25);
-        // Solve by undoing, as generators: the inverse of the normalized state's
-        // generator sequence.
-        let (moves, _) = hypersolve_core::moves::to_moves(s.twists().to_vec());
-        let solution: Vec<Move> = moves
-            .iter()
-            .rev()
-            .map(|m| {
-                let t = m.twist().inverse();
-                Move::from_face_rotation(t.face(), t.rotation()).unwrap()
-            })
-            .collect();
-        s.push_moves(&solution);
-        assert!(s.is_solved());
-    }
-
-    #[test]
-    fn scrambles_start_from_their_state() {
-        let moves: Vec<Move> = Move::all().step_by(9).collect();
-        let key = hypersolve::scramble::Seed(Box::new([1, 2, 3]));
-        let s = Session::from_scramble(Scramble {
-            seed: key,
-            moves: moves.clone(),
-        });
-        assert_eq!(s.cube(), Cube::SOLVED.apply_all(moves));
-        assert!(s.twists().is_empty() && !s.can_step_back());
-    }
-
-    #[test]
     fn goto_moves_along_the_timeline() {
         let mut s = scrambled(12);
         let end = *s.oracle();
@@ -569,18 +474,5 @@ mod tests {
         assert!(s.take_animation().is_empty());
         s.set_history(a.timeline(), 99);
         assert_eq!(s.cursor(), 8);
-    }
-
-    #[test]
-    fn text_is_all_or_nothing() {
-        let mut s = Session::default();
-        assert_eq!(s.push_text("RU UF2 {1-2}RU' IF"), Ok(4));
-        let text = s.twists_text();
-        assert!(s.push_text("RU xyz").is_err());
-        assert_eq!(s.twists_text(), text);
-        // The display form parses back to the same state.
-        let mut t = Session::default();
-        t.push_text(&text).unwrap();
-        assert_eq!(t.oracle(), s.oracle());
     }
 }

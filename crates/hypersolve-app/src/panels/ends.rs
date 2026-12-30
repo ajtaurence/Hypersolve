@@ -1,9 +1,10 @@
 //! The two ends of the problem, side by side: each a start and the twists after it.
 
 use eframe::egui::{self, Stroke, vec2};
-use hypersolve_core::Notation;
+use hypersolve::scramble::Seed;
+use hypersolve_core::{Notation, Twist};
 
-use crate::panels::puzzle::SequenceEditor;
+use crate::panels::text::TextEditor;
 use crate::problem::{Base, Endpoint, Problem};
 use crate::state::format_twists;
 use crate::tools;
@@ -46,22 +47,37 @@ pub enum Action {
     Swap,
     /// Look for shorter twists that do the same.
     Shorten(End),
+    /// Look for twists that lead here from solved.
+    Reach(End),
     Details(End),
 }
 
 #[derive(Debug, Default)]
 pub struct Ends {
-    editors: [SequenceEditor; 2],
+    twists: [TextEditor<Vec<Twist>>; 2],
+    seeds: [TextEditor<Seed>; 2],
+    /// Whether the boxes have been swapped, an odd number of times. Their ids stay with
+    /// them, since egui keeps what can be undone in a box by its id.
+    swapped: bool,
 }
 
 const MIRRORS: [&str; 4] = ["R ↔ L", "U ↔ D", "F ↔ B", "O ↔ I"];
 
 impl Ends {
-    /// An end whose text can't be read as twists, if there is one.
-    pub fn unreadable(&self) -> Option<End> {
-        [End::From, End::To]
-            .into_iter()
-            .find(|&e| self.editors[e as usize].is_unreadable())
+    /// What can't be read of what is typed at either end, if anything.
+    pub fn unreadable(&self, problem: &Problem) -> Option<String> {
+        [End::From, End::To].into_iter().find_map(|end| {
+            // The box may have gone since it was last drawn.
+            let random = end.of(problem).base == Base::Random;
+            let what = if self.twists[end as usize].is_unreadable() {
+                "twists"
+            } else if random && self.seeds[end as usize].is_unreadable() {
+                "seed"
+            } else {
+                return None;
+            };
+            Some(format!("{}: the {what} can't be read", end.name()))
+        })
     }
 
     /// Both ends, `shown` being the one in the view.
@@ -72,6 +88,8 @@ impl Ends {
         shown: Option<End>,
     ) -> Option<Action> {
         let mut action = None;
+        // Shortening and the like replace both ends, so neither may be half done.
+        let ready = self.unreadable(problem).is_none();
         let swap = 34.0;
         let gap = ui.spacing().item_spacing.x;
         let width = ((ui.available_width() - swap) / 2.0 - gap).max(200.0);
@@ -90,7 +108,8 @@ impl Ends {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical(|ui| {
-                                action = action.or(self.end(ui, end, end.of_mut(problem), on));
+                                action =
+                                    action.or(self.end(ui, end, end.of_mut(problem), on, ready));
                             });
                         });
                 });
@@ -106,7 +125,9 @@ impl Ends {
         });
         if action == Some(Action::Swap) {
             // Text that isn't read yet goes along.
-            self.editors.swap(0, 1);
+            self.twists.swap(0, 1);
+            self.seeds.swap(0, 1);
+            self.swapped ^= true;
         }
         action
     }
@@ -117,7 +138,9 @@ impl Ends {
         end: End,
         e: &mut Endpoint,
         shown: bool,
+        ready: bool,
     ) -> Option<Action> {
+        let ready = ready && e.start().is_ok();
         let mut action = None;
         ui.horizontal(|ui| {
             let title = egui::RichText::new(end.name()).strong();
@@ -126,21 +149,15 @@ impl Ends {
             }
             for base in Base::ALL {
                 let r = ui.radio(e.base == base, base.name());
-                // Random draws again when it is already chosen.
                 if r.clicked() {
-                    e.set_base(base);
+                    e.base = base;
                     action = Some(Action::Show(end));
-                }
-                if base == Base::Random {
-                    r.on_hover_text("Click again for another");
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("Edit ⏷", |ui| {
-                    action = action.or(edit_menu(ui, end, e));
+                    action = action.or(edit_menu(ui, end, e, ready));
                 });
-                // It replaces both ends, so neither may be half done.
-                let ready = self.unreadable().is_none() && e.start().is_ok();
                 if ui
                     .add_enabled(ready && !e.twists.is_empty(), egui::Button::new("Shorten"))
                     .on_hover_text("Find fewer twists that do the same")
@@ -150,8 +167,39 @@ impl Ends {
                 }
             });
         });
-        let id = egui::Id::unique("twists").with(end.name());
-        if self.editors[end as usize].ui(ui, id, &mut e.twists) && !shown {
+        let mut typing = false;
+        let which = (end == End::To) ^ self.swapped;
+        if e.base != Base::Random {
+            // What can't be read is forgotten rather than kept out of sight.
+            self.seeds[end as usize] = TextEditor::default();
+        } else {
+            let id = egui::Id::unique("seed").with(which);
+            let editor = &mut self.seeds[end as usize];
+            ui.horizontal(|ui| {
+                let help = "The random state is worked out from this, so anyone with the same \
+                            seed gets the same state.";
+                ui.label("Seed").on_hover_text(help);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("New").clicked() {
+                        e.draw_seed();
+                        action = action.or(Some(Action::Show(end)));
+                    }
+                    let read = !editor.is_unreadable();
+                    if ui.add_enabled(read, egui::Button::new("Copy")).clicked() {
+                        ui.ctx().copy_text(e.seed.to_string());
+                    }
+                    let width = ui.available_width();
+                    typing |= editor.ui(ui, id, "Hex digits", width, &mut e.seed);
+                });
+            });
+            editor.error(ui);
+        }
+        let id = egui::Id::unique("twists").with(which);
+        let hint = "Type or paste twists, e.g. RU IF2 xw";
+        let editor = &mut self.twists[end as usize];
+        typing |= editor.ui(ui, id, hint, f32::INFINITY, &mut e.twists);
+        editor.error(ui);
+        if typing && !shown {
             action = action.or(Some(Action::Show(end)));
         }
         action
@@ -159,7 +207,8 @@ impl Ends {
 }
 
 /// Tools for an end's twists.
-fn edit_menu(ui: &mut egui::Ui, end: End, e: &mut Endpoint) -> Option<Action> {
+fn edit_menu(ui: &mut egui::Ui, end: End, e: &mut Endpoint, ready: bool) -> Option<Action> {
+    let mut action = None;
     let any = !e.twists.is_empty();
     let item =
         |ui: &mut egui::Ui, name: &str| ui.add_enabled(any, egui::Button::new(name)).clicked();
@@ -190,7 +239,15 @@ fn edit_menu(ui: &mut egui::Ui, end: End, e: &mut Endpoint) -> Option<Action> {
             .copy_text(Notation::Mc4d.format_sequence(&e.twists));
     }
     ui.separator();
-    ui.button("Details")
+    if ui
+        .add_enabled(ready, egui::Button::new("Find twists from solved"))
+        .on_hover_text("Twists that bring a solved puzzle to this state, such as a scramble")
         .clicked()
-        .then_some(Action::Details(end))
+    {
+        action = Some(Action::Reach(end));
+    }
+    if ui.button("Details").clicked() {
+        action = Some(Action::Details(end));
+    }
+    action
 }

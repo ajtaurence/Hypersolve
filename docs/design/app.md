@@ -21,6 +21,10 @@ another**, or bound how long the shortest is. So that is the window:
 - **Solving** is To solved, the default.
 - **Shortening** is From the twists' start, To the twists' end, so it needs no
   inverting. The Shorten button sets that up.
+- **Scrambling** is From solved, To random. The random state comes from a seed that can be
+  copied or typed (`hypersolve::scramble`), so a scramble is checked by putting its twists
+  in From and its seed in To. The results say when the two are the same state, without a
+  search. Edit → Find twists from solved sets up From solved for any end.
 - **Continue from here** makes a path's current step the new From.
 - **Tools** on an end's twists (Edit menu): invert, mirror, merge and cancel, copy
   (Standard or MC4D), and Details (order, symmetry class, index and so on).
@@ -91,5 +95,3 @@ Ctrl-click there only changes the view, since a painting has no twists to record
 - **Limiting the moves allowed.** Filtering results is easy; searching that way needs
   tables for those moves.
 - Importing Hyperspeedcube logs, and showing the distance at each step of a solve.
-- Generating a scramble's twists and checking them against its seed; the library has
-  both (`hypersolve::scramble`).

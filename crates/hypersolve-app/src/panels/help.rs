@@ -24,6 +24,10 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "Looks for fewer twists that do the same: From becomes their start and To their end.",
             ),
             (
+                "Random",
+                "The state is worked out from the seed, so anyone with the seed gets the same one. To make a scramble, set From to Solved and To to Random, with no twists after either. To check one, put its twists in From and only its seed in To: they should be the same state.",
+            ),
+            (
                 "Results",
                 "Click a path to play it. Continue from here makes the state shown the new From.",
             ),

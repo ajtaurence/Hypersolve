@@ -3,11 +3,14 @@
 use std::time::Duration;
 
 use eframe::egui::{self, RichText, vec2};
-use hypersolve_core::Move;
+use hypersolve_core::{Cube, Move};
 
 use crate::problem::Problem;
 use crate::search::{self, Limits, Phase, Search, SolverSettings, Status};
 use crate::state::format_twists;
+
+/// The color of good news.
+const GOOD: egui::Color32 = egui::Color32::from_rgb(80, 200, 120);
 
 /// What the user asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,8 +24,8 @@ pub enum Action {
 pub fn ui(
     ui: &mut egui::Ui,
     problem: &Problem,
-    // Why it can't be searched, if it can't.
-    unready: Option<String>,
+    // What to search, or why it can't be.
+    cube: Result<Cube, String>,
     limits: &mut Limits,
     solver: &SolverSettings,
     search: Option<&Search>,
@@ -48,15 +51,23 @@ pub fn ui(
                 action = Some(Action::Stop);
             }
         } else if ui
-            .add_enabled(unready.is_none(), button("Find paths"))
+            .add_enabled(cube.is_ok(), button("Find paths"))
             .on_hover_text("Ctrl+Enter")
             .clicked()
         {
             action = Some(Action::Find);
         }
     });
-    if let Some(e) = unready {
-        ui.colored_label(ui.visuals().warn_fg_color, e);
+    let ready = cube.is_ok();
+    match cube {
+        // Known without a search.
+        Ok(cube) if cube.is_solved() => {
+            ui.colored_label(GOOD, "From and To are the same state");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            ui.colored_label(ui.visuals().warn_fg_color, e);
+        }
     }
     if let Some(e) = search::not_saved(solver) {
         ui.colored_label(ui.visuals().warn_fg_color, e);
@@ -72,6 +83,10 @@ pub fn ui(
     if running {
         // Keep the clock going.
         ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+    // Results for what was last read would look like results for what is typed.
+    if !ready {
+        return action;
     }
     if let Some(search) = search {
         summary(ui, &status, &search.limits);
@@ -133,7 +148,7 @@ fn summary(ui: &mut egui::Ui, status: &Status, limits: &Limits) {
             .on_hover_text("Twists in the shortest path, not counting whole-puzzle rotations");
     });
     if let Some(text) = proof(status) {
-        ui.colored_label(egui::Color32::from_rgb(80, 200, 120), text);
+        ui.colored_label(GOOD, text);
     }
     if let Some(text) = progress(status, limits) {
         ui.weak(text);
@@ -161,11 +176,8 @@ fn seconds(t: Duration) -> String {
 /// The good news, once the shortest path is known.
 fn proof(status: &Status) -> Option<String> {
     let after = status.proven_after.filter(|_| status.is_exact())?;
-    Some(if status.upper() == Some(0) {
-        "From and To are the same".to_owned()
-    } else {
-        format!("Optimal path found in {}", seconds(after))
-    })
+    // Being the same state is said already.
+    (status.upper() != Some(0)).then(|| format!("Optimal path found in {}", seconds(after)))
 }
 
 /// What the search is doing, or why it ended if that needs saying.

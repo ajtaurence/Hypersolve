@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use hypersolve::scramble;
+use hypersolve::scramble::{self, SEED_BYTES, Seed};
 use hypersolve_core::moves::rotation_twists;
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::stickers::{Deduction, N_STICKERS, Painting, deduce};
@@ -36,6 +36,10 @@ impl Base {
     }
 }
 
+fn new_seed() -> Seed {
+    Seed(Box::new(rand::random::<[u8; SEED_BYTES]>()))
+}
+
 /// One end of the problem.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,7 +50,8 @@ pub struct Endpoint {
     pub painting: Painting,
     /// Show forced colors while painting (the state always uses them).
     pub live_fill: bool,
-    pub seed: [u8; 16],
+    #[serde(with = "seed_text")]
+    pub seed: Seed,
     #[serde(with = "twists_text")]
     pub twists: Vec<Twist>,
 }
@@ -57,19 +62,16 @@ impl Default for Endpoint {
             base: Base::Solved,
             painting: [None; N_STICKERS],
             live_fill: true,
-            seed: [0; 16],
+            seed: new_seed(),
             twists: Vec::new(),
         }
     }
 }
 
 impl Endpoint {
-    /// Chooses the base; Random draws a new state each time.
-    pub fn set_base(&mut self, base: Base) {
-        self.base = base;
-        if base == Base::Random {
-            self.seed = rand::random();
-        }
+    /// Draws a new random state.
+    pub fn draw_seed(&mut self) {
+        self.seed = new_seed();
     }
 
     /// Starts from what `other` does, keeping a painting or seed that isn't replaced.
@@ -81,7 +83,7 @@ impl Endpoint {
                 self.painting = other.painting;
                 self.live_fill = other.live_fill;
             }
-            Base::Random => self.seed = other.seed,
+            Base::Random => self.seed.clone_from(&other.seed),
         }
     }
 
@@ -90,7 +92,7 @@ impl Endpoint {
         match self.base {
             Base::Solved => Ok(Oracle::SOLVED),
             Base::Painted => painted_state(&self.painting),
-            Base::Random => Ok(Oracle::from_cube(&scramble::target(&self.seed))),
+            Base::Random => Ok(Oracle::from_cube(&scramble::target(&self.seed.0))),
         }
     }
 
@@ -149,6 +151,15 @@ impl Problem {
             path.extend(rotation_twists(turned.pieces[0].inverse()));
         }
         Ok(path)
+    }
+
+    /// Becomes the problem of finding twists that lead to `end` from solved.
+    pub fn reach(&mut self, end: End) {
+        let e = end.of(self).clone();
+        self.from.base = Base::Solved;
+        self.from.twists.clear();
+        self.to.copy_start(&e);
+        self.to.twists = e.twists;
     }
 
     pub fn swap(&mut self) {
@@ -230,6 +241,31 @@ mod painting_text {
         cells.try_into().map_err(|v: Vec<_>| {
             serde::de::Error::custom(format!("{} stickers, not {N_STICKERS}", v.len()))
         })
+    }
+}
+
+/// Seeds kept as text in saved problems. They were once kept as bytes.
+mod seed_text {
+    use hypersolve::scramble::{SEED_BYTES, Seed};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(seed: &Seed, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(seed)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Seed, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Text(String),
+            Bytes([u8; SEED_BYTES]),
+        }
+        match Saved::deserialize(d)? {
+            Saved::Text(text) => text.parse().map_err(serde::de::Error::custom),
+            // None was drawn yet.
+            Saved::Bytes(bytes) if bytes == [0; SEED_BYTES] => Ok(super::new_seed()),
+            Saved::Bytes(bytes) => Ok(Seed(Box::new(bytes))),
+        }
     }
 }
 
@@ -323,7 +359,7 @@ mod tests {
     #[test]
     fn shortening_keeps_the_start() {
         let mut e = end("RU RU UF");
-        e.set_base(Base::Random);
+        e.base = Base::Random;
         for side in [End::From, End::To] {
             let mut p = Problem::default();
             // The other end's painting survives, though it isn't used.
@@ -368,10 +404,43 @@ mod tests {
             from: end("RU xy"),
             ..Problem::default()
         };
-        p.to.set_base(Base::Random);
+        p.to.base = Base::Random;
         p.to.painting[3] = Some(hypersolve_core::Face::O);
         // eframe keeps app data as RON.
         let text = ron::ser::to_string(&p).unwrap();
         assert_eq!(ron::from_str::<Problem>(&text).unwrap(), p);
+
+        // Seeds were bytes once.
+        let bytes: [u8; SEED_BYTES] = std::array::from_fn(|i| i as u8);
+        let old = format!(
+            "(to:(base:Random,seed:{}))",
+            ron::to_string(&bytes).unwrap()
+        );
+        let p: Problem = ron::from_str(&old).unwrap();
+        assert_eq!((p.to.base, &*p.to.seed.0), (Base::Random, &bytes[..]));
+    }
+
+    #[test]
+    fn reaching_an_end_starts_from_solved() {
+        let mut p = Problem {
+            from: end("RU xy"),
+            to: end("LF"),
+        };
+        p.from.base = Base::Random;
+        for end in [End::From, End::To] {
+            let mut q = p.clone();
+            q.reach(end);
+            assert_eq!(q.from.state(), Ok(Oracle::SOLVED));
+            assert_eq!(q.to.state(), end.of(&p).state());
+        }
+    }
+
+    #[test]
+    fn seeds_are_drawn_at_random() {
+        let mut e = Endpoint::default();
+        let first = e.seed.clone();
+        assert_ne!(first, Endpoint::default().seed);
+        e.draw_seed();
+        assert_ne!(e.seed, first);
     }
 }

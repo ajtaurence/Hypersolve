@@ -181,8 +181,8 @@ impl App {
 
     /// What to search, or why the problem isn't ready for that.
     fn cube(&self) -> Result<Cube, String> {
-        match self.ends.unreadable() {
-            Some(end) => Err(format!("{}: the twists can't be read", end.name())),
+        match self.ends.unreadable(&self.problem) {
+            Some(e) => Err(e),
             None => self.problem.cube(),
         }
     }
@@ -448,6 +448,10 @@ impl eframe::App for App {
                 self.problem.shorten(end);
                 self.find();
             }
+            Some(ends::Action::Reach(end)) => {
+                self.problem.reach(end);
+                self.find();
+            }
             Some(ends::Action::Details(end)) => self.details_of = Some(end),
             None => {}
         }
@@ -461,7 +465,7 @@ impl eframe::App for App {
                 results::ui(
                     ui,
                     &self.problem,
-                    cube.err(),
+                    cube,
                     &mut self.settings.limits,
                     &self.settings.solver,
                     self.search.as_ref(),

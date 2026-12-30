@@ -660,8 +660,10 @@ mod tests {
         assert_eq!((s.upper(), s.complete), (Some(0), true));
 
         // A random state: bounds from both sides, and either solver alone.
-        let mut from = Endpoint::default();
-        from.set_base(Base::Random);
+        let from = Endpoint {
+            base: Base::Random,
+            ..Endpoint::default()
+        };
         let p = Problem {
             from,
             ..Problem::default()

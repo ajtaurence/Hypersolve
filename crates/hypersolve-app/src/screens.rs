@@ -102,6 +102,69 @@ fn unreadable_twists_are_not_searched() {
     assert!(find(&mut h));
 }
 
+/// A scramble is checked by comparing its twists with its seed.
+#[test]
+fn a_scramble_is_checked_against_its_seed() {
+    const SAME: &str = "From and To are the same state";
+    let line = include_str!("../../hypersolve/tests/fixtures/scrambles.txt")
+        .lines()
+        .find(|l| !l.starts_with('#'))
+        .unwrap();
+    let mut fields = line.splitn(3, ' ');
+    let (seed, twists) = (fields.next().unwrap(), fields.nth(1).unwrap());
+
+    let mut h = plain();
+    assert!(h.query_by_label(SAME).is_some());
+    h.get_all_by_label("Random").nth(1).unwrap().click();
+    settle(&mut h);
+    retype(&mut h, 0, twists);
+    assert!(h.query_by_label(SAME).is_none());
+    // To's boxes are its seed, then its twists.
+    retype(&mut h, 1, seed);
+    assert!(h.query_by_label(SAME).is_some());
+    retype(&mut h, 1, "0g");
+    assert!(h.query_by_label(SAME).is_none());
+    assert!(h.query_by_label("To: the seed can't be read").is_some());
+    // A new one replaces what can't be read.
+    click(&mut h, "New");
+    assert!(h.query_by_label("To: the seed can't be read").is_none());
+
+    // Text that can't be read hides results for what was read before it.
+    let find = |h: &mut Harness<'_, App>| {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+        settle(h);
+    };
+    find(&mut h);
+    assert!(h.query_by_label("Distance").is_some());
+    retype(&mut h, 1, "0g");
+    assert!(h.query_by_label("Distance").is_none());
+
+    // It is forgotten once out of sight.
+    h.get_all_by_label("Solved").nth(1).unwrap().click();
+    settle(&mut h);
+    h.get_all_by_label("Random").nth(1).unwrap().click();
+    settle(&mut h);
+    assert!(h.query_by_label("To: the seed can't be read").is_none());
+}
+
+/// Undoing typing in a box doesn't bring back what the other box held.
+#[test]
+fn what_was_typed_goes_along_with_a_swap() {
+    let mut h = plain();
+    retype(&mut h, 0, "RU");
+    retype(&mut h, 1, "LF IF2");
+    click(&mut h, "⇄");
+    h.get_all_by_role(egui::accesskit::Role::TextInput)
+        .next()
+        .unwrap()
+        .click();
+    settle(&mut h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    settle(&mut h);
+    let from = &h.state_mut().problem().from;
+    assert_ne!(from.twists, parse_sequence("RU").unwrap());
+}
+
 /// Showing the other end, swapping and shortening keep an end's edits undoable.
 #[test]
 fn edits_can_be_undone_after_looking_elsewhere() {

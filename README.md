@@ -53,6 +53,8 @@ Set **From** to the state you have and **To** to the state you want, then press
 | Solve a puzzle in your hands | Choose Painted in From and copy its stickers |
 | Shorten a sequence | Type it into From and press Shorten |
 | Get from one state to another | Set both From and To |
+| Make a random-state scramble | Choose Random in To, with no twists after it, and find paths from solved |
+| Check a scramble | Put its twists in From and only its seed in To: they should be the same state |
 
 Help (F1) lists the mouse and keyboard controls. Twists can be written in
 [standard notation](https://hypercubing.xyz/notation/) or MC4D's.
@@ -117,7 +119,6 @@ The [design notes](docs/design/README.md) have the details and measurements.
 
 - **Partial goals**: solve some pieces and ignore the rest, such as orientation only.
 - **Restricted moves**: search with only the twists you allow.
-- **Scrambles in the app**, with their seeds and a way to verify them.
 - **[Hyperspeedcube](https://hypercubing.xyz/software/hyperspeedcube/) logs**: import a
   solve, and see where it could have been shorter.
 - **Better bounds** for random states, from above and below.
