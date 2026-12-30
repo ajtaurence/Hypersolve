@@ -89,7 +89,7 @@ impl<const BITS: usize> Filling<'_, BITS> {
 }
 
 /// Bits set for each key.
-const BITS: usize = 3;
+const BITS: usize = 4;
 
 /// The largest radius offered.
 pub const MAX_RADIUS: u8 = 6;

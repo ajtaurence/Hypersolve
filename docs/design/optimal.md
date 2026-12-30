@@ -37,19 +37,23 @@ window of three moves that equals a shorter or lexicographically smaller sequenc
   computed together, and their cache lines are prefetched before any is read. The tables
   are copied into huge pages.
 
-**Sizes** (`OptimalConfig::table`), on one random state with 16 threads. The filter sets 3
+**Sizes** (`OptimalConfig::table`), on one random state with 16 threads. The filter sets 4
 bits a key:
 
 | Table | Radius | Memory | Rules out 10 | 11 | 12 (proves 13) |
 |---|---|---|---|---|---|
-| Small | 5 | 17 MB | 0.34 s | over 12 s | |
-| Medium | 6 | 0.55 GB | 16 ms | 0.74 s | 51 s |
-| **Large** (default) | 6 | 1.1 GB | 12 ms | **0.32 s** | **23.5 s** |
-| 2 GB, not offered | 6 | 2.2 GB | | | 25 s (a hotter run; Large took 26–31 s then) |
+| Small | 5 | 17 MB | 0.25 s | 16.5 s | |
+| Medium | 6 | 0.55 GB | 13 ms | 0.6 s | 42 s |
+| **Large** (default) | 6 | 1.1 GB | 11 ms | **0.22 s** | **17–20 s** (22 s hot) |
+| *before: 3 bits, longer cell hash* | 6 | 1.1 GB | 12 ms | 0.32 s | 25–28 s |
 | *before: class ball and views* | 6 | 0.83 GB | 0.12 s | 7.4 s | 570 s |
 | *before: with the radius-7 file* | 7 | 7.6 GB of disk | | 4.7 s | 39 s |
 
-(The depth-12 passes of Medium and 2 GB still used the three heuristic tables.) The filter
+Times for depth 12 vary by a third with the CPU's temperature, so the two versions of Large
+were run in turns with pauses. The gain comes from a cheaper `Cube::cell_hash`
+(`symmetry.md`), and from a fourth bit, which halves false hits (0.82% to 0.49%) and saves
+14% of the nodes. A fifth bit saves another 7% but takes longer. A filter of 2 GB was
+hardly better than 1 GB (measured with 3 bits). The filter
 builds in about 18 s. Every child of the sphere of radius 5 is inserted, repeats included,
 since telling a repeat by its hash could lose a class.
 
@@ -247,6 +251,6 @@ positions, set when all of them are too far. Share of random states it rejects:
 Leaves are tested for over 6, where a table small enough to help rejects nothing.
 
 ## Ideas
-- **Depth 13** would take about 25 minutes. A filter of radius 7 would need some 60 GB.
+- **Depth 13** would take about 20 minutes. A filter of radius 7 would need some 60 GB.
 - Bounds on random states are about 12..17 or 18 in 30 s: 12 is proven after about 1 s, but
-  sharing the threads with the fast solver, 13 takes over 55 s (23.5 s alone).
+  sharing the threads with the fast solver, 13 took over 55 s (measured with the longer hash).

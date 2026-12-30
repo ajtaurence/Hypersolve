@@ -554,6 +554,10 @@ Next is the group with 7 moves on every cell, with 0.8 and a table 290 times the
 score higher on paper, but need phase-1 tables of 1e14 entries or more.
 
 ## Ideas
+- A 2 GB filter with 3 bits a key (instead of 1 GB with 2) gave 17.11 instead of 17.26 over
+  100 states at 1 s. That isn't much for another 1 GB of memory.
+- A separate 128 MB filter for cell hashes within 7, for when only 7 moves are left, gave
+  nothing (17.30).
 - Ends whose distance to H1 in another view is too large could be dropped before the
   lookup. At 8 moves nearly all pass, so this needs a sharper bound.
 - For the three phases, quality comes from distinct KI roots per second. Phase 2 is about 70% of the

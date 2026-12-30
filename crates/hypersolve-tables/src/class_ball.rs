@@ -150,6 +150,7 @@ pub(crate) fn fingerprint() -> u64 {
         c = c.apply(moves[(x % 92) as usize]);
         data.extend_from_slice(&c.bytes());
         data.extend_from_slice(&class_key(&c).to_le_bytes());
+        data.extend_from_slice(&c.cell_hash(x as usize >> 8 & 3).to_le_bytes());
     }
     xxh3_64(&data)
 }

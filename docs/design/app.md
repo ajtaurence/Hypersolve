@@ -47,7 +47,7 @@ length limit, finishing without a path proves that none exists.
 | Two-phase search off | −1.1 GB | paths about 1.6 twists longer after the first second |
 | Optimal solver off | −1.1 GB | no lower bounds |
 | Distance table of 0.5 GB | −0.5 GB | about half as fast |
-| Distance table of 17 MB | −1.1 GB | about 30 times slower at ruling out 10 moves (0.34 s instead of 0.012), more beyond |
+| Distance table of 17 MB | −1.1 GB | about 30 times slower at ruling out 10 moves (0.25 s instead of 0.011), more beyond |
 | Tables mapped, not copied | reclaimable by the OS | fast solver 4% slower; optimal up to a third slower (with the files cached) |
 
 There are also thread counts for each solver and

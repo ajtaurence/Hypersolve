@@ -196,8 +196,15 @@ fn progress(status: &Status, limits: &Limits) -> Option<String> {
     {
         return None;
     }
+    // The lower bound search has more to say, unless it isn't running.
+    let exhausted = status.exhausted && matches!(status.optimal, Phase::Off | Phase::Failed(_));
+    if let (true, true, Some(n)) = (exhausted, status.paths.is_empty(), limits.length) {
+        return Some(format!("No path of {n} twists or fewer found"));
+    }
     let why = if status.stopped {
         format!("Stopped after {secs}")
+    } else if exhausted {
+        format!("Search finished ({secs})")
     } else {
         format!("Time limit reached ({secs})")
     };
@@ -240,6 +247,18 @@ mod tests {
         assert!(proof(&s).is_some());
         let text = progress(&s, &limits).unwrap();
         assert!(text.ends_with("with 4 of 10 paths"), "{text}");
+
+        // The solver alone ran out of paths, which isn't a proof.
+        let mut alone = Status::default();
+        (alone.fast, alone.exhausted) = (Phase::Done, true);
+        let limited = Limits {
+            length: Some(5),
+            ..Limits::default()
+        };
+        assert_eq!(
+            progress(&alone, &limited).unwrap(),
+            "No path of 5 twists or fewer found"
+        );
 
         // Ruled out.
         limits.length = Some(5);

@@ -161,6 +161,7 @@ fn fingerprint() -> u64 {
         c = c.apply(moves[(i * i + i / 7) % moves.len()]);
         data.extend_from_slice(&c.bytes());
         data.extend_from_slice(&c.class_hash().to_le_bytes());
+        data.extend_from_slice(&c.cell_hash(i % 4).to_le_bytes());
     }
     xxh3_64(&data)
 }

@@ -390,13 +390,16 @@ fn best_opposites(p: &Poses) -> u32 {
 }
 
 /// [`Cube::class_hash`] with vector operations (the same result), once for each entry of
-/// `cuts`: without the pairs whose positions differ in its first part, and in the inverse,
-/// those outside its second. See [`Cube::cell_hash`].
+/// `lanes`. For `CELLS`, [`Cube::cell_hash`] instead: only the inverse, and only its pairs
+/// in those lanes.
 ///
 /// # Safety
 /// As for [`representative`].
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,bmi1,popcnt")]
-pub(super) unsafe fn hashes<const N: usize>(c: &Cube, cuts: [(u8, u64); N]) -> [u64; N] {
+pub(super) unsafe fn hashes<const N: usize, const CELLS: bool>(
+    c: &Cube,
+    lanes: [u64; N],
+) -> [u64; N] {
     const PARITY: [u8; 16] = [0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0];
     // Byte `4 a + i` of these picks piece `a`, and its neighbor along axis `i`.
     const PIVOT: [u8; 64] = {
@@ -430,7 +433,6 @@ pub(super) unsafe fn hashes<const N: usize>(c: &Cube, cuts: [(u8, u64); N]) -> [
     let lo = _mm_set1_epi8(0x0f);
     let x = load(&c.bytes());
     let piece = _mm_and_si128(x, lo);
-    let place = positions(piece);
     // Frames by position. In the inverse state, positions are homes, pieces are places,
     // and frames are inverted.
     let narrow = |table: &[u8; 64], i: __m128i| {
@@ -478,15 +480,7 @@ pub(super) unsafe fn hashes<const N: usize>(c: &Cube, cuts: [(u8, u64); N]) -> [
     };
     let ones = _mm512_set1_epi16(1);
     let mut sums = [[_mm512_setzero_si512(); 2]; N];
-    for (inverted, place, frame, inverse) in [
-        (
-            false,
-            place,
-            _mm_shuffle_epi8(frame, place),
-            _mm_shuffle_epi8(inverse, place),
-        ),
-        (true, piece, inverse, frame),
-    ] {
+    let mut add = |place, frame, inverse| {
         let ai = pick(pivot, inverse);
         let r = mul(ai, pick(neighbor, frame));
         let d = _mm512_xor_si512(pick(pivot, place), pick(neighbor, place));
@@ -501,13 +495,12 @@ pub(super) unsafe fn hashes<const N: usize>(c: &Cube, cuts: [(u8, u64); N]) -> [
         );
         let form = _mm512_and_si512(_mm512_srli_epi16::<1>(form), all(0x70));
         let values = look(value, _mm512_or_si512(form, u));
-        for (&(cut, lanes), sum) in cuts.iter().zip(&mut sums) {
-            let keep = if inverted {
-                lanes
+        for (&lanes, sum) in lanes.iter().zip(&mut sums) {
+            let v = if CELLS {
+                _mm512_maskz_mov_epi8(lanes, values)
             } else {
-                _mm512_testn_epi8_mask(d, all(cut))
+                values
             };
-            let v = _mm512_maskz_mov_epi8(keep, values);
             let linear = _mm512_madd_epi16(_mm512_maddubs_epi16(v, all(1)), ones);
             let square = _mm512_madd_epi16(_mm512_maddubs_epi16(v, v), ones);
 
@@ -521,6 +514,15 @@ pub(super) unsafe fn hashes<const N: usize>(c: &Cube, cuts: [(u8, u64); N]) -> [
                 *s = _mm512_add_epi32(*s, h);
             }
         }
+    };
+    add(piece, inverse, frame);
+    if !CELLS {
+        let place = positions(piece);
+        add(
+            place,
+            _mm_shuffle_epi8(frame, place),
+            _mm_shuffle_epi8(inverse, place),
+        );
     }
     sums.map(|sum| {
         let [a, b] = sum.map(|s| _mm512_reduce_add_epi32(s) as u32);
@@ -592,7 +594,7 @@ mod tests {
         for _ in 0..5000 {
             let c = Cube::random(&mut rng);
             // SAFETY: the tables exist, so the CPU has the features.
-            let vector = unsafe { hashes(&c, [(0, u64::MAX)]) };
+            let vector = unsafe { hashes::<1, false>(&c, [u64::MAX]) };
             assert_eq!(vector, [c.class_hash_scalar()]);
         }
     }

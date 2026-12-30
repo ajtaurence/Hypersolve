@@ -105,8 +105,11 @@ neighbors, which no frame and no inversion changes.
 | class hash, formula | **21 M/s** | **215 M/s** |
 
 **Cell hash.** `Cube::cell_hash(axis)` is the same for a state and for all its twists of
-one cell. It is the class hash without the pairs that the cell holds one piece of: a twist
-moves the cell's 8 pieces together, so only those pairs change. Frames keep it (the axis
+one cell. It is the inverse's half of the class hash, without the pairs of positions on
+either side of the cell's boundary: a twist moves the cell's 8 pieces together, so only those
+pairs change. Leaving out the state's own half, which it once had, makes it 1.7 times as
+fast (three keys for 234M states/s instead of 136M, 16 threads), and the lower bound search
+visits just as many nodes, so it tells states apart as well. Frames keep it (the axis
 goes where the cell goes), and inversion doesn't, since it puts the twist on the other
 side. A table of cell hashes tells at once whether any twist of a cell leads into it. Both solvers
 end their searches with one (`fast-solver.md`, `optimal.md`).

@@ -499,7 +499,7 @@ impl Cube {
         #[cfg(target_arch = "x86_64")]
         if x86::Tables::get().is_some() {
             // SAFETY: the tables exist only if the CPU has the features.
-            return unsafe { x86::hashes(self, [(0, u64::MAX)]) }[0];
+            return unsafe { x86::hashes::<1, false>(self, [u64::MAX]) }[0];
         }
         self.class_hash_scalar()
     }
@@ -509,8 +509,10 @@ impl Cube {
     /// and for the images of all of these under the 384 frames (with the axis the cell
     /// goes to). It isn't the same for inverses, which undo the twist first.
     ///
-    /// It combines the same things as [`Cube::class_hash`], less the pairs that the cell
-    /// holds one piece of.
+    /// It combines, over the pieces, how each sits relative to the three next to it that
+    /// the twist doesn't move it away from. Unlike [`Cube::class_hash`] that says little
+    /// about how the two halves of the puzzle sit relative to each other, but different
+    /// states still rarely share a hash.
     #[inline]
     pub fn cell_hash(&self, axis: usize) -> u64 {
         self.cell_hashes([axis])[0]
@@ -523,7 +525,7 @@ impl Cube {
         if x86::Tables::get().is_some() {
             // SAFETY: the tables exist only if the CPU has the features.
             return unsafe {
-                x86::hashes(self, axes.map(|a| (1 << a, !(0x1111_1111_1111_1111 << a))))
+                x86::hashes::<N, true>(self, axes.map(|a| !(0x1111_1111_1111_1111 << a)))
             };
         }
         axes.map(|a| self.hash_scalar(Some(a)))
@@ -539,20 +541,15 @@ impl Cube {
         let t = &*HASH_TABLES;
         let poses = self.poses();
         let mut sum = [0u32; 2];
-        for (z, (place, ori)) in poses.place.iter().zip(&poses.ori).enumerate() {
+        for z in usize::from(cut.is_some())..2 {
+            let (place, ori) = (&poses.place[z], &poses.ori[z]);
             let frame = |h: usize| t.frame(h as u8, place[h], ori[h]);
             for a in 0..16 {
                 let (mut linear, mut square) = (0u32, 0u32);
                 for axis in 0..4 {
                     let b = a ^ 1 << axis;
-                    // The positions of the pair: `place` in the state, and the pivots
-                    // themselves in the inverse.
-                    let apart = if z == 0 {
-                        place[a] ^ place[b]
-                    } else {
-                        1 << axis
-                    };
-                    if cut.is_some_and(|c| apart >> c & 1 == 1) {
+                    // In the inverse the pivots are positions.
+                    if cut == Some(axis) {
                         continue;
                     }
                     let v = u32::from(t.pair(axis, frame(a), frame(b), place[a] ^ place[b]));

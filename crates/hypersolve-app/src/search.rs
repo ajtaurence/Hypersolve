@@ -152,6 +152,8 @@ pub struct Status {
     pub stopped: bool,
     /// Whether every path that was asked for was found (or proven not to exist).
     pub complete: bool,
+    /// Whether the fast solver ran out of paths to try before any limit on time.
+    pub exhausted: bool,
     /// Paths proven to be the shortest ones.
     pub proven: usize,
     /// How long it took to prove the shortest path.
@@ -348,10 +350,11 @@ fn run_fast(cube: Cube, settings: &SolverSettings, limits: &Limits, shared: &Sha
             stop: Some(shared.fast.clone()),
             ..FastOptions::default()
         };
-        solver.solve_with(&cube, &options, &mut |m| {
+        let r = solver.solve_with(&cube, &options, &mut |m| {
             shared.update(|s| s.add(m));
             settle(shared, limits);
         });
+        shared.update(|s| s.exhausted = r.exhausted);
     });
     shared.update(|s| {
         s.fast = result.map_or_else(Phase::Failed, |()| Phase::Done);
@@ -655,6 +658,13 @@ mod tests {
         let s = finish(&p, &fast_only, &short);
         assert_eq!((s.lower, s.optimal.clone()), (0, Phase::Off));
         assert!(s.upper().is_some());
+        // Running out of paths isn't running out of time.
+        let near = Limits {
+            length: Some(5),
+            ..limits
+        };
+        let s = finish(&p, &fast_only, &near);
+        assert!(s.exhausted && s.paths.is_empty(), "{s:?}");
 
         // Changing tables replaces them; unloading frees them.
         let large = loaded_bytes().1;

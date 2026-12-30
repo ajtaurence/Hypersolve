@@ -103,7 +103,7 @@ moves, and a filter of cell hashes for 8.
 ## Cell filter
 `cell_filter::CellFilter` (file kind 8, `stm-r{radius}-cells-{size}m.hstab`) is a blocked
 Bloom filter of the `Cube::cell_hash` of every state within a radius under the 92 moves,
-for all four axes and for the inverses. Each key sets 3 bits in one cache line. It tells for
+for all four axes and for the inverses. Each key sets 4 bits in one cache line. It tells for
 all the twists of a cell at once whether any may lead within the radius, and never misses
 one. Sizes and speeds are in `optimal.md`.
 
