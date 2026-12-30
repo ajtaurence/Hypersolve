@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::panels::ends::{self, End, Ends};
 use crate::panels::facts::Details;
 use crate::panels::paint::{PaintPanel, ViewParts};
+use crate::panels::paths::PathList;
 use crate::panels::{results, settings, timeline::Timeline};
 use crate::problem::{Base, Problem};
 use crate::render::geometry::{Camera, Projection, Style};
@@ -60,6 +61,7 @@ pub struct App {
     view: PuzzleView,
     paint: PaintPanel,
     details: Details,
+    paths: PathList,
     details_of: Option<End>,
     help: bool,
     settings_open: bool,
@@ -96,6 +98,7 @@ impl App {
             view: PuzzleView::default(),
             paint: PaintPanel::default(),
             details: Details::default(),
+            paths: PathList::default(),
             details_of: None,
             help: false,
             settings_open: false,
@@ -466,10 +469,10 @@ impl eframe::App for App {
                     ui,
                     &self.problem,
                     cube,
-                    &mut self.settings.limits,
-                    &self.settings.solver,
+                    &mut self.settings,
                     self.search.as_ref(),
                     self.picked.as_deref(),
+                    &mut self.paths,
                 )
             })
             .inner;

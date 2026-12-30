@@ -8,9 +8,12 @@ use std::time::Duration;
 use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use hypersolve_core::Move;
 use hypersolve_core::notation::parse_sequence;
 
 use crate::app::App;
+use crate::panels::paths::PathList;
+use crate::problem::Problem;
 
 fn harness() -> Harness<'static, App> {
     Harness::builder()
@@ -212,6 +215,34 @@ fn edits_can_be_undone_after_looking_elsewhere() {
     h.get_by_label("Redo").click();
     settle(&mut h);
     assert_eq!(twists(&mut h), [2, 2]);
+}
+
+/// Tab goes through the paths found, past those in view.
+#[test]
+fn the_keyboard_reaches_every_path() {
+    let paths: Vec<Vec<Move>> = (0..200u8)
+        .map(|i| vec![Move::new(i % 92).unwrap(), Move::new(i / 92).unwrap()])
+        .collect();
+    let last = paths[199].clone();
+    let mut list = PathList::default();
+    let mut picked = None;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(300.0, 200.0))
+        .build_ui(|ui| {
+            let shown = list.ui(ui, &Problem::default(), &paths, None);
+            picked = shown.or(picked.take());
+        });
+    // Copy all, then the paths.
+    for _ in 0..=200 {
+        h.key_press(egui::Key::Tab);
+        for _ in 0..3 {
+            h.step();
+        }
+    }
+    h.key_press(egui::Key::Enter);
+    h.step();
+    drop(h);
+    assert_eq!(picked, Some(last));
 }
 
 /// Drags the view halfway round.

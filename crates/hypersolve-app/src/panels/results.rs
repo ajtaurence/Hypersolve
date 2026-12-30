@@ -5,9 +5,10 @@ use std::time::Duration;
 use eframe::egui::{self, RichText, vec2};
 use hypersolve_core::{Cube, Move};
 
+use crate::app::Settings;
+use crate::panels::paths::PathList;
 use crate::problem::Problem;
-use crate::search::{self, Limits, Phase, Search, SolverSettings, Status};
-use crate::state::format_twists;
+use crate::search::{self, Limits, Phase, Search, Status};
 
 /// The color of good news.
 const GOOD: egui::Color32 = egui::Color32::from_rgb(80, 200, 120);
@@ -26,10 +27,10 @@ pub fn ui(
     problem: &Problem,
     // What to search, or why it can't be.
     cube: Result<Cube, String>,
-    limits: &mut Limits,
-    solver: &SolverSettings,
+    settings: &mut Settings,
     search: Option<&Search>,
     picked: Option<&[Move]>,
+    list: &mut PathList,
 ) -> Option<Action> {
     let mut action = None;
     let status = search.map(Search::status);
@@ -69,11 +70,11 @@ pub fn ui(
             ui.colored_label(ui.visuals().warn_fg_color, e);
         }
     }
-    if let Some(e) = search::not_saved(solver) {
+    if let Some(e) = search::not_saved(&settings.solver) {
         ui.colored_label(ui.visuals().warn_fg_color, e);
     }
     ui.add_space(4.0);
-    limit_rows(ui, limits);
+    limit_rows(ui, &mut settings.limits);
     ui.separator();
 
     let Some(status) = status else {
@@ -93,19 +94,14 @@ pub fn ui(
     }
     ui.add_space(6.0);
     let shown = picked.or(status.paths.first().map(Vec::as_slice));
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for m in &status.paths {
-            let text = problem.path(m).map_or_else(|e| e, |p| format_twists(&p));
-            let text = format!("{:>2}  {text}", m.len());
-            let row = egui::Button::selectable(shown == Some(m), RichText::new(&text).monospace())
-                .truncate()
-                .min_size(vec2(ui.available_width(), 0.0));
-            if ui.add(row).clicked() {
-                action = Some(Action::Pick(m.clone()));
-            }
-        }
-    });
-    action
+    // The fast solver leaves longer ones on its way, which weren't asked for.
+    let wanted = search.map_or(usize::MAX, |s| s.limits.wanted);
+    let (paths, more) = status.paths.split_at(status.paths.len().min(wanted));
+    // One being played stays, though shorter ones were found since.
+    let kept = more.iter().find(|m| shown == Some(m));
+    let paths: Vec<Vec<Move>> = paths.iter().chain(kept).cloned().collect();
+    let picked = list.ui(ui, problem, &paths, shown);
+    action.or(picked.map(Action::Pick))
 }
 
 fn limit_rows(ui: &mut egui::Ui, limits: &mut Limits) {

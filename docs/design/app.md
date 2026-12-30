@@ -42,6 +42,10 @@ two meet, the path is optimal and the search stops, unless more than one of the
 shortest paths was asked for. Both obey the limits on path length and time. With a
 length limit, finishing without a path proves that none exists.
 
+Paths are listed in full under a heading for each length, and only as many as were asked
+for: the fast solver leaves longer ones on its way to a short one. The list (`paths.rs`)
+is written out again only when it changes, and only the lines in view are drawn.
+
 **Solver settings** change speed and memory, not answers. Measured on a random state
 (`bench_tables`, 16 threads):
 
