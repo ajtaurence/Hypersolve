@@ -1,5 +1,5 @@
-//! Optimal solver against brute force (needs about 1.3 GB of tables, built on first
-//! use into the default table directory).
+//! Optimal solver against brute force. Most need about 1.3 GB of tables, built on first use
+//! into the default table directory; the others build small ones of their own.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -8,14 +8,27 @@ use hypersolve::{OptimalOptions, OptimalSolver, OptimalTables};
 use hypersolve_core::sequence::SequenceFilter;
 use hypersolve_core::{Cube, Move};
 use hypersolve_tables::ball::ExactBall;
+use hypersolve_tables::cell_filter::CellFilter;
+use hypersolve_tables::class_ball::ClassBall;
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::BuildOptions;
 use rand::{Rng, SeedableRng};
 
 fn solver() -> OptimalSolver {
-    OptimalSolver::new(
-        OptimalTables::load(&TableStore::default(), BuildOptions::default()).unwrap(),
-    )
+    OptimalSolver::new(OptimalTables::load(
+        &TableStore::default(),
+        BuildOptions::default(),
+    ))
+}
+
+/// A solver that looks up only states within 2 moves of solved, so that a search of length 6
+/// goes through every stage.
+fn small_solver() -> OptimalSolver {
+    let threads = BuildOptions::default().threads;
+    OptimalSolver::new(OptimalTables {
+        ball: ClassBall::build(1, threads),
+        cells: CellFilter::build(2, 1 << 20, threads),
+    })
 }
 
 fn face(m: Move) -> usize {
@@ -65,13 +78,150 @@ fn scramble(rng: &mut impl Rng, n: usize) -> Cube {
 }
 
 #[test]
+fn small_tables_give_optimal_lengths() {
+    let s = small_solver();
+    let all: Vec<Move> = Move::all().collect();
+    let ball = ExactBall::build(&all, 3);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+    let mut seen = [0; 7];
+    for i in 0..60 {
+        let c = scramble(&mut rng, i % 7);
+        let r = s.solve(&c, &OptimalOptions::default());
+        assert!(r.finished);
+        let path = &r.solutions[0];
+        assert!(c.apply_all(path.iter().copied()).is_solved());
+        assert_eq!(path.len(), r.lower_bound);
+        // Checked without the solver, by meeting in the middle.
+        assert_eq!(path.len(), meet(&ball, &c).unwrap(), "{c}");
+        seen[path.len()] += 1;
+    }
+    assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
+}
+
+/// A panic in one thread ends the search, though the others have no limit.
+#[test]
+fn a_panic_stops_every_thread() {
+    let s = small_solver();
+    let options = OptimalOptions {
+        threads: 4,
+        max_solutions: usize::MAX,
+        ..OptimalOptions::default()
+    };
+    let c = scramble(&mut rand::rngs::StdRng::seed_from_u64(1), 5);
+    let search = || s.solve_with(&c, &options, &mut |_| panic!("on purpose"));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(search)).is_err());
+}
+
+/// The distance, if at most 6: the least sum over a ball of radius 3 around each end.
+fn meet(ball: &ExactBall, c: &Cube) -> Option<usize> {
+    if let Some(d) = ball.get(c) {
+        return Some(d.into());
+    }
+    let mut layer = vec![*c];
+    for k in 1..=3 {
+        let mut next = HashSet::new();
+        for x in &layer {
+            next.extend(Move::all().map(|m| x.apply(m)));
+        }
+        if next.iter().any(|x| ball.get(x) == Some(3)) {
+            return Some(k + 3);
+        }
+        layer = next.into_iter().collect();
+    }
+    None
+}
+
+#[test]
+fn small_tables_find_every_allowed_sequence() {
+    let s = small_solver();
+    let all: Vec<Move> = Move::all().collect();
+    let filter = SequenceFilter::new(&all);
+    let ball = ExactBall::build(&all, 3);
+    let mut long = 0;
+    for near in [&[][..], &[70], &[7, 30], &[7, 30, 80]] {
+        let c = Cube::SOLVED.apply_all(near.iter().map(|&i| all[i]));
+        let mut expected = HashSet::new();
+        for n in 0..=6 {
+            list(&filter, &ball, &c, n, &mut Vec::new(), &mut expected);
+        }
+        long += expected.iter().filter(|s| s.len() == 6).count();
+        let options = OptimalOptions {
+            max_solutions: usize::MAX,
+            max_length: Some(6),
+            // More than an Instant can hold.
+            time_limit: Some(Duration::MAX),
+            ..OptimalOptions::default()
+        };
+        let r = s.solve(&c, &options);
+        assert!(r.finished);
+        let got: HashSet<Vec<Move>> = r.solutions.iter().cloned().collect();
+        assert_eq!(got.len(), r.solutions.len());
+        assert_eq!(got, expected);
+    }
+    assert!(long > 10, "{long} of length 6");
+
+    // A sequence for each pair of cells twisted in the third and fourth moves of six: those
+    // are generated together and looked up by cell.
+    let mut rng = rand::rngs::StdRng::seed_from_u64(6);
+    for (a, b) in (0..16).map(|i| (i / 4, i % 4)).filter(|(a, b)| a != b) {
+        let path = loop {
+            let path: [Move; 6] = std::array::from_fn(|_| all[rng.random_range(0..92)]);
+            if (path[2].axis(), path[3].axis()) == (a, b) && allowed(&filter, &path) {
+                break path;
+            }
+        };
+        let c = Cube::SOLVED.apply_all(path).inverse();
+        let options = OptimalOptions {
+            max_solutions: usize::MAX,
+            max_length: Some(6),
+            ..OptimalOptions::default()
+        };
+        let r = s.solve(&c, &options);
+        assert!(r.solutions.iter().any(|s| s[..] == path), "{a} then {b}");
+    }
+}
+
+/// Whether a sequence passes the filter, move by move.
+fn allowed(filter: &SequenceFilter, path: &[Move]) -> bool {
+    let at = |i: Option<usize>| i.map_or(filter.none(), |i| path[i].index());
+    (0..path.len()).all(|i| {
+        let after = filter.after(at(i.checked_sub(2)), at(i.checked_sub(1)));
+        after >> path[i].index() & 1 == 1
+    })
+}
+
+/// Every sequence of `n` moves that solves `c` and passes the filter, going through all of
+/// them but those that are too far from solved with 3 moves left.
+fn list(
+    filter: &SequenceFilter,
+    ball: &ExactBall,
+    c: &Cube,
+    n: usize,
+    path: &mut Vec<Move>,
+    out: &mut HashSet<Vec<Move>>,
+) {
+    if n <= 3 && ball.get(c).is_none_or(|d| usize::from(d) > n) {
+        return;
+    }
+    if n == 0 {
+        out.insert(path.clone());
+        return;
+    }
+    for m in Move::all() {
+        path.push(m);
+        if allowed(filter, &path[path.len().saturating_sub(3)..]) {
+            list(filter, ball, &c.apply(m), n - 1, path, out);
+        }
+        path.pop();
+    }
+}
+
+#[test]
 #[ignore = "loads or builds ~1.3 GB of tables; run with --release -- --ignored"]
 fn optimal_lengths_match_brute_force() {
     let s = solver();
     let all: Vec<Move> = Move::all().collect();
-    let exact = TableStore::default()
-        .exact_ball("stm", &all, 4, BuildOptions::default())
-        .unwrap();
+    let exact = TableStore::default().exact_ball("stm", &all, 4, BuildOptions::default());
     let options = OptimalOptions::default();
     let r = s.solve(&Cube::SOLVED, &options);
     assert_eq!(r.solutions, vec![Vec::<Move>::new()]);
@@ -187,7 +337,7 @@ fn timed_out_search_gives_a_sound_lower_bound() {
 #[test]
 #[ignore = "loads 0.8 GB of solver tables"]
 fn time_limit_holds_near_solved() {
-    let tables = OptimalTables::load(&TableStore::default(), BuildOptions::default()).unwrap();
+    let tables = OptimalTables::load(&TableStore::default(), BuildOptions::default());
     let options = OptimalOptions {
         max_solutions: 10_000_000,
         time_limit: Some(std::time::Duration::from_millis(300)),
@@ -207,9 +357,11 @@ fn table_choices_agree() {
     let store = TableStore::default();
     let load = |table, resident| {
         let config = OptimalConfig { table, resident };
-        OptimalSolver::new(
-            OptimalTables::load_with(&store, BuildOptions::default(), config).unwrap(),
-        )
+        OptimalSolver::new(OptimalTables::load_with(
+            &store,
+            BuildOptions::default(),
+            config,
+        ))
     };
     let solvers = [
         load(DistanceTable::Large, true),
@@ -249,9 +401,11 @@ fn deep_solutions_agree() {
             table,
             ..OptimalConfig::default()
         };
-        OptimalSolver::new(
-            OptimalTables::load_with(&store, BuildOptions::default(), config).unwrap(),
-        )
+        OptimalSolver::new(OptimalTables::load_with(
+            &store,
+            BuildOptions::default(),
+            config,
+        ))
     });
     let mut rng = rand::rngs::StdRng::seed_from_u64(12);
     let mut deep = 0;

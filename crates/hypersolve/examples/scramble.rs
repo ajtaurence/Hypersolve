@@ -10,8 +10,10 @@ use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::BuildOptions;
 
 fn main() {
-    let solver =
-        FastSolver::new(FastTables::load(&TableStore::default(), BuildOptions::default()).unwrap());
+    let solver = FastSolver::new(FastTables::load(
+        &TableStore::default(),
+        BuildOptions::default(),
+    ));
     let options = FastOptions {
         time_limit: Some(Duration::from_millis(500)),
         ..FastOptions::default()

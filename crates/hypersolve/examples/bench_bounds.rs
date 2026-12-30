@@ -19,7 +19,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let secs: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30.0);
     let per: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3);
-    let solver = BoundsSolver::load(&TableStore::default(), BuildOptions::default()).unwrap();
+    let solver = BoundsSolver::load(&TableStore::default(), BuildOptions::default());
     let all: Vec<Move> = Move::all().collect();
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xb0);
     let mut states = Vec::new();

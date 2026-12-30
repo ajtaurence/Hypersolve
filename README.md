@@ -72,11 +72,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = TableStore::default();
 
     // A short solution: one second on every core by default.
-    let fast = FastSolver::new(FastTables::load(&store, BuildOptions::default())?);
+    let fast = FastSolver::new(FastTables::load(&store, BuildOptions::default()));
     let short = fast.solve(&cube, &FastOptions::default()).solution;
 
     // The three shortest solutions, and a proven lower bound if time runs out first.
-    let optimal = OptimalSolver::new(OptimalTables::load(&store, BuildOptions::default())?);
+    let optimal = OptimalSolver::new(OptimalTables::load(&store, BuildOptions::default()));
     let options = OptimalOptions {
         max_solutions: 3,
         time_limit: Some(std::time::Duration::from_secs(10)),

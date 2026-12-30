@@ -3,7 +3,6 @@
 use hypersolve_core::Move;
 use hypersolve_tables::coord::{Coordinate, K4Orientation};
 use hypersolve_tables::descent::DescentTable;
-use hypersolve_tables::file::FileError;
 use hypersolve_tables::h1_ball::H1Ball;
 use hypersolve_tables::near::NearTable;
 use hypersolve_tables::store::TableStore;
@@ -61,7 +60,7 @@ pub const NEAR_LIMIT: u8 = 7;
 
 impl FastTables {
     /// Loads the tables from `store`, building and saving any that are missing.
-    pub fn load(store: &TableStore, options: BuildOptions<'_>) -> Result<FastTables, FileError> {
+    pub fn load(store: &TableStore, options: BuildOptions<'_>) -> FastTables {
         FastTables::load_with(store, options, FastConfig::default())
     }
 
@@ -70,25 +69,25 @@ impl FastTables {
         store: &TableStore,
         options: BuildOptions<'_>,
         config: FastConfig,
-    ) -> Result<FastTables, FileError> {
+    ) -> FastTables {
         let all: Vec<Move> = Move::all().collect();
         let (h1, ki) = (h1_moves(), ki_moves());
         let o = || options;
-        let h1_ki = store.depth_table("h1-ki", &HiKiQuotient, &h1, Encoding::Nibble, o())?;
-        let ki_o_it = store.depth_table("ki-o-it", &KiOPermITwist, &ki, Encoding::Nibble, o())?;
+        let h1_ki = store.depth_table("h1-ki", &HiKiQuotient, &h1, Encoding::Nibble, o());
+        let ki_o_it = store.depth_table("ki-o-it", &KiOPermITwist, &ki, Encoding::Nibble, o());
         let mut t = FastTables {
-            k4: store.depth_table("k4", &K4Orientation, &all, Encoding::Mod3, o())?,
-            h1_ki_descent: store.descent_table("h1-ki", &HiKiQuotient, &h1, &h1_ki, o())?,
+            k4: store.depth_table("k4", &K4Orientation, &all, Encoding::Mod3, o()),
+            h1_ki_descent: store.descent_table("h1-ki", &HiKiQuotient, &h1, &h1_ki, o()),
             h1_ki,
-            ki_perm: store.depth_table("ki-perm", &KiPermutation, &ki, Encoding::Nibble, o())?,
-            ki_i: store.depth_table("ki-i", &KiIPieces, &ki, Encoding::Nibble, o())?,
+            ki_perm: store.depth_table("ki-perm", &KiPermutation, &ki, Encoding::Nibble, o()),
+            ki_i: store.depth_table("ki-i", &KiIPieces, &ki, Encoding::Nibble, o()),
             ki_o_it_near: NearTable::new(&ki_o_it, NEAR_LIMIT, |r| {
                 let c = KiOPermITwist.unrank(r);
                 KiOPermITwist.key_with(hypersolve_core::kernels::Scalar, &c)
             }),
             ki_o_it,
             h1_ball: if config.two_phase {
-                Some(store.h1_ball(o())?)
+                Some(store.h1_ball(o()))
             } else {
                 None
             },
@@ -107,7 +106,7 @@ impl FastTables {
                 x.make_resident();
             }
         }
-        Ok(t)
+        t
     }
 
     /// Bytes of table data.

@@ -12,7 +12,7 @@
 //! probed, ideally cheaper to compute than the rank (for the phase-3 table, two
 //! `pext` instructions instead of a Lehmer code).
 
-use crate::table::DepthTable;
+use crate::table::{DepthTable, Encoding};
 
 /// Entries of a [`DepthTable`] at distance at most `limit`, by open addressing.
 #[derive(Clone, Debug)]
@@ -30,6 +30,10 @@ impl NearTable {
     /// below 2^60 and distinct for distinct ranks. Distances must be at most 14.
     pub fn new(table: &DepthTable, limit: u8, key: impl Fn(u64) -> u64) -> NearTable {
         assert!(limit < 15);
+        assert!(
+            table.encoding() == Encoding::Nibble,
+            "residues aren't distances"
+        );
         let near: Vec<(u64, u8)> = (0..table.size())
             .filter_map(|i| {
                 let d = table.get(i);
@@ -105,7 +109,7 @@ fn slot(key: u64, shift: u32) -> usize {
 mod tests {
     use super::*;
     use crate::coord::{C3Orientation, Coordinate, K4Orientation, stabilizing_moves};
-    use crate::table::{BuildOptions, Encoding, build};
+    use crate::table::{BuildOptions, build};
 
     #[test]
     fn holds_exactly_the_near_entries() {

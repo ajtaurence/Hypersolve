@@ -20,9 +20,10 @@ fn main() {
     let secs: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(10.0);
 
     let t0 = std::time::Instant::now();
-    let solver = OptimalSolver::new(
-        OptimalTables::load(&TableStore::default(), BuildOptions::default()).unwrap(),
-    );
+    let solver = OptimalSolver::new(OptimalTables::load(
+        &TableStore::default(),
+        BuildOptions::default(),
+    ));
     eprintln!(
         "tables: {} MB in {:.1?}",
         solver.tables().bytes() >> 20,

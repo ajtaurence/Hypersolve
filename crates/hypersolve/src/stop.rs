@@ -30,3 +30,15 @@ impl Stop {
         &self.0
     }
 }
+
+/// Stops the other threads of a search when the one holding it panics, which would
+/// otherwise go unnoticed until they are done.
+pub(crate) struct StopOnPanic<'a>(pub &'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+}

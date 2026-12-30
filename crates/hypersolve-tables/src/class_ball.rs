@@ -75,13 +75,9 @@ fn tag_of(key: u64) -> u32 {
     (key as u32 >> 3).max(1)
 }
 
-pub(crate) fn threads() -> usize {
-    thread::available_parallelism().map_or(1, |t| t.get())
-}
-
-/// Runs `f` on chunks of `0..n` on all cores.
-pub(crate) fn parallel_chunks(n: usize, f: impl Fn(std::ops::Range<usize>) + Sync) {
-    let threads = threads();
+/// Runs `f` on chunks of `0..n`, on `threads` threads.
+pub(crate) fn parallel_chunks(n: usize, threads: usize, f: impl Fn(std::ops::Range<usize>) + Sync) {
+    let threads = threads.max(1);
     let chunk = n.div_ceil(threads * 64).max(256);
     let next = AtomicUsize::new(0);
     thread::scope(|s| {
@@ -110,12 +106,12 @@ pub(crate) fn neighbors(rep: &Cube, moves: &[Move], mut f: impl FnMut(Cube)) {
 }
 
 /// The representatives at each distance below `n` (at least at 0), sorted.
-pub(crate) fn exact_layers(n: usize, moves: &[Move]) -> Vec<Vec<u128>> {
+pub(crate) fn exact_layers(n: usize, moves: &[Move], threads: usize) -> Vec<Vec<u128>> {
     let mut layers: Vec<Vec<u128>> = vec![vec![Cube::SOLVED.representative().to_u128()]];
     for d in 1..n {
         let frontier = &layers[d - 1];
         let parts = std::sync::Mutex::new(Vec::new());
-        parallel_chunks(frontier.len(), |r| {
+        parallel_chunks(frontier.len(), threads, |r| {
             let mut out = Vec::new();
             for &x in &frontier[r] {
                 let c = Cube::from_bytes(x.to_le_bytes()).unwrap();
@@ -157,11 +153,11 @@ pub(crate) fn fingerprint() -> u64 {
 
 impl ClassBall {
     /// Breadth-first search over classes from solved to `radius` (at most
-    /// [`MAX_RADIUS`]) under all 92 moves, in parallel.
-    pub fn build(radius: u8) -> ClassBall {
+    /// [`MAX_RADIUS`]) under all 92 moves, on `threads` threads.
+    pub fn build(radius: u8, threads: usize) -> ClassBall {
         assert!(radius <= MAX_RADIUS);
         let moves: Vec<Move> = Move::all().collect();
-        let layers = exact_layers(radius.into(), &moves);
+        let layers = exact_layers(radius.into(), &moves, threads);
 
         // Everything goes straight into the tagged table, in order of distance, so
         // that a slot always has the least distance of the classes it stands for.
@@ -173,7 +169,7 @@ impl ClassBall {
         let mut counts = Vec::new();
         let mut layer = |d: u8, n: usize, insert: &(dyn Fn(usize) -> usize + Sync)| {
             let before = total.load(Ordering::Relaxed);
-            parallel_chunks(n, |r| {
+            parallel_chunks(n, threads, |r| {
                 let new: usize = r.map(insert).sum();
                 let len = total.fetch_add(new, Ordering::Relaxed) + new;
                 assert!(
@@ -400,7 +396,7 @@ mod tests {
     fn layer_sizes_are_right() {
         for radius in [0, 1, 5, 6] {
             let start = std::time::Instant::now();
-            let ball = ClassBall::build(radius);
+            let ball = ClassBall::build(radius, 16);
             println!("{radius}: {:?}, {} bytes", start.elapsed(), ball.bytes());
             assert_eq!(ball.bytes(), ClassBall::bytes_for(radius));
             for (&got, want) in ball.layers().iter().zip(LAYERS) {
@@ -417,7 +413,7 @@ mod tests {
     fn class_ball_agrees_with_the_exact_ball() {
         let all: Vec<Move> = Move::all().collect();
         let exact = ExactBall::build(&all, 3);
-        let ball = ClassBall::build(3);
+        let ball = ClassBall::build(3, 4);
         for (got, want) in ball.layers().iter().zip([1, 4, 39, 850]) {
             assert!(*got <= want && want - got <= want / 50 + 1, "{got} {want}");
         }

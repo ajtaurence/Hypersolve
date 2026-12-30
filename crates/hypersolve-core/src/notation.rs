@@ -342,7 +342,7 @@ fn parse_mc4d(s: &str) -> Result<Twist, ParseTwistError> {
         _ => return Err(err()),
     };
     let (face, dir) = mc4d_slots().get(id).copied().flatten().ok_or_else(err)?;
-    let double = match amount.abs() {
+    let double = match amount.unsigned_abs() {
         1 => false,
         2 => true,
         _ => return Err(err()),

@@ -463,6 +463,7 @@ impl eframe::App for App {
                     &self.problem,
                     cube.err(),
                     &mut self.settings.limits,
+                    &self.settings.solver,
                     self.search.as_ref(),
                     self.picked.as_deref(),
                 )

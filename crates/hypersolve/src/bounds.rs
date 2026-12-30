@@ -21,13 +21,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hypersolve_core::{Cube, Move};
-use hypersolve_tables::file::FileError;
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::BuildOptions;
 
 use crate::fast::{FastOptions, FastSolver};
 use crate::optimal::{OptimalOptions, OptimalSolver, OptimalTables};
-use crate::stop::Stop;
+use crate::stop::{Stop, StopOnPanic};
 use crate::tables::FastTables;
 
 /// How to run a bounds search.
@@ -149,13 +148,13 @@ impl BoundsSolver {
         BoundsSolver { fast, optimal }
     }
 
-    /// Loads both solvers' tables (about 2.4 GB) from `store`, building any that are
+    /// Loads both solvers' tables (about 2.7 GB) from `store`, building any that are
     /// missing.
-    pub fn load(store: &TableStore, options: BuildOptions<'_>) -> Result<BoundsSolver, FileError> {
-        Ok(BoundsSolver::new(
-            FastSolver::new(FastTables::load(store, options)?),
-            OptimalSolver::new(OptimalTables::load(store, options)?),
-        ))
+    pub fn load(store: &TableStore, options: BuildOptions<'_>) -> BoundsSolver {
+        BoundsSolver::new(
+            FastSolver::new(FastTables::load(store, options)),
+            OptimalSolver::new(OptimalTables::load(store, options)),
+        )
     }
 
     pub fn fast(&self) -> &FastSolver {
@@ -202,7 +201,10 @@ impl BoundsSolver {
         };
         std::thread::scope(|s| {
             let c = &control;
+            // Whichever side panics, the other has to stop.
+            let _guard = StopOnPanic(&c.stop);
             s.spawn(move || {
+                let _guard = StopOnPanic(&c.stop);
                 self.fast
                     .solve_until(cube, &fast, &mut |sol| c.offer_solution(sol), &c.stop)
             });

@@ -11,7 +11,7 @@ use hypersolve_core::Move;
 
 use crate::coord::Coordinate;
 use crate::file::{FileError, Header, Kind, N_PARAMS, open, write};
-use crate::table::{DepthTable, Words};
+use crate::table::{DepthTable, Encoding, Words};
 
 /// One `u64` per coordinate value; bit `j` is set if `moves[j]` lowers the distance.
 pub struct DescentTable {
@@ -30,12 +30,20 @@ impl std::fmt::Debug for DescentTable {
 impl DescentTable {
     /// Builds the masks from an exact `depth` table of `coord` under the same `moves`
     /// (at most 64).
-    pub fn build<C: Coordinate + Sync>(coord: &C, moves: &[Move], depth: &DepthTable) -> Self {
+    pub fn build<C: Coordinate + Sync>(
+        coord: &C,
+        moves: &[Move],
+        depth: &DepthTable,
+        threads: usize,
+    ) -> Self {
         assert!(moves.len() <= 64, "at most 64 moves");
-        assert!(!depth.is_capped(), "descent masks need exact distances");
+        assert!(
+            depth.encoding() == Encoding::Nibble && !depth.is_capped(),
+            "descent masks need exact distances"
+        );
         let n = coord.size() as usize;
         let mut masks = vec![0u64; n];
-        let threads = thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = threads.max(1);
         let chunk = n.div_ceil(threads * 16).max(1 << 12);
         let chunks: Vec<_> = masks.chunks_mut(chunk).collect();
         let chunks = std::sync::Mutex::new(chunks.into_iter().enumerate());
@@ -177,7 +185,7 @@ impl DescentTable {
 mod tests {
     use super::*;
     use crate::coord::IoSeparation;
-    use crate::table::{BuildOptions, Encoding, build};
+    use crate::table::{BuildOptions, build};
 
     #[test]
     fn masks_list_exactly_the_descending_moves() {
@@ -188,7 +196,7 @@ mod tests {
             Encoding::Nibble,
             BuildOptions::default(),
         );
-        let descent = DescentTable::build(&IoSeparation, &moves, &depth);
+        let descent = DescentTable::build(&IoSeparation, &moves, &depth, 4);
         for i in (0..IoSeparation.size()).step_by(97) {
             let d = depth.get(i);
             let c = IoSeparation.unrank(i);
@@ -211,7 +219,7 @@ mod tests {
             Encoding::Nibble,
             BuildOptions::default(),
         );
-        let mut descent = DescentTable::build(&IoSeparation, &moves, &depth);
+        let mut descent = DescentTable::build(&IoSeparation, &moves, &depth, 4);
         let path = std::env::temp_dir().join(format!("hs-descent-{}.hstab", std::process::id()));
         descent.save(&path, "io", 7).unwrap();
         let loaded = DescentTable::load(&path, "io", 7, true).unwrap();

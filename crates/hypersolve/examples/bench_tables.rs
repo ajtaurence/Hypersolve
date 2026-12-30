@@ -23,7 +23,7 @@ fn main() {
         (small, false),
     ] {
         let config = OptimalConfig { table, resident };
-        let tables = OptimalTables::load_with(&store, BuildOptions::default(), config).unwrap();
+        let tables = OptimalTables::load_with(&store, BuildOptions::default(), config);
         let mb = tables.bytes() as f64 / 1e6;
         let solver = OptimalSolver::new(tables);
         print!("{table:?}, resident {resident:5}: {mb:4.0} MB;");
@@ -46,8 +46,7 @@ fn main() {
                 resident,
                 ..FastConfig::default()
             },
-        )
-        .unwrap();
+        );
         let solver = FastSolver::new(tables);
         let options = FastOptions {
             time_limit: Some(Duration::from_secs(3)),

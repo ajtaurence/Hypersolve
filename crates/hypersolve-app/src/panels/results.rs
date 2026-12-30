@@ -6,7 +6,7 @@ use eframe::egui::{self, RichText, vec2};
 use hypersolve_core::Move;
 
 use crate::problem::Problem;
-use crate::search::{self, Limits, Phase, Search, Status};
+use crate::search::{self, Limits, Phase, Search, SolverSettings, Status};
 use crate::state::format_twists;
 
 /// What the user asked for.
@@ -24,6 +24,7 @@ pub fn ui(
     // Why it can't be searched, if it can't.
     unready: Option<String>,
     limits: &mut Limits,
+    solver: &SolverSettings,
     search: Option<&Search>,
     picked: Option<&[Move]>,
 ) -> Option<Action> {
@@ -55,6 +56,9 @@ pub fn ui(
         }
     });
     if let Some(e) = unready {
+        ui.colored_label(ui.visuals().warn_fg_color, e);
+    }
+    if let Some(e) = search::not_saved(solver) {
         ui.colored_label(ui.visuals().warn_fg_color, e);
     }
     ui.add_space(4.0);

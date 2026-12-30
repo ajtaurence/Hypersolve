@@ -60,7 +60,7 @@ impl FromStr for Seed {
 
     fn from_str(s: &str) -> Result<Seed, ParseSeedError> {
         let s = s.trim();
-        if s.is_empty() || !s.len().is_multiple_of(2) || !s.is_ascii() {
+        if s.is_empty() || !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ParseSeedError);
         }
         (0..s.len())
@@ -129,7 +129,7 @@ mod tests {
         let s: Seed = "00ff10Ab".parse().unwrap();
         assert_eq!(&*s.0, &[0x00, 0xff, 0x10, 0xab]);
         assert_eq!(s.to_string(), "00ff10ab");
-        for bad in ["", "abc", "zz", "é0"] {
+        for bad in ["", "abc", "zz", "+a", "é0"] {
             assert_eq!(bad.parse::<Seed>(), Err(ParseSeedError), "{bad:?}");
         }
     }

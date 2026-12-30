@@ -6,8 +6,9 @@
 //! against the filter in other ways, and then solutions are completed by walking down
 //! the distances of a [`ClassBall`].
 //!
-//! Iteration `d` finds every move sequence of exactly `d` moves that solves the state,
-//! with no two consecutive moves on the same cell (such a pair is one move or none).
+//! Iteration `d` finds the move sequences of exactly `d` moves that solve the state and
+//! that a [`SequenceFilter`] allows. Those it leaves out equal another one through a change
+//! to at most three consecutive moves, such as swapping two that commute.
 //! The first iteration with a solution gives optimal solutions; later ones give the
 //! next shortest. An iteration that completes without a solution proves that the
 //! distance exceeds `d`.
@@ -24,11 +25,10 @@ use hypersolve_core::sequence::SequenceFilter;
 use hypersolve_core::{Cube, Move, N_MOVES};
 use hypersolve_tables::cell_filter::CellFilter;
 use hypersolve_tables::class_ball::ClassBall;
-use hypersolve_tables::file::FileError;
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::BuildOptions;
 
-use crate::stop::Stop;
+use crate::stop::{Stop, StopOnPanic};
 
 /// How far from solved the search looks states up, and the memory for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,7 +100,7 @@ pub struct OptimalTables {
 
 impl OptimalTables {
     /// Loads the tables from `store`, building and saving any that are missing.
-    pub fn load(store: &TableStore, options: BuildOptions<'_>) -> Result<OptimalTables, FileError> {
+    pub fn load(store: &TableStore, options: BuildOptions<'_>) -> OptimalTables {
         OptimalTables::load_with(store, options, OptimalConfig::default())
     }
 
@@ -109,18 +109,18 @@ impl OptimalTables {
         store: &TableStore,
         options: BuildOptions<'_>,
         config: OptimalConfig,
-    ) -> Result<OptimalTables, FileError> {
+    ) -> OptimalTables {
         let radius = config.table.radius();
         let mut t = OptimalTables {
-            ball: store.class_ball("stm", radius - 1, options)?,
-            cells: store.cell_filter(radius, config.table.filter_bytes(), options)?,
+            ball: store.class_ball("stm", radius - 1, options),
+            cells: store.cell_filter(radius, config.table.filter_bytes(), options),
         };
         // Every table is probed at random; huge pages avoid a TLB miss per probe.
         if config.resident {
             t.ball.make_resident();
             t.cells.make_resident();
         }
-        Ok(t)
+        t
     }
 
     /// Bytes of table data in memory.
@@ -166,8 +166,9 @@ pub struct OptimalResult {
     /// The state's distance is at least this (exact when `solutions` is non-empty).
     pub lower_bound: usize,
     /// Whether the search finished within its limits rather than running out of
-    /// time: then `solutions` are the shortest, and no other solution is at most
-    /// `max_length` long beyond those requested.
+    /// time: then `solutions` are the shortest. If there are fewer than requested, there
+    /// are no others of at most `max_length`, except by changing at most three consecutive
+    /// moves of a sequence to others that do the same.
     pub finished: bool,
     pub nodes: u64,
     pub elapsed: Duration,
@@ -523,6 +524,11 @@ impl WithKernel for Job<'_, '_> {
 
 impl OptimalSolver {
     pub fn new(tables: OptimalTables) -> OptimalSolver {
+        // What the filter lets through is looked up in the ball, one move on.
+        assert!(
+            tables.ball.radius() + 1 >= tables.cells.radius(),
+            "the class ball's radius must be at least the filter's minus one"
+        );
         OptimalSolver {
             tables,
             all: Move::all().collect(),
@@ -600,7 +606,7 @@ impl OptimalSolver {
         let shared = Shared {
             stop: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
-            deadline: options.time_limit.map(|d| start + d),
+            deadline: options.time_limit.and_then(|d| start.checked_add(d)),
             external_stop,
             user_stop: options.stop.as_ref().map(Stop::flag),
             wanted: options.max_solutions.max(1),
@@ -689,7 +695,10 @@ impl OptimalSolver {
                         next: &next,
                         left: d - depth,
                     };
-                    scope.spawn(move || kernels::dispatch(job))
+                    scope.spawn(move || {
+                        let _guard = StopOnPanic(&shared.stop);
+                        kernels::dispatch(job)
+                    })
                 })
                 .collect();
             handles

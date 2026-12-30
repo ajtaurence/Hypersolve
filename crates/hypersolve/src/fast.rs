@@ -25,7 +25,7 @@ use hypersolve_tables::subgroup::{
 };
 use hypersolve_tables::table::{DepthTable, Mod3View, NibbleView};
 
-use crate::stop::Stop;
+use crate::stop::{Stop, StopOnPanic};
 use crate::tables::FastTables;
 use crate::two_phase::{PhaseOne, TwoPhase};
 
@@ -874,7 +874,7 @@ impl FastSolver {
             // `best` is the length to beat; u8::MAX means none yet.
             best: AtomicU8::new(options.max_length.map_or(u8::MAX, |m| m.min(253) as u8 + 1)),
             stop: AtomicBool::new(false),
-            deadline: options.time_limit.map(|d| start + d),
+            deadline: options.time_limit.and_then(|d| start.checked_add(d)),
             external_stop,
             user_stop: options.stop.as_ref().map(Stop::flag),
             target: options.target_length.map_or(0, |t| t.min(254) as u8),
@@ -905,7 +905,11 @@ impl FastSolver {
                         task,
                         two_phase,
                     };
-                    scope.spawn(move || kernels::dispatch(job))
+                    let stop = &shared.stop;
+                    scope.spawn(move || {
+                        let _guard = StopOnPanic(stop);
+                        kernels::dispatch(job)
+                    })
                 })
                 .collect();
             handles.into_iter().fold(true, |acc, h| {

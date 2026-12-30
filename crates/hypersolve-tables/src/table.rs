@@ -503,30 +503,40 @@ pub(crate) fn prefetch<T>(w: &T) {
     let _ = w;
 }
 
-/// Options for [`build`].
+/// Options for building tables.
 #[derive(Clone, Copy)]
 pub struct BuildOptions<'a> {
     /// Worker threads (at least 1).
     pub threads: usize,
-    /// Called after each layer with (distance, entries at that distance).
+    /// Called after each layer of a distance table with (distance, entries at that distance).
     pub progress: Option<&'a (dyn Fn(u8, u64) + Sync)>,
-    /// Called by [`TableStore`](crate::store::TableStore) as it starts on each table.
+    /// Called by [`TableStore`](crate::store::TableStore) as it loads or builds each table.
     pub on_table: Option<&'a (dyn Fn(TableEvent<'_>) + Sync)>,
 }
 
-/// A [`TableStore`](crate::store::TableStore) starting on a table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// News of a table from a [`TableStore`](crate::store::TableStore).
+#[derive(Clone, Copy, Debug)]
 pub struct TableEvent<'a> {
-    /// The file name of the table.
     pub name: &'a str,
-    /// Built because no valid file was found (it is then saved), rather than loaded.
-    pub building: bool,
+    pub stage: TableStage<'a>,
+}
+
+/// What a [`TableStore`](crate::store::TableStore) is doing with a table.
+#[derive(Clone, Copy, Debug)]
+pub enum TableStage<'a> {
+    Loading,
+    /// Waiting for another process or thread that is building tables in the same folder.
+    Waiting,
+    /// Building it, since there is no valid file.
+    Building,
+    /// It was built and is used, but has to be built again next time.
+    NotSaved(&'a std::io::Error),
 }
 
 impl BuildOptions<'_> {
-    pub(crate) fn report(&self, name: &str, building: bool) {
+    pub(crate) fn report(&self, name: &str, stage: TableStage<'_>) {
         if let Some(f) = self.on_table {
-            f(TableEvent { name, building });
+            f(TableEvent { name, stage });
         }
     }
 }

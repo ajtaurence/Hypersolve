@@ -167,8 +167,8 @@ fn fingerprint() -> u64 {
 }
 
 impl H1Ball {
-    /// Breadth-first search from solved with the 44 moves of H1, in parallel.
-    pub fn build() -> H1Ball {
+    /// Breadth-first search from solved with the 44 moves of H1, on `threads` threads.
+    pub fn build(threads: usize) -> H1Ball {
         let moves = h1_moves();
         let starts = layout();
         let mut words = vec![0u64; total_words()].into_boxed_slice();
@@ -200,14 +200,14 @@ impl H1Ball {
         let mut seen = std::collections::HashSet::from([Cube::SOLVED]);
         for (d, set) in sets.iter().enumerate().skip(1) {
             let last = d == RADIUS;
-            parallel_chunks(within.len(), |r| {
+            parallel_chunks(within.len(), threads, |r| {
                 for &k in &within[r] {
                     set.insert(k);
                 }
             });
             let found = Mutex::new(Vec::new());
             let filled = AtomicUsize::new(within.len());
-            parallel_chunks(layer.len(), |r| {
+            parallel_chunks(layer.len(), threads, |r| {
                 let mut out = Vec::new();
                 let mut children = Vec::with_capacity(moves.len());
                 let mut queue = Vec::with_capacity(128);
@@ -325,6 +325,7 @@ impl H1Ball {
         params[0] = RADIUS as u64;
         params[1] = self.starts[RADIUS] as u64;
         params[2] = CELL_WORDS as u64;
+        params[3] = CELL_BITS as u64;
         let header = Header {
             kind: Kind::H1Ball,
             name: "h1-ball".to_owned(),
@@ -343,7 +344,7 @@ impl H1Ball {
         let starts = layout();
         if h.kind != Kind::H1Ball
             || h.fingerprint != fingerprint()
-            || h.params[..3] != [RADIUS as u64, starts[RADIUS] as u64, CELL_WORDS as u64]
+            || h.params[..4] != [RADIUS, starts[RADIUS], CELL_WORDS, CELL_BITS].map(|x| x as u64)
         {
             return Err(FileError::Mismatch("not this ball of H1".to_owned()));
         }
@@ -367,7 +368,7 @@ mod tests {
     #[test]
     #[ignore = "slow without optimizations"]
     fn holds_every_short_walk() {
-        let ball = H1Ball::build();
+        let ball = H1Ball::build(crate::table::BuildOptions::default().threads);
         let dir = std::env::temp_dir().join(format!("hstab-h1-ball-{}", std::process::id()));
         let path = dir.join("b.hstab");
         ball.save(&path).unwrap();

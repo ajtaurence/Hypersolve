@@ -6,8 +6,9 @@
 //! each has its own tables, loaded on first use and dropped when their settings
 //! change.
 
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,7 @@ use hypersolve::{
 };
 use hypersolve_core::{Cube, Move};
 use hypersolve_tables::store::TableStore;
-use hypersolve_tables::table::{BuildOptions, TableEvent};
+use hypersolve_tables::table::{BuildOptions, TableEvent, TableStage};
 use serde::{Deserialize, Serialize};
 
 /// The distance table of the lower bound search.
@@ -334,10 +335,8 @@ fn end(s: &mut Status) {
 }
 
 fn run_fast(cube: Cube, settings: &SolverSettings, limits: &Limits, shared: &Shared) {
-    let result = fast_solver(settings).map(|solver| {
-        if shared.fast.is_stopped() {
-            return;
-        }
+    let solver = fast_solver(settings);
+    if !shared.fast.is_stopped() {
         shared.update(|s| {
             s.fast = Phase::Running;
             begin(s);
@@ -355,9 +354,9 @@ fn run_fast(cube: Cube, settings: &SolverSettings, limits: &Limits, shared: &Sha
             settle(shared, limits);
         });
         shared.update(|s| s.exhausted = r.exhausted);
-    });
+    }
     shared.update(|s| {
-        s.fast = result.map_or_else(Phase::Failed, |()| Phase::Done);
+        s.fast = Phase::Done;
         end(s);
     });
 }
@@ -367,10 +366,8 @@ fn run_optimal(cube: Cube, settings: &SolverSettings, limits: &Limits, shared: &
     while shared.status().fast == Phase::Loading {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let result = optimal_solver(settings).map(|solver| {
-        if shared.optimal.is_stopped() {
-            return;
-        }
+    let solver = optimal_solver(settings);
+    if !shared.optimal.is_stopped() {
         shared.update(|s| {
             s.optimal = Phase::Running;
             begin(s);
@@ -408,9 +405,9 @@ fn run_optimal(cube: Cube, settings: &SolverSettings, limits: &Limits, shared: &
         if r.finished {
             shared.fast.stop();
         }
-    });
+    }
     shared.update(|s| {
-        s.optimal = result.map_or_else(Phase::Failed, |()| Phase::Done);
+        s.optimal = Phase::Done;
         end(s);
     });
 }
@@ -457,21 +454,21 @@ impl<K: PartialEq, S> Slot<K, S> {
 
     /// The solver for `key`, made with `load` if it isn't the one in memory. One
     /// solver loads at a time: building tables takes every core and much memory.
-    fn get(&self, key: K, load: impl FnOnce() -> Result<S, String>) -> Result<Arc<S>, String> {
+    fn get(&self, key: K, load: impl FnOnce() -> S) -> Arc<S> {
         static LOADER: Mutex<()> = Mutex::new(());
         let _loading = LOADER.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((k, s)) = &*self.lock()
             && *k == key
         {
-            return Ok(s.clone());
+            return s.clone();
         }
         // Free the old tables first.
         *self.lock() = None;
         let loaded = load();
         *LOADING.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let solver = Arc::new(loaded?);
+        let solver = Arc::new(loaded);
         *self.lock() = Some((key, solver.clone()));
-        Ok(solver)
+        solver
     }
 
     fn bytes(&self, of: impl FnOnce(&S) -> usize) -> usize {
@@ -494,12 +491,11 @@ pub fn loaded_bytes() -> (usize, usize) {
 pub fn preload(settings: &SolverSettings) {
     let settings = settings.clone();
     std::thread::spawn(move || {
-        // A search reports what goes wrong.
         if settings.fast {
-            let _ = fast_solver(&settings);
+            fast_solver(&settings);
         }
         if settings.optimal {
-            let _ = optimal_solver(&settings);
+            optimal_solver(&settings);
         }
         repaint();
     });
@@ -528,39 +524,62 @@ fn table_name(name: &str) -> &str {
     }
 }
 
-fn on_table(e: TableEvent<'_>) {
-    let text = if e.building {
-        format!("Building {} (first time only)", table_name(e.name))
-    } else {
-        "Loading tables".to_owned()
+/// Why tables that had to be built couldn't be saved, by their folder and name.
+static NOT_SAVED: Mutex<BTreeMap<(PathBuf, String), String>> = Mutex::new(BTreeMap::new());
+
+/// What went wrong, if tables couldn't be saved in the folder of `settings`.
+pub fn not_saved(settings: &SolverSettings) -> Option<String> {
+    let not_saved = NOT_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = settings.folder();
+    let (_, why) = not_saved.iter().find(|((f, _), _)| *f == folder)?;
+    Some(format!(
+        "The solvers' tables could not be saved, so they will be built again next time. {why}"
+    ))
+}
+
+fn on_table(folder: &Path, e: TableEvent<'_>) {
+    let mut not_saved = NOT_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    let table = (folder.to_owned(), e.name.to_owned());
+    not_saved.remove(&table);
+    let text = match e.stage {
+        TableStage::Loading => "Loading tables".to_owned(),
+        TableStage::Waiting => "Waiting for tables that are being built".to_owned(),
+        TableStage::Building => format!("Building {} (first time only)", table_name(e.name)),
+        TableStage::NotSaved(why) => {
+            not_saved.insert(table, why.to_string());
+            repaint();
+            return;
+        }
     };
     *LOADING.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
     repaint();
 }
 
-fn build_options() -> BuildOptions<'static> {
-    BuildOptions {
+/// Calls `load` with the folder's tables and how to report on them.
+fn with_store<T>(folder: PathBuf, load: impl FnOnce(&TableStore, BuildOptions<'_>) -> T) -> T {
+    let on_table = |e: TableEvent<'_>| on_table(&folder, e);
+    let options = BuildOptions {
         on_table: Some(&on_table),
         ..BuildOptions::default()
-    }
+    };
+    load(&TableStore::new(&folder), options)
 }
 
-fn fast_solver(settings: &SolverSettings) -> Result<Arc<FastSolver>, String> {
+fn fast_solver(settings: &SolverSettings) -> Arc<FastSolver> {
     let (folder, config) = (settings.folder(), settings.fast_config());
     FAST.get((folder.clone(), config), || {
-        FastTables::load_with(&TableStore::new(folder), build_options(), config)
-            .map(FastSolver::new)
-            .map_err(|e| format!("Could not load the tables: {e}"))
+        with_store(folder, |store, options| {
+            FastSolver::new(FastTables::load_with(store, options, config))
+        })
     })
 }
 
-fn optimal_solver(settings: &SolverSettings) -> Result<Arc<OptimalSolver>, String> {
+fn optimal_solver(settings: &SolverSettings) -> Arc<OptimalSolver> {
     let (folder, config) = (settings.folder(), settings.config());
-    let key = (folder.clone(), config);
-    OPTIMAL.get(key, || {
-        OptimalTables::load_with(&TableStore::new(folder), build_options(), config)
-            .map(OptimalSolver::new)
-            .map_err(|e| format!("Could not load the tables: {e}"))
+    OPTIMAL.get((folder.clone(), config), || {
+        with_store(folder, |store, options| {
+            OptimalSolver::new(OptimalTables::load_with(store, options, config))
+        })
     })
 }
 

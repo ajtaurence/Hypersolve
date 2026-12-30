@@ -110,18 +110,18 @@ impl std::fmt::Debug for CellFilter {
 }
 
 impl CellFilter {
-    /// Fills a filter of `bytes` (a multiple of 64) for `radius` (1 to [`MAX_RADIUS`]), in
-    /// parallel. A larger one has fewer false hits.
-    pub fn build(radius: u8, bytes: usize) -> CellFilter {
+    /// Fills a filter of `bytes` (a multiple of 64) for `radius` (1 to [`MAX_RADIUS`]), on
+    /// `threads` threads. A larger one has fewer false hits.
+    pub fn build(radius: u8, bytes: usize, threads: usize) -> CellFilter {
         assert!(bytes > 0 && bytes.is_multiple_of(BLOCK * 8));
         assert!((1..=MAX_RADIUS).contains(&radius));
         let moves: Vec<Move> = Move::all().collect();
-        let layers = exact_layers(radius.into(), &moves);
+        let layers = exact_layers(radius.into(), &moves, threads);
         let mut words = vec![0u64; bytes / 8].into_boxed_slice();
         let filling = Filling::<BITS>::new(&mut words);
         for (d, layer) in layers.iter().enumerate() {
             let last = d + 1 == usize::from(radius);
-            parallel_chunks(layer.len(), |r| {
+            parallel_chunks(layer.len(), threads, |r| {
                 let mut queue = Vec::with_capacity(128);
                 for &x in &layer[r] {
                     let c = Cube::from_bytes(x.to_le_bytes()).expect("a state");
@@ -223,7 +223,7 @@ mod tests {
     fn never_misses_a_state_within_the_radius() {
         const RADIUS: u8 = 3;
         let bytes = 1 << 16;
-        let filter = CellFilter::build(RADIUS, bytes);
+        let filter = CellFilter::build(RADIUS, bytes, 4);
         let path = std::env::temp_dir().join(format!("hstab-cells-{}.hstab", std::process::id()));
         filter.save(&path).unwrap();
         assert!(CellFilter::load(&path, RADIUS, bytes * 2, true).is_err());

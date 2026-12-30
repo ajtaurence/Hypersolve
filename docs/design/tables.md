@@ -116,11 +116,16 @@ for `mmap`:
   32 kind-specific parameters (size, encoding, layer count, capped count, layers), the
   payload length and xxh3, and an xxh3 of the header itself. This is format version 2;
   version 1 had no capped count.
-- Writes go to a temporary file, then fsync, then rename.
+- Writes go to a temporary file, then fsync, then rename. One that fails removes the
+  temporary file. If a table can't be saved it is used anyway, and
+  `BuildOptions::on_table` is told.
+- Building holds a lock on `building.lock` in the folder, so tables are built one at a time:
+  each takes much memory, and another process may need the same one. The holder also removes
+  temporary files that a crash left.
 - On load:
   - a stale fingerprint, name or kind is reported as `Mismatch`;
   - corruption is reported as `CorruptHeader` or `CorruptPayload`;
-  - `TableStore::depth_table` rebuilds on any of these.
+  - `TableStore` rebuilds on any of these.
 - Files live in `$HYPERSOLVE_DATA_DIR`, else the platform data dir
   (`~/.local/share/hypersolve`). Names follow `<name>-<fingerprint>-<encoding>.hstab`.
 

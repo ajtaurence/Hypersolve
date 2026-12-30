@@ -20,9 +20,10 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use hypersolve_core::{Cube, Move};
 use xxhash_rust::xxh3::xxh3_64;
@@ -86,7 +87,14 @@ impl fmt::Display for FileError {
     }
 }
 
-impl std::error::Error for FileError {}
+impl std::error::Error for FileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            FileError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<io::Error> for FileError {
     fn from(e: io::Error) -> Self {
@@ -187,16 +195,47 @@ pub fn write(path: &Path, mut header: Header, payload: &[&[u8]]) -> io::Result<(
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    {
-        let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+    // A name no other writer on this machine has.
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{n}", std::process::id()));
+    let file = File::create_new(&tmp)?;
+    let written = (|| {
+        let mut w = BufWriter::with_capacity(1 << 20, file);
         w.write_all(&encode_header(&header))?;
         for p in payload {
             w.write_all(p)?;
         }
         w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        // It may be most of what filled the disk.
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)
+    written
+}
+
+/// Removes the temporary table files in `dir`, which interrupted writers have left.
+pub(crate) fn remove_temporary(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let temporary = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.starts_with("tmp"));
+        // The folder may hold other things too.
+        if temporary && is_table(&path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Whether a file begins like a table.
+fn is_table(path: &Path) -> bool {
+    let mut magic = [0; MAGIC.len()];
+    let read = File::open(path).and_then(|mut f| f.read_exact(&mut magic));
+    read.is_ok() && magic == MAGIC
 }
 
 /// A memory-mapped file with a validated header.

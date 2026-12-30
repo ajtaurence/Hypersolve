@@ -12,7 +12,7 @@ use rand::{Rng, SeedableRng};
 
 fn solver() -> &'static BoundsSolver {
     static S: OnceLock<BoundsSolver> = OnceLock::new();
-    S.get_or_init(|| BoundsSolver::load(&TableStore::default(), BuildOptions::default()).unwrap())
+    S.get_or_init(|| BoundsSolver::load(&TableStore::default(), BuildOptions::default()))
 }
 
 /// A progress event as (lower, witness).

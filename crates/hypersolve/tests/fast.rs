@@ -12,8 +12,10 @@ use rand::SeedableRng;
 #[test]
 #[ignore = "loads or builds ~1.6 GB of tables; run with --release -- --ignored"]
 fn solves_random_and_short_states() {
-    let solver =
-        FastSolver::new(FastTables::load(&TableStore::default(), BuildOptions::default()).unwrap());
+    let solver = FastSolver::new(FastTables::load(
+        &TableStore::default(),
+        BuildOptions::default(),
+    ));
     let options = FastOptions {
         time_limit: Some(Duration::from_millis(300)),
         ..FastOptions::default()
@@ -57,7 +59,11 @@ fn two_phases_beat_three() {
             ..FastConfig::default()
         };
         let store = TableStore::default();
-        FastSolver::new(FastTables::load_with(&store, BuildOptions::default(), config).unwrap())
+        FastSolver::new(FastTables::load_with(
+            &store,
+            BuildOptions::default(),
+            config,
+        ))
     };
     let options = FastOptions {
         time_limit: Some(Duration::from_secs(2)),
@@ -94,8 +100,10 @@ fn two_phases_beat_three() {
 #[test]
 #[ignore = "loads or builds ~1.6 GB of tables; run with --release -- --ignored"]
 fn max_length_caps_solutions_from_the_start() {
-    let solver =
-        FastSolver::new(FastTables::load(&TableStore::default(), BuildOptions::default()).unwrap());
+    let solver = FastSolver::new(FastTables::load(
+        &TableStore::default(),
+        BuildOptions::default(),
+    ));
     let mut rng = rand::rngs::StdRng::seed_from_u64(2);
     for _ in 0..5 {
         let c = Cube::random(&mut rng);

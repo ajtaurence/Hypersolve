@@ -55,7 +55,7 @@ fn main() {
     };
     let store = TableStore::default();
     let t0 = std::time::Instant::now();
-    let tables = FastTables::load_with(&store, BuildOptions::default(), config).unwrap();
+    let tables = FastTables::load_with(&store, BuildOptions::default(), config);
     eprintln!(
         "tables: {} MB from {} in {:.1?}",
         tables.bytes() >> 20,
