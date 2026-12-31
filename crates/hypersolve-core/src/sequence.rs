@@ -18,7 +18,7 @@
 //! move's cell) to 61.9, and over the 44 moves of H1 from 33 to 22.4. At depth 3 it
 //! leaves exactly one sequence per state.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use crate::{Cube, Move};
@@ -48,53 +48,26 @@ impl SequenceFilter {
     pub fn new(moves: &[Move]) -> SequenceFilter {
         let n = moves.len();
         assert!(n <= 128, "at most 128 moves");
-        // Breadth-first, in list order: the first sequence to reach a state is its
-        // canonical one.
-        let mut canonical: HashMap<Cube, Vec<u8>> = HashMap::new();
-        canonical.insert(Cube::SOLVED, Vec::new());
-        let mut frontier = vec![(Cube::SOLVED, Vec::new())];
-        for _ in 0..WINDOW {
+        // Breadth-first, in list order: the first sequence to reach a state is its canonical
+        // one, and its windows are canonical too.
+        let mut masks = vec![0u128; (n + 1) * (n + 1)];
+        let mut seen = HashSet::from([Cube::SOLVED]);
+        let mut frontier = vec![(Cube::SOLVED, n, n)];
+        for length in 1..=WINDOW {
             let mut next = Vec::new();
-            for (c, seq) in &frontier {
+            for (cube, prev, last) in frontier {
+                let mask = &mut masks[prev * (n + 1) + last];
                 for (i, &m) in moves.iter().enumerate() {
-                    let x = c.apply(m);
-                    if let std::collections::hash_map::Entry::Vacant(e) = canonical.entry(x) {
-                        let mut s: Vec<u8> = seq.clone();
-                        s.push(i as u8);
-                        e.insert(s.clone());
-                        next.push((x, s));
+                    let x = cube.apply(m);
+                    if seen.insert(x) {
+                        *mask |= 1 << i;
+                        if length < WINDOW {
+                            next.push((x, last, i));
+                        }
                     }
                 }
             }
             frontier = next;
-        }
-        let is_canonical = |seq: &[u8]| {
-            let x = seq
-                .iter()
-                .fold(Cube::SOLVED, |c, &i| c.apply(moves[usize::from(i)]));
-            canonical.get(&x).is_some_and(|s| s.as_slice() == seq)
-        };
-        let ok2: Vec<Vec<bool>> = (0..n as u8)
-            .map(|a| (0..n as u8).map(|b| is_canonical(&[a, b])).collect())
-            .collect();
-        let none = n;
-        let mut masks = vec![0u128; (n + 1) * (n + 1)];
-        let all = if n == 128 {
-            u128::MAX
-        } else {
-            (1u128 << n) - 1
-        };
-        masks[none * (n + 1) + none] = all;
-        for a in 0..n {
-            masks[none * (n + 1) + a] = (0..n).filter(|&b| ok2[a][b]).fold(0, |m, b| m | 1 << b);
-            for b in 0..n {
-                if !ok2[a][b] {
-                    continue;
-                }
-                masks[a * (n + 1) + b] = (0..n)
-                    .filter(|&c| ok2[b][c] && is_canonical(&[a as u8, b as u8, c as u8]))
-                    .fold(0, |m, c| m | 1 << c);
-            }
         }
         SequenceFilter {
             n,
@@ -170,7 +143,6 @@ impl SequenceFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     fn allowed(f: &SequenceFilter, moves: &[Move], depth: usize) -> (usize, HashSet<Cube>) {
         let mut count = 0;

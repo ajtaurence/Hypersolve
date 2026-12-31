@@ -14,8 +14,8 @@ use hypersolve::{
     BuildOptions, FastOptions, FastSolver, FastTables, OptimalOptions, OptimalSolver,
     OptimalTables, TableStore,
 };
+use hypersolve_core::Puzzle;
 use hypersolve_core::geometry::position_vector;
-use hypersolve_core::oracle::Oracle;
 use hypersolve_core::stickers::{Painting, sticker_side};
 use hypersolve_core::{Cube, Face, Goal};
 use rand::SeedableRng;
@@ -23,7 +23,7 @@ use rand::rngs::StdRng;
 
 /// What is painted of a case whose pieces of the I layer are solved: all of those, and of the
 /// others what `keep` says about a sticker's index and color.
-fn pattern(case: &Oracle, keep: impl Fn(usize, Face) -> bool) -> Painting {
+fn pattern(case: &Puzzle, keep: impl Fn(usize, Face) -> bool) -> Painting {
     let colors = case.stickers();
     std::array::from_fn(|i| {
         let below = position_vector((i / 4) as u8)[3] < 0;
@@ -32,7 +32,7 @@ fn pattern(case: &Oracle, keep: impl Fn(usize, Face) -> bool) -> Painting {
 }
 
 /// A random state that looks like `painting`.
-fn like(painting: &Painting, rng: &mut StdRng) -> Oracle {
+fn like(painting: &Painting, rng: &mut StdRng) -> Puzzle {
     let state = Goal::painted(painting).random_state(rng);
     state.expect("the pattern has states")
 }
@@ -44,7 +44,7 @@ fn main() {
     let only = args.get(3).cloned().unwrap_or_default();
     let limit = Duration::from_secs_f64(secs);
     let threads = OptimalOptions::default().threads;
-    let solved = Oracle::SOLVED;
+    let solved = Puzzle::SOLVED;
     let layer = pattern(&solved, |_, _| false);
     let oriented = pattern(&solved, |_, c| c == Face::O);
     // The position of a sticker of the last layer among its eight.
@@ -109,7 +109,7 @@ fn main() {
         (
             "first layer",
             Box::new(|rng| {
-                let case = Oracle::from_cube(&Cube::random(rng));
+                let case = Puzzle::from(Cube::random(rng));
                 (case.stickers().map(Some), layer)
             }),
         ),
@@ -130,9 +130,9 @@ fn main() {
             let (a, b) = (like(&from, &mut rng), like(&to, &mut rng));
             let start = Instant::now();
             let solver = if whole(&from) {
-                GoalSolver::new(&a.to_cube(), &Goal::painted(&to), threads)
+                GoalSolver::new(&a.cube(), &Goal::painted(&to), threads)
             } else if whole(&to) {
-                GoalSolver::new(&b.to_cube(), &Goal::painted(&from), threads)
+                GoalSolver::new(&b.cube(), &Goal::painted(&from), threads)
             } else {
                 GoalSolver::between(&Goal::painted(&from), &Goal::painted(&to), threads)
             }
@@ -156,7 +156,7 @@ fn main() {
             let optimal = || Some(optimal.clone());
             let proven =
                 solver.solve_with_progress(&exact, Some(&optimal), &mut |_| {}, &mut |_| {});
-            let rest = b.to_cube().inverse().then(&a.to_cube());
+            let rest = b.cube().inverse().then(&a.cube());
             let one = fast.solve(&rest, &options).solution.map(|s| s.len());
             for (sum, found) in sums.iter_mut().zip([best, one]) {
                 if let Some(n) = found {

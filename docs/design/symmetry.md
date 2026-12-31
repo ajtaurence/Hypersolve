@@ -76,8 +76,8 @@ same representative, so ball files stay valid. Tests compare it with
 | 8-move scrambles | 185 ns | 91 ns |
 | states near solved | 270–370 ns | — |
 
-Building the pair-code tables on first use takes about 40 ms (1.1M scalar
-conjugations).
+Building the pair-code tables on first use takes about 20 ms (they are made
+for the two pieces alone, of how one is turned relative to the other).
 
 ## Class hash
 `Cube::class_hash` is a 64-bit invariant of the class that needs no representative. It
@@ -136,6 +136,6 @@ Per frame: a position map `σ` and, per position, `α(p) = c_{σp}⁻¹ S c_p` i
 | 4 | 23,379,007 | 67,883 | 34,255 |
 
 Frame-only counts match the research project exactly; every symmetric image of every
-state at depth ≤ 4 lies at the same depth. Conjugation matches the oracle for all
+state at depth ≤ 4 lies at the same depth. Conjugation matches the slow model for all
 384 frames.
 

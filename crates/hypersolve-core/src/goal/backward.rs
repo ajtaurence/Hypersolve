@@ -1,11 +1,12 @@
 //! A goal as a backward search sees it.
 
-use super::pieces::{NONE, Pieces, and, brought, turn_to_fixed};
+use super::pieces::{NONE, Pieces, and, brought, choices, turn_to_fixed};
 use super::{ANY, Colors, FIXED, Goal};
 use crate::Cube;
-use crate::geometry::{Face, N_POSITIONS, SignedPerm};
-use crate::oracle::{Oracle, piece_byte, piece_rotation};
-use crate::stickers::{piece_colors, sticker, sticker_side};
+use crate::cube::{THEN_BYTE, then};
+use crate::geometry::{N_POSITIONS, SignedPerm};
+use crate::puzzle::{Pose, Puzzle, piece_rotation, rotated};
+use crate::stickers::{N_STICKERS, sticker, sticker_side};
 
 /// The most ways to hold the puzzle.
 const HOLDS: usize = 192;
@@ -24,11 +25,22 @@ pub type HoldSet = [u64; HOLDS / 64];
 pub struct Backward {
     /// The ways to hold the puzzle, as rotations from how it was.
     pub holds: Vec<SignedPerm>,
-    /// What is where in each of them. (Not normalized states: the reference piece may be
-    /// anywhere.) Empty if it isn't one state.
-    pub starts: Vec<Cube>,
+    /// What is where in each of them. Empty if it isn't one state.
+    pub starts: Vec<Held>,
     matches: Vec<[HoldSet; BYTES]>,
     pub(super) keys: Option<Keys>,
+}
+
+/// The bytes of a [`Cube`] that is held some way: the reference piece may be anywhere.
+#[derive(Copy, Clone, Debug)]
+pub struct Held(Pose);
+
+impl Held {
+    /// The state reached by doing `next` after this.
+    #[inline]
+    pub fn then(&self, next: &Cube) -> Held {
+        Held(then(&self.0, &next.bytes()))
+    }
 }
 
 /// One more than the largest byte of a [`Cube`]: a piece, and an orientation times 16.
@@ -52,8 +64,8 @@ impl Keys {
     /// The key of a state. All of it tells states apart; its low half is what
     /// [`Keys::wanted_before`] gives.
     #[inline]
-    pub fn of_state(&self, x: &Cube) -> u128 {
-        let parts = self.state.iter().zip(x.bytes());
+    pub fn of_state(&self, x: &Held) -> u128 {
+        let parts = self.state.iter().zip(x.0);
         parts.fold(0, |k, (part, b)| k.wrapping_add(part[usize::from(b)]))
     }
 
@@ -126,13 +138,19 @@ fn sticker_hash(sticker: usize, colors: Colors) -> u128 {
     u128::from(split_mix(x)) << 64 | u128::from(split_mix(x + (1 << 32)))
 }
 
+/// The sticker of home `h` that rotation `g` brings to axis `a` of position `p`.
+fn origin(g: SignedPerm, h: u8, p: u8, a: usize) -> usize {
+    let side = g.inverse().face(sticker_side(sticker(p, a)));
+    sticker(h, side.axis().index())
+}
+
 impl Goal {
     /// The goal as seen from any state that meets `from`. That a position looks right then
     /// means that a piece could be there that does for both, whatever the other positions
     /// hold, so sequences found this way need checking ([`Goal::towards`]).
     pub fn backward_from(&self, from: &Goal) -> Backward {
         let turns = SignedPerm::rotations();
-        let turn_bytes: Vec<_> = turns.iter().map(|&r| Oracle::rotated(r).bytes()).collect();
+        let turn_bytes: Vec<_> = turns.iter().map(|&r| rotated(r)).collect();
         // The ways to hold `from` in which position `p` looks right.
         let holds = |from: &[Pieces; N_POSITIONS], to: &[Pieces; N_POSITIONS], p: usize| {
             let fits = |&i: &usize| and(&brought(from, turn_bytes[i][p]), &to[p]) != NONE;
@@ -166,37 +184,28 @@ impl Goal {
     }
 
     /// The goal as seen from `state`.
-    pub fn backward(&self, state: &Oracle) -> Backward {
-        let turn = self.anchor_turn();
+    pub fn backward(&self, state: &Puzzle) -> Backward {
+        let turn = turn_to_fixed(self.anchor());
         let goal = self.turned(turn);
         let state = state.conjugate(turn);
-        let mut allowed = [[false; BYTES]; N_POSITIONS];
-        for p in 0..N_POSITIONS as u8 {
-            for (g, h) in goal.choices(p) {
-                allowed[p as usize][usize::from(piece_byte(g, h, p))] = true;
-            }
-        }
+        let (pieces, pose) = (state.pieces(), state.pose());
+        let allowed = goal.allowed();
         let mut holds = Vec::new();
         let mut starts = Vec::new();
         let mut matches = vec![[[0; 3]; BYTES]; N_POSITIONS];
-        for (i, (g, h)) in goal.choices(FIXED).into_iter().enumerate() {
-            let hold = g.compose(state.pieces[h as usize].inverse());
-            let mut held = state;
-            held.rotate(hold);
-            let at = Cube::from_bytes_unchecked(held.bytes());
+        for (i, (g, h)) in choices(FIXED, &allowed[usize::from(FIXED)]).enumerate() {
+            let hold = g.compose(pieces[usize::from(h)].inverse());
+            let held = then(&pose, &rotated(hold));
             for (p, matches) in matches.iter_mut().enumerate() {
                 for (b, matches) in matches.iter_mut().enumerate() {
-                    // Only position `p` of the result is looked at.
-                    let mut y = [0; N_POSITIONS];
-                    y[p] = b as u8;
-                    let result = at.then(&Cube::from_bytes_unchecked(y)).bytes()[p];
-                    if allowed[p][usize::from(result)] {
+                    let result = THEN_BYTE[b >> 4][usize::from(held[b & 15])];
+                    if allowed[p][usize::from(result & 15)] >> (result >> 4) & 1 == 1 {
                         matches[i / 64] |= 1 << (i % 64);
                     }
                 }
             }
             holds.push(hold.compose(turn));
-            starts.push(at);
+            starts.push(Held(held));
         }
         Backward {
             holds,
@@ -206,66 +215,25 @@ impl Goal {
         }
     }
 
-    /// The colors that matter on each piece, as the sets the goal gives them in, if every
-    /// piece can only go where the goal wants those.
-    fn labels(&self) -> Option<[Vec<Colors>; N_POSITIONS]> {
-        let sets = |p: usize| {
-            let mut sets: Vec<Colors> = self.colors[4 * p..4 * p + 4]
-                .iter()
-                .copied()
-                .filter(|&c| c != ANY)
-                .collect();
-            sets.sort_unstable();
-            sets
-        };
-        let mut kinds: Vec<(Vec<Colors>, usize)> = Vec::new();
-        for p in 0..N_POSITIONS {
-            let sets = sets(p);
-            match kinds.iter_mut().find(|(k, _)| *k == sets) {
-                Some((_, n)) => *n += 1,
-                None => kinds.push((sets, 1)),
+    /// What the goal wants where each sticker of a solved puzzle ends up, if that is the same
+    /// wherever it may end up in a state that looks right.
+    fn labels(&self) -> Option<[Colors; N_STICKERS]> {
+        let mut labels = [None; N_STICKERS];
+        for (p, pieces) in (0..).zip(&self.pieces()) {
+            for (g, h) in choices(p, pieces) {
+                for a in 0..4 {
+                    let wanted = self.colors[sticker(p, a)];
+                    if *labels[origin(g, h, p, a)].get_or_insert(wanted) != wanted {
+                        return None;
+                    }
+                }
             }
         }
-        // A piece has one color of an axis, so it must be clear which one a set is about.
-        let mut all: Vec<Colors> = kinds.iter().flat_map(|(k, _)| k).copied().collect();
-        all.sort_unstable();
-        all.dedup();
-        let one_axis = |c: Colors| {
-            let mut axes = Face::ALL
-                .into_iter()
-                .filter(|&f| c >> f as u8 & 1 == 1)
-                .map(Face::axis);
-            axes.next().is_some_and(|a| axes.all(|b| a == b))
-        };
-        if !all.iter().all(|&c| one_axis(c))
-            || all
-                .iter()
-                .enumerate()
-                .any(|(i, a)| all[..i].iter().any(|b| a & b != 0))
-        {
-            return None;
-        }
-        let colors = |h: u8| {
-            piece_colors(SignedPerm::IDENTITY, h)
-                .iter()
-                .fold(0, |c, &f| c | 1 << f as u8)
-        };
-        let mut labels: [Option<Vec<Colors>>; N_POSITIONS] = Default::default();
-        while !kinds.is_empty() {
-            // As many pieces that could go to these positions as there are: they must.
-            let (i, fit) = kinds.iter().enumerate().find_map(|(i, (sets, n))| {
-                let fit: Vec<u8> = (0..N_POSITIONS as u8)
-                    .filter(|&h| labels[h as usize].is_none())
-                    .filter(|&h| sets.iter().all(|c| c & colors(h) != 0))
-                    .collect();
-                (fit.len() == *n).then_some((i, fit))
-            })?;
-            let (sets, _) = kinds.swap_remove(i);
-            for h in fit {
-                labels[h as usize] = Some(sets.clone());
-            }
-        }
-        Some(labels.map(|l| l.expect("every piece goes somewhere")))
+        // None at all if no state looks right.
+        labels
+            .iter()
+            .all(Option::is_some)
+            .then(|| labels.map(Option::unwrap))
     }
 
     pub(super) fn keys(&self) -> Option<Keys> {
@@ -276,26 +244,15 @@ impl Goal {
         };
         for p in 0..N_POSITIONS as u8 {
             for b in 0..BYTES as u8 {
-                let h = b & 15;
-                let g = piece_rotation(b, p);
-                let mut state = 0u128;
-                for (a, f) in piece_colors(g, p).into_iter().enumerate() {
-                    let label = labels[h as usize].iter().find(|&&c| c >> f as u8 & 1 == 1);
-                    state = state
-                        .wrapping_add(sticker_hash(sticker(p, a), label.copied().unwrap_or(ANY)));
-                }
-                keys.state[p as usize][usize::from(b)] = state;
-                // The sequence moves what is at position `h` to `p`, turning it by `g`.
-                let mut wanted = 0u64;
+                // The piece from `h` is at `p`, or a sequence moves what is at `h` there.
+                let (g, h) = (piece_rotation(b, p), b & 15);
                 for a in 0..4 {
-                    let side = g.inverse().apply(sticker_side(sticker(p, a)).vector());
-                    let side = Face::from_vector(side).expect("a cell");
-                    wanted = wanted.wrapping_add(sticker_hash(
-                        sticker(h, side.axis().index()),
-                        self.colors[sticker(p, a)],
-                    ) as u64);
+                    let (from, to) = (origin(g, h, p, a), sticker(p, a));
+                    let state = &mut keys.state[usize::from(p)][usize::from(b)];
+                    *state = state.wrapping_add(sticker_hash(to, labels[from]));
+                    let wanted = &mut keys.wanted[usize::from(p)][usize::from(b)];
+                    *wanted = wanted.wrapping_add(sticker_hash(from, self.colors[to]) as u64);
                 }
-                keys.wanted[p as usize][usize::from(b)] = wanted;
             }
         }
         Some(keys)

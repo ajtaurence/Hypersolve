@@ -1,6 +1,6 @@
 //! The session: the puzzle as the user holds it, and how it got there.
 //!
-//! The puzzle is kept physically, as an [`Oracle`]: any twist of any cell or layer,
+//! The puzzle is kept physically, as a [`Puzzle`]: any twist of any cell or layer,
 //! and whole-puzzle rotations, change it directly.
 //!
 //! The timeline edits like text: the caret ([`Session::cursor`]) sits after the
@@ -9,20 +9,20 @@
 //! Every change goes through these methods, so the history and the state never
 //! disagree.
 
-use hypersolve_core::oracle::Oracle;
+use hypersolve_core::Puzzle;
 use hypersolve_core::{Notation, Twist};
 
 /// The puzzle and its history, with undo and redo.
 #[derive(Clone, Debug)]
 pub struct Session {
     /// The state the history starts from, and what the timeline calls it.
-    start: Oracle,
+    start: Puzzle,
     start_label: String,
     /// Every twist applied since the start; `history[..cursor]` are in effect, the
     /// rest can be redone.
     history: Vec<Twist>,
     cursor: usize,
-    current: Oracle,
+    current: Puzzle,
     /// Twists applied to `current` since the view last took them, to animate.
     animation: Vec<Twist>,
     /// Of the timeline, with its caret.
@@ -89,13 +89,13 @@ impl<T> Edits<T> {
 
 impl Default for Session {
     fn default() -> Self {
-        Session::starting_at(Oracle::SOLVED, "Solved")
+        Session::starting_at(Puzzle::SOLVED, "Solved")
     }
 }
 
 impl Session {
     /// An empty history starting at `start`.
-    pub fn starting_at(start: Oracle, label: impl Into<String>) -> Session {
+    pub fn starting_at(start: Puzzle, label: impl Into<String>) -> Session {
         Session {
             start,
             start_label: label.into(),
@@ -121,7 +121,7 @@ impl Session {
     }
 
     /// Changes the start (keeping the history), jumping to the new state.
-    pub fn set_start(&mut self, start: Oracle, label: &str) {
+    pub fn set_start(&mut self, start: Puzzle, label: &str) {
         if label != self.start_label {
             self.start_label = label.to_owned();
         }
@@ -142,7 +142,7 @@ impl Session {
     }
 
     /// The puzzle as held now.
-    pub fn oracle(&self) -> &Oracle {
+    pub fn puzzle(&self) -> &Puzzle {
         &self.current
     }
 
@@ -197,7 +197,7 @@ impl Session {
         for t in old
             .iter()
             .rev()
-            .map(Twist::inverse)
+            .map(|t| t.inverse())
             .chain(new.iter().copied())
         {
             self.current.twist(t);
@@ -349,19 +349,11 @@ pub fn format_twists(twists: &[Twist]) -> String {
 mod tests {
     use super::*;
     use hypersolve_core::Face;
-    use hypersolve_core::twist::{Layer, cell_twists};
 
     /// Every physical twist: 8 cells × 23 rotations × 2 layer choices.
     fn all_twists() -> Vec<Twist> {
-        let mut v = Vec::new();
-        for f in Face::ALL {
-            for &(rot, _) in cell_twists(f) {
-                for layer in [Layer::This, Layer::Both] {
-                    v.push(Twist::new(f, rot, layer).unwrap());
-                }
-            }
-        }
-        v
+        let cells = Face::ALL.into_iter().flat_map(Twist::all);
+        cells.flat_map(|t| [t, t.whole()]).collect()
     }
 
     fn scrambled(n: usize) -> Session {
@@ -376,23 +368,23 @@ mod tests {
     #[test]
     fn stepping_retraces_the_states() {
         let mut s = scrambled(30);
-        let end = *s.oracle();
+        let end = *s.puzzle();
         let mut states = vec![end];
         while s.can_step_back() {
             s.step_back();
-            states.push(*s.oracle());
+            states.push(*s.puzzle());
         }
-        assert_eq!(*s.oracle(), Oracle::SOLVED);
+        assert_eq!(*s.puzzle(), Puzzle::SOLVED);
         while s.can_step_forward() {
             s.step_forward();
             states.pop();
-            assert_eq!(s.oracle(), states.last().unwrap());
+            assert_eq!(s.puzzle(), states.last().unwrap());
         }
-        assert_eq!(*s.oracle(), end);
+        assert_eq!(*s.puzzle(), end);
     }
 
     /// The state after the caret's twists, from scratch.
-    fn expected(s: &Session) -> Oracle {
+    fn expected(s: &Session) -> Puzzle {
         let mut o = s.start;
         for &t in s.twists() {
             o.twist(t);
@@ -411,26 +403,26 @@ mod tests {
         assert_eq!(s.timeline().len(), 7);
         assert_eq!((s.cursor(), s.timeline()[2]), (3, all[5]));
         assert_eq!(&s.timeline()[3..], &before[2..]);
-        assert_eq!(*s.oracle(), expected(&s));
+        assert_eq!(*s.puzzle(), expected(&s));
         // Backspace removes it again; Delete removes the next one.
         assert!(s.delete_before());
         assert_eq!((s.timeline(), s.cursor()), (before.as_slice(), 2));
-        assert_eq!(*s.oracle(), expected(&s));
+        assert_eq!(*s.puzzle(), expected(&s));
         assert!(s.delete_after());
         assert_eq!(s.timeline().len(), 5);
-        assert_eq!(*s.oracle(), expected(&s));
+        assert_eq!(*s.puzzle(), expected(&s));
         // A range around the caret: the caret goes to where it began.
         s.jump(4);
         s.delete_range(1..3);
         assert_eq!((s.timeline().len(), s.cursor()), (3, 2));
-        assert_eq!(*s.oracle(), expected(&s));
+        assert_eq!(*s.puzzle(), expected(&s));
         s.delete_range(0..1);
         assert_eq!(s.cursor(), 1);
         // Undo walks every edit back, carets included; redo replays them.
         let mut undone = 0;
         while s.can_undo() {
             s.undo();
-            assert_eq!(*s.oracle(), expected(&s));
+            assert_eq!(*s.puzzle(), expected(&s));
             undone += 1;
         }
         assert_eq!(s.timeline(), Session::default().timeline());
@@ -456,16 +448,16 @@ mod tests {
     #[test]
     fn jumps_move_along_the_timeline() {
         let mut s = scrambled(12);
-        let end = *s.oracle();
+        let end = *s.puzzle();
         s.jump(5);
         assert_eq!((s.cursor(), s.timeline().len()), (5, 12));
         let mut five = Session::default();
         five.push_all(s.timeline()[..5].to_vec());
-        assert_eq!(s.oracle(), five.oracle());
+        assert_eq!(s.puzzle(), five.puzzle());
         s.jump(0);
-        assert_eq!(*s.oracle(), Oracle::SOLVED);
+        assert_eq!(*s.puzzle(), Puzzle::SOLVED);
         s.jump(99);
-        assert_eq!((s.cursor(), *s.oracle()), (12, end));
+        assert_eq!((s.cursor(), *s.puzzle()), (12, end));
     }
 
     #[test]
@@ -476,7 +468,7 @@ mod tests {
         assert!(s.take_animation().is_empty());
         let mut three = Session::default();
         three.push_all(s.timeline()[..3].to_vec());
-        assert_eq!(s.oracle(), three.oracle());
+        assert_eq!(s.puzzle(), three.puzzle());
     }
 
     #[test]
@@ -484,19 +476,19 @@ mod tests {
         let a = scrambled(8);
         let mut s = Session::default();
         s.edit_to(a.timeline());
-        assert_eq!(s.oracle(), a.oracle());
+        assert_eq!(s.puzzle(), a.puzzle());
         // Scrubbing survives an unchanged timeline.
         s.jump(3);
         s.edit_to(a.timeline());
         assert_eq!(s.cursor(), 3);
         // A new start keeps the history and cursor.
-        let start = *scrambled(5).oracle();
+        let start = *scrambled(5).puzzle();
         s.set_start(start, "Start");
         let mut expected = start;
         for &t in &a.timeline()[..3] {
             expected.twist(t);
         }
-        assert_eq!((*s.oracle(), s.start_label()), (expected, "Start"));
+        assert_eq!((*s.puzzle(), s.start_label()), (expected, "Start"));
         assert!(s.take_animation().is_empty());
         s.set_history(a.timeline(), 99);
         assert_eq!(s.cursor(), 8);

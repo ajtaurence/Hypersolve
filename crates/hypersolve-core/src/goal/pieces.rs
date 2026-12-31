@@ -5,13 +5,13 @@ use std::sync::LazyLock;
 
 use rand::seq::SliceRandom;
 
-use super::FIXED;
+use super::{BYTES, FIXED};
 use crate::A4;
 use crate::a4::MUL;
-use crate::cube::THEN_BYTE;
-use crate::geometry::{N_POSITIONS, SignedPerm, position_index, position_vector};
+use crate::cube::{inverse, then};
+use crate::geometry::{N_POSITIONS, SignedPerm, position_frame};
 use crate::moves::rotation_twists;
-use crate::oracle::Oracle;
+use crate::puzzle::{Pose, Puzzle, piece_rotation, rotated};
 
 /// What may be where in the states that meet a goal, and those that meet another.
 #[derive(Clone, Debug)]
@@ -25,22 +25,18 @@ impl Towards {
     /// puzzle, then the rotation returned, bring to one that meets the second as it is held. Of the
     /// rotations that do, it is one that takes the fewest twists. `None` if there is no such
     /// state.
-    pub fn start(&self, moved: &Oracle) -> Option<(Oracle, SignedPerm)> {
+    pub fn start(&self, moved: &Puzzle) -> Option<(Puzzle, SignedPerm)> {
         /// Every rotation, those of the fewest twists first, and what it does to each
         /// position.
-        static ROTATIONS: LazyLock<Vec<(SignedPerm, [u8; N_POSITIONS])>> = LazyLock::new(|| {
+        static ROTATIONS: LazyLock<Vec<(SignedPerm, Pose)>> = LazyLock::new(|| {
             let mut all = SignedPerm::rotations().to_vec();
             all.sort_by_key(|&r| rotation_twists(r).len());
-            all.iter()
-                .map(|&r| (r, Oracle::rotated(r).bytes()))
-                .collect()
+            all.iter().map(|&r| (r, rotated(r))).collect()
         });
-        let moved_bytes = moved.bytes();
-        ROTATIONS.iter().find_map(|&(r, turn)| {
+        let moved = moved.pose();
+        ROTATIONS.iter().find_map(|(r, turn)| {
             // Which piece of the start is brought to each position, and how it is turned.
-            let whole = turn.map(|b| {
-                THEN_BYTE[usize::from(b >> 4)][usize::from(moved_bytes[usize::from(b & 15)])]
-            });
+            let whole = then(&moved, turn);
             let mut both = [NONE; N_POSITIONS];
             for (p, both) in both.iter_mut().enumerate() {
                 *both = and(&brought(&self.from, whole[p]), &self.to[p]);
@@ -48,14 +44,8 @@ impl Towards {
                     return None;
                 }
             }
-            let end = some_state(&both)?;
-            let mut start = end;
-            for (h, g) in start.pieces.iter_mut().enumerate() {
-                let at = whole[usize::from(end.position_of(h as u8))] & 15;
-                let way = r.compose(moved.pieces[usize::from(at)]);
-                *g = way.inverse().compose(*g);
-            }
-            Some((start, r))
+            let end = some_pose(&both, &Order::default())?;
+            Some((Puzzle::from_pose(&then(&end, &inverse(&whole))), *r))
         })
     }
 }
@@ -68,30 +58,30 @@ pub struct Fillings {
 
 impl Fillings {
     /// One of them, if there is any. Each can come up, but not all as often.
-    pub fn random<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> Option<Oracle> {
+    pub fn random<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> Option<Puzzle> {
         let mut order = Order::default();
         order.homes.shuffle(rng);
         for c in &mut order.classes {
             *c = rng.random_range(0..3);
         }
-        let mut bytes = some_bytes(&self.pieces, &order)?;
+        let mut bytes = some_pose(&self.pieces, &order)?;
         // Any other orientation with the same image in C3 does as well.
         for (p, b) in bytes.iter_mut().enumerate() {
-            let class = CLASSES.iter().find(|&c| c >> (*b >> 4) & 1 == 1);
-            let mut set = self.pieces[p][usize::from(*b & 15)] & class.expect("one of three");
+            let class = CLASSES[usize::from(A4::new(*b >> 4).expect("an orientation").c3())];
+            let mut set = self.pieces[p][usize::from(*b & 15)] & class;
             for _ in 0..rng.random_range(0..set.count_ones()) {
                 set &= set - 1;
             }
             *b = *b & 15 | (set.trailing_zeros() as u8) << 4;
         }
-        Some(Oracle::from_bytes(&bytes))
+        Some(Puzzle::from_pose(&bytes))
     }
 
     /// All of them, or `None` if there are more than `most`.
-    pub fn all(&self, most: usize) -> Option<Vec<Oracle>> {
+    pub fn all(&self, most: usize) -> Option<Vec<Puzzle>> {
         let mut all = Vec::new();
         let done = visit(&self.pieces, &Order::default(), &mut |bytes| {
-            all.push(Oracle::from_bytes(bytes));
+            all.push(Puzzle::from_pose(bytes));
             match all.len() > most {
                 true => ControlFlow::Break(()),
                 false => ControlFlow::Continue(()),
@@ -105,6 +95,21 @@ impl Fillings {
 pub(crate) type Pieces = [u16; N_POSITIONS];
 
 pub(crate) const NONE: Pieces = [0; N_POSITIONS];
+
+/// Any piece in any orientation.
+pub(super) const EVERY: Pieces = [0xfff; N_POSITIONS];
+
+/// Each of `pieces` at position `p`, as its rotation and home.
+pub(crate) fn choices(p: u8, pieces: &Pieces) -> impl Iterator<Item = (SignedPerm, u8)> + use<> {
+    let pieces = *pieces;
+    (0..BYTES as u8)
+        .filter(move |b| pieces[usize::from(b & 15)] >> (b >> 4) & 1 == 1)
+        .map(move |b| (piece_rotation(b, p), b & 15))
+}
+
+pub(super) fn or(a: &Pieces, b: &Pieces) -> Pieces {
+    std::array::from_fn(|h| a[h] | b[h])
+}
 
 pub(super) fn and(a: &Pieces, b: &Pieces) -> Pieces {
     std::array::from_fn(|h| a[h] & b[h])
@@ -216,7 +221,7 @@ pub(crate) fn in_some_state(pieces: &[Pieces; N_POSITIONS]) -> [Pieces; N_POSITI
     kept
 }
 
-/// What to try first in [`some_bytes`].
+/// What to try first in [`some_pose`].
 struct Order {
     homes: [u8; N_POSITIONS],
     /// Of [`CLASSES`], at each position.
@@ -233,12 +238,12 @@ impl Default for Order {
 }
 
 /// A state with one of `pieces` at each position, if there is one.
-pub(super) fn some_state(pieces: &[Pieces; N_POSITIONS]) -> Option<Oracle> {
-    some_bytes(pieces, &Order::default()).map(|b| Oracle::from_bytes(&b))
+pub(super) fn some_state(pieces: &[Pieces; N_POSITIONS]) -> Option<Puzzle> {
+    some_pose(pieces, &Order::default()).map(|pose| Puzzle::from_pose(&pose))
 }
 
 /// A byte of `pieces` for each position that make a state, if there are any.
-fn some_bytes(pieces: &[Pieces; N_POSITIONS], order: &Order) -> Option<[u8; N_POSITIONS]> {
+fn some_pose(pieces: &[Pieces; N_POSITIONS], order: &Order) -> Option<Pose> {
     let mut found = None;
     let _ = visit(pieces, order, &mut |bytes| {
         found = Some(*bytes);
@@ -330,8 +335,5 @@ fn visit(
 
 /// A rotation that brings position `p` to the fixed one.
 pub(super) fn turn_to_fixed(p: u8) -> SignedPerm {
-    let mut rotations = SignedPerm::rotations().iter();
-    *rotations
-        .find(|r| position_index(r.apply(position_vector(p))) == FIXED)
-        .expect("rotations reach every position")
+    position_frame(FIXED).compose(position_frame(p).inverse())
 }

@@ -206,10 +206,7 @@ impl Fill<'_> {
             Start::Open(..) => self.starts.as_ref()?.random(rng)?,
         };
         let end = self.ends.random(rng)?;
-        Some((
-            end.to_cube().inverse().then(&from.to_cube()),
-            from.pieces[15],
-        ))
+        Some((end.cube().inverse().then(&from.cube()), from.frame()))
     }
 
     /// What to search next for a state: at first what is quickest to give something shorter,

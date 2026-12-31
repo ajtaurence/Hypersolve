@@ -10,7 +10,7 @@ use crate::panels::facts::Details;
 use crate::panels::paint::PaintPanel;
 use crate::panels::paths::PathList;
 use crate::panels::{results, settings, timeline::Timeline, undo_redo_keys};
-use crate::problem::{Base, End, Problem, Query, after};
+use crate::problem::{Base, End, Problem, Query};
 use crate::render::geometry::{Camera, Look, Projection, Style};
 use crate::render::widget::{Controls, PuzzleView, View};
 use crate::search::{self, Limits, Search, SolverSettings};
@@ -189,7 +189,7 @@ impl App {
             return;
         };
         self.look = from.open_start().map(Look::painted);
-        let mut session = Session::starting_at(after(start, &from.twists), "From");
+        let mut session = Session::starting_at(start.after(&from.twists), "From");
         let route = self.loaded.as_ref().map(|m| self.problem.route(m));
         if let Some(Ok((start, path))) = route {
             self.look = self.problem.filled_in(&start);
@@ -613,8 +613,8 @@ impl App {
         &mut self.problem
     }
 
-    pub fn shown_state(&self) -> hypersolve_core::oracle::Oracle {
-        *self.session().oracle()
+    pub fn shown_state(&self) -> hypersolve_core::Puzzle {
+        *self.session().puzzle()
     }
 
     pub fn searching(&self) -> bool {
@@ -631,10 +631,10 @@ impl App {
     /// The stickers of the shown puzzle, with those that are pale left out.
     pub fn shown_colors(&self) -> hypersolve_core::stickers::Painting {
         let look = self.look();
-        let colors = self.session().oracle();
+        let colors = self.session().puzzle();
         let pale = |i| look.as_ref().is_some_and(|l| l.pale[i]);
         let mut out = [None; 64];
-        for (i, color) in hypersolve_core::oracle::Oracle::SOLVED
+        for (i, color) in hypersolve_core::Puzzle::SOLVED
             .stickers()
             .into_iter()
             .enumerate()

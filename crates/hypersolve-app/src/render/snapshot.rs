@@ -5,16 +5,14 @@
 use std::fmt::Write;
 
 use eframe::egui::{Pos2, Rect, vec2};
-use hypersolve_core::Layer;
-use hypersolve_core::oracle::Oracle;
-use hypersolve_core::twist::cell_twists;
+use hypersolve_core::Puzzle;
 use hypersolve_core::{Face, Twist};
 
 use super::geometry::{Camera, Motion, Projection, Projector, Style, project};
 
 /// The view as an SVG document.
 pub fn svg(
-    oracle: &Oracle,
+    puzzle: &Puzzle,
     motion: Option<Motion>,
     camera: &Camera,
     proj: &Projection,
@@ -26,7 +24,7 @@ pub fn svg(
          <rect width=\"100%\" height=\"100%\" fill=\"#1b1b1b\"/>"
     );
     let projector = Projector::new(camera, proj, rect);
-    for q in project(oracle, motion, &projector, &Style::default(), None) {
+    for q in project(puzzle, motion, &projector, &Style::default(), None) {
         let points: Vec<String> = q
             .points
             .iter()
@@ -50,7 +48,7 @@ fn svg_with_gizmo(cell: Face, hovered: usize, size: f32) -> String {
     let (camera, proj) = (Camera::default(), Projection::default());
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(size, size));
     let projector = Projector::new(&camera, &proj, rect);
-    let mut out = svg(&Oracle::SOLVED, None, &camera, &proj, size);
+    let mut out = svg(&Puzzle::SOLVED, None, &camera, &proj, size);
     out.truncate(out.len() - "</svg>".len());
     for (i, e) in super::gizmo::elements(cell, &projector, proj.cell_scale, 0.85)
         .iter()
@@ -79,10 +77,10 @@ fn snapshot() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/render-snapshots");
     std::fs::create_dir_all(&dir).unwrap();
     let camera = Camera::default();
-    let r = Twist::new(Face::R, cell_twists(Face::R)[0].0, Layer::This).unwrap();
-    let mut twisted = Oracle::SOLVED;
+    let r = Twist::all(Face::R).next().unwrap();
+    let mut twisted = Puzzle::SOLVED;
     twisted.twist(r);
-    let mut scrambled = Oracle::SOLVED;
+    let mut scrambled = Puzzle::SOLVED;
     for (i, f) in [
         Face::R,
         Face::U,
@@ -95,13 +93,13 @@ fn snapshot() {
     .into_iter()
     .enumerate()
     {
-        scrambled.twist(Twist::new(f, cell_twists(f)[i * 3 % 23].0, Layer::This).unwrap());
+        scrambled.twist(Twist::all(f).nth(i * 3 % 23).unwrap());
     }
     let views = [
-        ("solved", Oracle::SOLVED, None),
+        ("solved", Puzzle::SOLVED, None),
         (
             "r-half-done",
-            Oracle::SOLVED,
+            Puzzle::SOLVED,
             Some(Motion::of_twist(r, 0.5)),
         ),
         ("r-done", twisted, None),

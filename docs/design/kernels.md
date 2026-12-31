@@ -25,9 +25,6 @@ version inside a `#[target_feature]` function so kernel calls inline.
 `HYPERSOLVE_KERNEL=scalar|ssse3|avx512` caps the tier; CI runs the tests under
 every tier.
 
-Generator states, inverses and orders are generated constants (`src/generated.rs`),
-checked against the oracle derivation by a test (`UPDATE_GENERATED=1` regenerates).
-
 ## Results (Zen 4, single thread)
 | Operation | Scalar | SSSE3 | AVX-512 |
 |---|---|---|---|

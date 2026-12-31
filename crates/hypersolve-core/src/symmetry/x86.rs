@@ -12,7 +12,7 @@ use std::arch::x86_64::*;
 use std::sync::LazyLock;
 
 use super::{
-    HASH_TABLES, KEY_TABLES, MIX, N_SYMMETRIES, Poses, RENORMALIZE, SYMMETRIES, finish_hash,
+    HASH_TABLES, KEY_TABLES, MIX, N_SYMMETRIES, Pose, Poses, RENORMALIZE, SYMMETRIES, finish_hash,
 };
 use crate::cube::Cube;
 use crate::kernels::x86::then_x;
@@ -28,7 +28,7 @@ pub(super) struct Tables {
     s3mul: [u8; 64],
     /// The renormalizing action for the reference piece at `q` with orientation `o`,
     /// by `12 q + o`.
-    renorm: Box<[Cube]>,
+    renorm: Box<[Pose]>,
 }
 
 static TABLES: LazyLock<Option<Tables>> = LazyLock::new(|| {
@@ -121,10 +121,7 @@ pub(super) fn conjugate(t: &Tables, x: &Cube, f: u16) -> Cube {
     let mut c = Cube::SOLVED;
     // SAFETY: as above; the result is a valid state.
     unsafe {
-        _mm_storeu_si128(
-            (&mut c as *mut Cube).cast(),
-            then_x(out, load(&action.bytes())),
-        );
+        _mm_storeu_si128((&mut c as *mut Cube).cast(), then_x(out, load(action)));
     }
     c
 }

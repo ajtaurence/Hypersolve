@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Stroke, vec2};
 use hypersolve::scramble::Seed;
+use hypersolve_core::geometry::Axis;
 use hypersolve_core::{Notation, Twist};
 
 use crate::panels::text::TextEditor;
@@ -189,8 +190,8 @@ fn edit_menu(ui: &mut egui::Ui, end: End, e: &mut Endpoint, reachable: bool) -> 
     }
     ui.add_enabled_ui(any, |ui| {
         ui.menu_button("Mirror", |ui| {
-            for (axis, name) in MIRRORS.iter().enumerate() {
-                if ui.button(*name).clicked() {
+            for (axis, name) in Axis::ALL.into_iter().zip(MIRRORS) {
+                if ui.button(name).clicked() {
                     e.twists = tools::mirror(&e.twists, axis);
                 }
             }

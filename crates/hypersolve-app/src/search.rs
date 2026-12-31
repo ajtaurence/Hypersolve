@@ -736,7 +736,7 @@ fn optimal_solver_until(
 mod tests {
     use super::*;
     use crate::problem::tests::end;
-    use crate::problem::{Base, Endpoint, Problem, after};
+    use crate::problem::{Base, Endpoint, Problem};
     use hypersolve_core::notation::parse_sequence;
 
     fn finish(p: &Problem, settings: &SolverSettings, limits: &Limits) -> Status {
@@ -773,7 +773,7 @@ mod tests {
         assert!(s.paths.is_sorted_by_key(Vec::len));
         for m in &s.paths {
             let path = p.path(m).unwrap();
-            assert_eq!(after(p.from.state().unwrap(), &path), p.to.state().unwrap());
+            assert_eq!(p.from.state().unwrap().after(&path), p.to.state().unwrap());
         }
 
         // Nothing within one less than the distance.
@@ -837,7 +837,7 @@ mod tests {
         // To a goal: both searches agree, and each does alone.
         let mut p = p;
         p.to.base = Base::Painted;
-        p.to.painting = hypersolve_core::oracle::Oracle::SOLVED.stickers().map(Some);
+        p.to.painting = hypersolve_core::Puzzle::SOLVED.stickers().map(Some);
         p.to.painting[16..].fill(None);
         let mut distance = None;
         for (fast, optimal) in [(true, true), (false, true), (true, false)] {
@@ -857,7 +857,7 @@ mod tests {
             assert!(s.upper() >= Some(d) && (!optimal || s.upper() == Some(d)));
             assert!(optimal || s.exhausted, "{s:?}");
             let path = p.path(&s.paths[0]).unwrap();
-            let end = after(p.from.state().unwrap(), &path).stickers().map(Some);
+            let end = p.from.state().unwrap().after(&path).stickers().map(Some);
             assert_eq!(end[..16], p.to.painting[..16]);
         }
         // From a painting to itself: nothing to do, then ways that keep it.
@@ -872,16 +872,13 @@ mod tests {
         );
         for m in &s.paths {
             let (start, path) = kept.route(m).unwrap();
-            for state in [start, after(start, &path)] {
+            for state in [start, start.after(&path)] {
                 assert_eq!(state.stickers().map(Some)[..16], p.to.painting[..16]);
             }
         }
 
         // Between two paintings, the four pieces moved to other places.
-        let moved = after(
-            hypersolve_core::oracle::Oracle::SOLVED,
-            &parse_sequence("RU LF2 OB").unwrap(),
-        );
+        let moved = hypersolve_core::Puzzle::SOLVED.after(&parse_sequence("RU LF2 OB").unwrap());
         p.from = p.to.clone();
         p.from.painting = moved.stickers().map(Some);
         p.from.painting[..24].fill(None);
@@ -889,7 +886,7 @@ mod tests {
         assert!(s.is_exact() && s.upper().unwrap() <= 3, "{s:?}");
         for m in &s.paths {
             let (start, path) = p.route(m).unwrap();
-            let end = after(start, &path).stickers().map(Some);
+            let end = start.after(&path).stickers().map(Some);
             assert_eq!(start.stickers().map(Some)[24..], p.from.painting[24..]);
             assert_eq!(end[..16], p.to.painting[..16]);
         }

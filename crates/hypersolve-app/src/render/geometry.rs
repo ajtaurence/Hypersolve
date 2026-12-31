@@ -1,7 +1,7 @@
 //! The puzzle as polygons: 64 stickers in 4-space, projected to the screen.
 //!
 //! Every sticker is built where it sits on the solved puzzle, then moved by its
-//! piece's rotation from the [`Oracle`], so colors never need looking up: a
+//! piece's rotation from the [`Puzzle`], so colors never need looking up: a
 //! sticker keeps its home cell's color wherever it goes. An animated twist rotates
 //! the moving pieces a fraction of the way first.
 //!
@@ -15,10 +15,9 @@
 //! 4. the faces of each sticker facing the camera are sorted far to near.
 
 use eframe::egui::{Color32, Pos2, Rect, Vec2, pos2};
+use hypersolve_core::Puzzle;
 use hypersolve_core::geometry::position_vector;
-use hypersolve_core::oracle::Oracle;
 use hypersolve_core::stickers::{N_STICKERS, Painting, place, sticker_side};
-use hypersolve_core::twist::Direction;
 use hypersolve_core::{Face, SignedPerm, Twist};
 use serde::{Deserialize, Serialize};
 
@@ -338,14 +337,11 @@ pub struct Motion {
 impl Motion {
     /// `twist`, `progress` of the way through (0..1).
     pub fn of_twist(twist: Twist, progress: f32) -> Motion {
-        let Direction { dir, double } = twist.direction();
+        let (handle, times) = twist.handle();
+        let dir = handle.dir();
         let fixed = twist.face().axis().index();
         let axes = other_axes(fixed);
-        let turns = match dir.iter().filter(|&&x| x != 0).count() {
-            1 if !double => 1.0 / 4.0,
-            1 | 2 => 1.0 / 2.0,
-            _ => 1.0 / 3.0,
-        };
+        let turns = f32::from(times) / f32::from(handle.order());
         // Clockwise as seen in the cell, whose axes are only right-handed in this order on
         // every other cell.
         let order = if fixed == 1 || fixed == 3 { 1.0 } else { -1.0 };
@@ -590,10 +586,10 @@ pub fn pale(c: Color32) -> Color32 {
 /// The color of an unpainted sticker.
 pub const BLANK: Color32 = Color32::from_gray(70);
 
-/// Every visible sticker face of `oracle` (with `motion` applied), in the order to
+/// Every visible sticker face of `puzzle` (with `motion` applied), in the order to
 /// paint them. A solved puzzle has the colors of `look`, if there is one.
 pub fn project(
-    oracle: &Oracle,
+    puzzle: &Puzzle,
     motion: Option<Motion>,
     projector: &Projector,
     style: &Style,
@@ -612,12 +608,14 @@ pub fn project(
     let eye = projector.eye;
     let light = style.light();
 
+    let pieces = puzzle.pieces();
     let mut solids: Vec<Solid> = Vec::with_capacity(64);
     for i in 0..N_STICKERS {
-        let piece = (i / 4) as u8;
-        let motion = motion.filter(|m| m.twist.affects(oracle.position_of(piece)));
+        let piece = pieces[i / 4];
+        let at = piece.position((i / 4) as u8);
+        let motion = motion.filter(|m| m.twist.affects(at));
         let turn = |v: V4| {
-            let v = apply(oracle.pieces[i / 4], v);
+            let v = apply(piece, v);
             motion.map_or(v, |m| m.apply(v))
         };
         // Those on O, or mostly turned towards it, are hidden.
@@ -772,9 +770,9 @@ pub fn pick(quads: &[Quad], p: Pos2) -> Option<usize> {
     quads.find(|q| contains(&q.points, p)).map(|q| q.sticker)
 }
 
-/// The cell sticker `i` of the solved puzzle is on in `oracle`.
-pub fn sticker_cell(oracle: &Oracle, i: usize) -> Face {
-    sticker_side(place(oracle, i))
+/// The cell sticker `i` of the solved puzzle is on in `puzzle`.
+pub fn sticker_cell(puzzle: &Puzzle, i: usize) -> Face {
+    sticker_side(place(puzzle, i))
 }
 
 fn shaded(c: Color32, k: f32) -> Color32 {
@@ -785,22 +783,25 @@ fn shaded(c: Color32, k: f32) -> Color32 {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use hypersolve_core::Layer;
-    use hypersolve_core::twist::cell_twists;
 
     #[test]
     fn motions_end_at_the_twist() {
         for f in Face::ALL {
-            for &(rot, _) in cell_twists(f) {
-                let twist = Twist::new(f, rot, Layer::This).unwrap();
+            for twist in Twist::all(f) {
                 let at = |progress| Motion::of_twist(twist, progress);
                 for i in 0..4 {
                     let e: V4 = std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 });
                     let close = |a: V4, b: V4| (0..4).all(|r| (a[r] - b[r]).abs() < 1e-4);
                     assert!(close(at(0.0).apply(e), e));
-                    assert!(close(at(1.0).apply(e), apply(rot, e)), "{twist:?}");
+                    assert!(
+                        close(at(1.0).apply(e), apply(twist.rotation(), e)),
+                        "{twist:?}"
+                    );
                     // Halfway twice is the whole way.
-                    assert!(close(at(0.5).apply(at(0.5).apply(e)), apply(rot, e)));
+                    assert!(close(
+                        at(0.5).apply(at(0.5).apply(e)),
+                        apply(twist.rotation(), e)
+                    ));
                 }
             }
         }
@@ -834,7 +835,7 @@ pub mod tests {
     fn solved_has_one_color_per_cell() {
         let rect = Rect::from_min_size(Pos2::ZERO, eframe::egui::vec2(400.0, 400.0));
         let quads = project(
-            &Oracle::SOLVED,
+            &Puzzle::SOLVED,
             None,
             &Projector::new(&Camera::default(), &Projection::default(), rect),
             &Style::default(),
@@ -861,7 +862,7 @@ pub mod tests {
         let camera = camera(0.0, 0.0);
         let rect = Rect::from_center_size(Pos2::ZERO, eframe::egui::vec2(400.0, 400.0));
         let quads = project(
-            &Oracle::SOLVED,
+            &Puzzle::SOLVED,
             None,
             &Projector::new(&camera, &Projection::default(), rect),
             &Style::default(),
@@ -923,16 +924,16 @@ pub mod tests {
     }
 
     /// Views to check: camera angles (including edge-on ones) and twists under way.
-    pub fn views() -> Vec<(Oracle, Option<Motion>, Camera, Projection)> {
-        let mut scrambled = Oracle::SOLVED;
+    pub fn views() -> Vec<(Puzzle, Option<Motion>, Camera, Projection)> {
+        let mut scrambled = Puzzle::SOLVED;
         for (i, f) in Face::ALL.into_iter().enumerate() {
-            scrambled.twist(Twist::new(f, cell_twists(f)[i * 5 % 23].0, Layer::This).unwrap());
+            scrambled.twist(Twist::all(f).nth(i * 5 % 23).unwrap());
         }
-        let twist = Twist::new(Face::U, cell_twists(Face::U)[13].0, Layer::This).unwrap();
+        let twist = Twist::all(Face::U).nth(13).unwrap();
         let mut v = Vec::new();
         for yaw in [0.0, 0.3, -0.6, std::f32::consts::FRAC_PI_4, 2.0] {
             for pitch in [0.0, 0.5, -1.2, std::f32::consts::FRAC_PI_2 - 0.01] {
-                for (o, progress) in [(Oracle::SOLVED, None), (scrambled, Some(0.37))] {
+                for (o, progress) in [(Puzzle::SOLVED, None), (scrambled, Some(0.37))] {
                     for proj in [
                         Projection::default(),
                         Projection {

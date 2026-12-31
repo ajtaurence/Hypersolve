@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Color32, RichText, Stroke, vec2};
 use hypersolve_core::Face;
-use hypersolve_core::oracle::Oracle;
+use hypersolve_core::Puzzle;
 use hypersolve_core::stickers::{Deduction, Painting, sticker_side};
 
 use crate::panels::undo_redo_keys;
@@ -174,7 +174,7 @@ impl PaintPanel {
             }
             ui.separator();
             if ui.button("Paint all as solved").clicked() {
-                *painting = Oracle::SOLVED.stickers().map(Some);
+                *painting = Puzzle::SOLVED.stickers().map(Some);
             }
             let (name, look) = other;
             if ui

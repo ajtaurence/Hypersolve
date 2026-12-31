@@ -2,7 +2,7 @@
 
 mod common;
 
-use hypersolve_core::oracle::Oracle;
+use common::oracle::Oracle;
 use hypersolve_core::symmetry::{self, N_SYMMETRIES};
 use hypersolve_core::{Cube, Move, SignedPerm, Symmetry, Twist};
 use rand::rngs::StdRng;
@@ -18,20 +18,6 @@ fn random_moves(rng: &mut StdRng, n: usize) -> Vec<Move> {
         .collect()
 }
 
-/// Conjugation computed on the reference model.
-fn oracle_conjugate(c: &Cube, s: SignedPerm) -> (Cube, SignedPerm) {
-    let x = Oracle::from_cube(c);
-    let mut y = Oracle::SOLVED;
-    for h in 0..16u8 {
-        let image = hypersolve_core::geometry::position_index(
-            s.apply(hypersolve_core::geometry::position_vector(h)),
-        );
-        y.pieces[image as usize] = s.compose(x.pieces[h as usize]).compose(s.inverse());
-    }
-    let frame = y.normalize();
-    (y.to_cube(), frame.inverse().compose(s))
-}
-
 #[test]
 fn symmetry_counts() {
     assert_eq!(Symmetry::all().len(), N_SYMMETRIES);
@@ -45,14 +31,18 @@ fn symmetry_counts() {
 }
 
 #[test]
-fn conjugation_matches_oracle() {
+fn conjugation_matches_the_oracle() {
     let mut rng = rng();
     let states: Vec<Cube> = (0..20).map(|_| Cube::random(&mut rng)).collect();
     for s in Symmetry::all() {
         for c in &states {
-            let (fast, frame) = c.conjugate(s);
-            fast.validate().unwrap();
-            assert_eq!((fast, frame), oracle_conjugate(c, s.perm()), "{s:?}");
+            let (seen, frame) = c.conjugate(s);
+            seen.validate().unwrap();
+            // Seen through `s`, then rotated to be normalized.
+            let w = frame.compose(s.perm().inverse());
+            let slow = Oracle::of(&(*c).into()).conjugate(s.perm());
+            let slow = Oracle(slow.0.map(|g| w.compose(g)));
+            assert_eq!(Oracle::of(&seen.into()), slow, "{s:?}");
         }
     }
 }

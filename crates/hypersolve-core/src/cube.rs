@@ -6,6 +6,7 @@ use std::str::FromStr;
 use crate::a4::{A4, MUL};
 use crate::geometry::N_POSITIONS;
 use crate::moves::Move;
+use crate::puzzle::Pose;
 use crate::twist::Twist;
 
 /// A puzzle state, normalized so the reference piece LDBO (position 15) is solved.
@@ -64,10 +65,15 @@ impl Cube {
         Cube { bytes }
     };
 
-    /// Wraps raw bytes without checking them. Also used for position actions that are
-    /// not normalized states (e.g. whole-puzzle rotations).
+    /// Wraps raw bytes without checking them.
     pub(crate) const fn from_bytes_unchecked(bytes: [u8; 16]) -> Cube {
         Cube { bytes }
+    }
+
+    /// This with byte `b` at position `p`, unchecked.
+    pub(crate) const fn with_byte(mut self, p: u8, b: u8) -> Cube {
+        self.bytes[p as usize] = b;
+        self
     }
 
     pub(crate) fn from_parts_unchecked(pieces: [u8; 16], orientations: [A4; 16]) -> Cube {
@@ -174,22 +180,16 @@ impl Cube {
     /// The state reached by doing `self` and then `next`.
     #[inline]
     pub fn then(&self, next: &Cube) -> Cube {
-        let mut bytes = [0; 16];
-        for (out, &n) in bytes.iter_mut().zip(&next.bytes) {
-            let s = self.bytes[(n & 15) as usize];
-            *out = THEN_BYTE[(n >> 4) as usize][s as usize];
+        Cube {
+            bytes: then(&self.bytes, &next.bytes),
         }
-        Cube { bytes }
     }
 
     /// The state that undoes `self`.
     pub fn inverse(&self) -> Cube {
-        let mut bytes = [0; 16];
-        for p in 0..16u8 {
-            let h = self.piece_at(p);
-            bytes[h as usize] = p | self.orientation_at(p).inverse().index() << 4;
+        Cube {
+            bytes: inverse(&self.bytes),
         }
-        Cube { bytes }
     }
 
     /// Applies one of the solver's generators.
@@ -205,11 +205,7 @@ impl Cube {
 
     /// Applies a physical twist; whole-puzzle rotations do nothing.
     pub fn twist(&self, t: Twist) -> Cube {
-        let mut frame = crate::geometry::SignedPerm::IDENTITY;
-        match crate::moves::normalize_twist(&mut frame, t) {
-            Some(m) => self.apply(m),
-            None => *self,
-        }
+        self.twist_all([t])
     }
 
     /// Applies a sequence of physical twists.
@@ -217,6 +213,22 @@ impl Cube {
         let (moves, _) = crate::moves::to_moves(twists);
         self.apply_all(moves)
     }
+}
+
+/// [`Cube::then`] for bytes that may have the reference piece anywhere.
+#[inline]
+pub(crate) fn then(first: &Pose, next: &Pose) -> Pose {
+    next.map(|n| THEN_BYTE[usize::from(n >> 4)][usize::from(first[usize::from(n & 15)])])
+}
+
+/// [`Cube::inverse`] for bytes that may have the reference piece anywhere.
+pub(crate) fn inverse(pose: &Pose) -> Pose {
+    let mut bytes = [0; N_POSITIONS];
+    for (p, b) in pose.iter().enumerate() {
+        let o = A4::new(b >> 4).expect("an orientation").inverse();
+        bytes[usize::from(b & 15)] = p as u8 | o.index() << 4;
+    }
+    bytes
 }
 
 /// `THEN_BYTE[o][s]` is byte `s` (piece and orientation) with its orientation

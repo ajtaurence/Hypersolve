@@ -1,21 +1,18 @@
 //! Tools for sequences of twists.
 
+use hypersolve_core::Puzzle;
+use hypersolve_core::geometry::Axis;
 use hypersolve_core::moves::{rotation_twists, simplify, to_moves};
-use hypersolve_core::oracle::Oracle;
 use hypersolve_core::{SignedPerm, Twist};
-
-use crate::problem::after;
 
 /// The twists that undo `twists`.
 pub fn invert(twists: &[Twist]) -> Vec<Twist> {
-    twists.iter().rev().map(Twist::inverse).collect()
+    twists.iter().rev().map(|t| t.inverse()).collect()
 }
 
-/// `twists` reflected along an axis (0..4 for x, y, z, w).
-pub fn mirror(twists: &[Twist], axis: usize) -> Vec<Twist> {
-    let mut signs = [1; 4];
-    signs[axis] = -1;
-    let s = SignedPerm::diagonal(signs);
+/// `twists` reflected along `axis`.
+pub fn mirror(twists: &[Twist], axis: Axis) -> Vec<Twist> {
+    let s = SignedPerm::reflection(axis);
     twists.iter().map(|t| t.conjugated(s)).collect()
 }
 
@@ -43,12 +40,9 @@ pub struct Analysis {
     /// The whole-puzzle rotation it leaves, in the display notation ("" for none).
     pub rotation: String,
     /// How many times it must be repeated to return a solved puzzle to solved (up to
-    /// a whole-puzzle rotation); `None` past [`ORDER_LIMIT`].
-    pub order: Option<u64>,
+    /// a whole-puzzle rotation).
+    pub order: usize,
 }
-
-/// The largest order [`analyze`] looks for.
-pub const ORDER_LIMIT: u64 = 1_000_000;
 
 pub fn analyze(twists: &[Twist]) -> Analysis {
     let (moves, frame) = to_moves(twists.iter().copied());
@@ -57,20 +51,15 @@ pub fn analyze(twists: &[Twist]) -> Analysis {
         rotations: twists.iter().filter(|t| t.is_rotation()).count(),
         moves: simplify(&moves).len(),
         rotation: hypersolve_core::notation::format_rotation(frame),
-        order: order(&after(Oracle::SOLVED, twists)),
+        order: order(&Puzzle::SOLVED.after(twists)),
     }
 }
 
-/// The least `k ≥ 1` with `x^k` solved up to a rotation.
-pub fn order(x: &Oracle) -> Option<u64> {
-    let mut power = *x;
-    for k in 1..=ORDER_LIMIT {
-        if power.is_solved() {
-            return Some(k);
-        }
-        power = power.then(x);
-    }
-    None
+/// The least `k ≥ 1` with `x^k` solved up to a rotation. (At most a few thousand.)
+pub fn order(x: &Puzzle) -> usize {
+    let mut powers = std::iter::successors(Some(*x), |power| Some(power.then(x)));
+    let solved = powers.position(|power| power.is_solved());
+    1 + solved.expect("there are only so many states")
 }
 
 #[cfg(test)]
@@ -84,14 +73,14 @@ mod tests {
         parse_sequence(text).unwrap()
     }
 
-    fn state(twists: &[Twist]) -> Oracle {
-        after(Oracle::SOLVED, twists)
+    fn state(twists: &[Twist]) -> Puzzle {
+        Puzzle::SOLVED.after(twists)
     }
 
     #[test]
     fn inverting_undoes() {
         let seq = parse(SEQ);
-        assert_eq!(state(&[seq.clone(), invert(&seq)].concat()), Oracle::SOLVED);
+        assert_eq!(state(&[seq.clone(), invert(&seq)].concat()), Puzzle::SOLVED);
     }
 
     #[test]
@@ -105,9 +94,9 @@ mod tests {
     fn mirroring_reverses_turns() {
         // Through x, a twist of R becomes one of L; RU (clockwise about U) becomes
         // LU' (still about U, the other way).
-        assert_eq!(mirror(&parse("RU"), 0), parse("LU'"));
+        assert_eq!(mirror(&parse("RU"), Axis::X), parse("LU'"));
         let seq = parse("RU UR RU' UR' IF");
-        for axis in 0..4 {
+        for axis in Axis::ALL {
             let mirrored = mirror(&seq, axis);
             assert_eq!(mirror(&mirrored, axis), seq);
             assert_eq!(analyze(&mirrored).order, analyze(&seq).order);
@@ -117,17 +106,17 @@ mod tests {
     #[test]
     fn orders_are_right() {
         let order = |s: &str| analyze(&parse_sequence(s).unwrap()).order;
-        assert_eq!(order(""), Some(1));
-        assert_eq!(order("RU"), Some(4));
-        assert_eq!(order("RU2"), Some(2));
-        assert_eq!(order("RUF"), Some(2));
-        assert_eq!(order("RUFO"), Some(3));
+        assert_eq!(order(""), 1);
+        assert_eq!(order("RU"), 4);
+        assert_eq!(order("RU2"), 2);
+        assert_eq!(order("RUF"), 2);
+        assert_eq!(order("RUFO"), 3);
         // A rotation alone leaves the puzzle solved.
-        assert_eq!(order("{1-2}RU"), Some(1));
+        assert_eq!(order("{1-2}RU"), 1);
         // A known order, computed by repeating the twists.
         let seq = parse_sequence(SEQ).unwrap();
-        let k = order(SEQ).unwrap();
-        let mut o = Oracle::SOLVED;
+        let k = order(SEQ);
+        let mut o = Puzzle::SOLVED;
         for i in 1..=k {
             for &t in &seq {
                 o.twist(t);

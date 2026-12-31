@@ -1,8 +1,8 @@
 //! Geometry of the 2^4: axes, faces, piece positions, and the signed permutation
 //! matrices (rotations and reflections of 4-space) that map the hypercube to itself.
 //!
-//! Everything about twists is derived here from one formula, [`cell_rotation`], so
-//! there are no hand-written move tables to get wrong.
+//! A symmetry acts on cells ([`SignedPerm::face`]) and positions
+//! ([`SignedPerm::position`]) directly.
 
 use std::fmt;
 use std::sync::LazyLock;
@@ -30,7 +30,8 @@ impl Axis {
 
 /// One of the eight cells ("faces") of the hypercube.
 ///
-/// R/L are ±X, U/D are ±Y, F/B are ±Z and O/I are ±W.
+/// R/L are ±X, U/D are ±Y, F/B are ±Z and O/I are ±W, so number `2a` is the positive side of
+/// axis `a` and `2a + 1` the negative one.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Face {
@@ -57,16 +58,11 @@ impl Face {
     ];
 
     pub const fn axis(self) -> Axis {
-        match self {
-            Face::R | Face::L => Axis::X,
-            Face::U | Face::D => Axis::Y,
-            Face::F | Face::B => Axis::Z,
-            Face::O | Face::I => Axis::W,
-        }
+        Axis::ALL[self as usize / 2]
     }
 
     pub const fn is_positive(self) -> bool {
-        matches!(self, Face::R | Face::U | Face::F | Face::O)
+        (self as usize).is_multiple_of(2)
     }
 
     pub const fn sign(self) -> i8 {
@@ -78,16 +74,7 @@ impl Face {
     }
 
     pub const fn from_axis(axis: Axis, positive: bool) -> Face {
-        match (axis, positive) {
-            (Axis::X, true) => Face::R,
-            (Axis::X, false) => Face::L,
-            (Axis::Y, true) => Face::U,
-            (Axis::Y, false) => Face::D,
-            (Axis::Z, true) => Face::F,
-            (Axis::Z, false) => Face::B,
-            (Axis::W, true) => Face::O,
-            (Axis::W, false) => Face::I,
-        }
+        Face::ALL[2 * axis as usize + !positive as usize]
     }
 
     /// The outward unit normal of this cell.
@@ -97,9 +84,14 @@ impl Face {
         v
     }
 
-    /// The face whose normal is `v`, if `v` is a signed unit vector.
-    pub fn from_vector(v: Vec4) -> Option<Face> {
-        Face::ALL.into_iter().find(|f| f.vector() == v)
+    /// The cell across `axis` that position `p` is on.
+    pub const fn at(axis: Axis, p: u8) -> Face {
+        Face::from_axis(axis, position_vector(p)[axis.index()] > 0)
+    }
+
+    /// Whether position `p` is on this cell.
+    pub const fn holds(self, p: u8) -> bool {
+        Face::at(self.axis(), p) as u8 == self as u8
     }
 
     pub const fn symbol(self) -> char {
@@ -150,11 +142,7 @@ pub const fn position_index(v: Vec4) -> u8 {
 
 /// The four cells meeting at position `p`, e.g. `"RUFI"` for position 0.
 pub fn position_name(p: u8) -> String {
-    let v = position_vector(p);
-    Axis::ALL
-        .into_iter()
-        .map(|a| Face::from_axis(a, v[a.index()] > 0).symbol())
-        .collect()
+    Axis::ALL.map(|a| Face::at(a, p).symbol()).iter().collect()
 }
 
 /// A signed permutation matrix: a symmetry of the hypercube (rotation or reflection).
@@ -212,8 +200,16 @@ impl SignedPerm {
         Some(SignedPerm { perm, neg })
     }
 
+    /// The reflection that swaps the two cells of `axis`.
+    pub const fn reflection(axis: Axis) -> SignedPerm {
+        SignedPerm {
+            neg: 1 << axis.index(),
+            ..SignedPerm::IDENTITY
+        }
+    }
+
     /// The diagonal matrix with the given signs.
-    pub const fn diagonal(signs: Vec4) -> SignedPerm {
+    const fn diagonal(signs: Vec4) -> SignedPerm {
         let mut neg = 0;
         let mut i = 0;
         while i < 4 {
@@ -255,6 +251,51 @@ impl SignedPerm {
             i += 1;
         }
         out
+    }
+
+    /// The cell that `f` is taken to.
+    pub const fn face(self, f: Face) -> Face {
+        let (axis, sign) = self.image(f.axis().index());
+        Face::from_axis(Axis::ALL[axis], sign == f.sign())
+    }
+
+    /// The position that `p` is taken to.
+    pub const fn position(self, p: u8) -> u8 {
+        position_index(self.apply(position_vector(p)))
+    }
+
+    /// The quarter turn in the plane of two cells' axes that takes `from` to `to`. Panics if
+    /// they are on the same axis.
+    pub const fn quarter_turn(from: Face, to: Face) -> SignedPerm {
+        let (a, b) = (from.axis().index(), to.axis().index());
+        assert!(a != b);
+        let mut perm = [0, 1, 2, 3];
+        (perm[a], perm[b]) = (b as u8, a as u8);
+        // `to` goes to the opposite of `from`, so one of the two changes sign.
+        let neg = if from.sign() == to.sign() {
+            1 << b
+        } else {
+            1 << a
+        };
+        SignedPerm { perm, neg }
+    }
+
+    /// The least rotation that takes `from` to `to`. If they are opposite, it is the half turn
+    /// that also reverses the first other axis.
+    pub fn turning(from: Face, to: Face) -> SignedPerm {
+        if from == to {
+            SignedPerm::IDENTITY
+        } else if from == to.opposite() {
+            let other = if from.axis() == Axis::X {
+                Face::U
+            } else {
+                Face::R
+            };
+            let quarter = SignedPerm::quarter_turn(from, other);
+            quarter.compose(quarter)
+        } else {
+            SignedPerm::quarter_turn(from, to)
+        }
     }
 
     /// `self ∘ rhs`: apply `rhs` first, then `self`.
@@ -320,31 +361,19 @@ impl SignedPerm {
         k
     }
 
-    /// Builds from the images of the four basis vectors, if they form a signed permutation.
-    pub fn from_images(images: [Vec4; 4]) -> Option<SignedPerm> {
-        let mut perm = [0; 4];
-        let mut neg = 0;
-        for (i, image) in images.iter().enumerate() {
-            let nonzero: Vec<usize> = (0..4).filter(|&j| image[j] != 0).collect();
-            let [j] = nonzero[..] else { return None };
-            match image[j] {
-                1 => {}
-                -1 => neg |= 1 << i,
-                _ => return None,
-            }
-            perm[i] = j as u8;
-        }
-        SignedPerm::new(perm, neg)
-    }
-
     /// A dense index in `0..384`.
-    pub fn index(self) -> usize {
-        let p = self.perm;
+    pub const fn index(self) -> usize {
         // Lehmer code of the axis permutation.
         let mut rank = 0;
-        for i in 0..4 {
-            let smaller = (i + 1..4).filter(|&j| p[j] < p[i]).count();
-            rank = rank * (4 - i) + smaller;
+        let mut i = 0;
+        while i < 4 {
+            rank *= 4 - i;
+            let mut j = i + 1;
+            while j < 4 {
+                rank += (self.perm[j] < self.perm[i]) as usize;
+                j += 1;
+            }
+            i += 1;
         }
         rank * 16 + self.neg as usize
     }
@@ -382,74 +411,6 @@ impl SignedPerm {
         });
         &ROTATIONS
     }
-}
-
-fn det4(cols: [[i32; 4]; 4]) -> i32 {
-    // Laplace expansion along the first column.
-    let minor = |skip_row: usize| -> i32 {
-        let rows: Vec<usize> = (0..4).filter(|&r| r != skip_row).collect();
-        let m = |r: usize, c: usize| cols[c][rows[r]];
-        m(0, 1) * (m(1, 2) * m(2, 3) - m(1, 3) * m(2, 2))
-            - m(0, 2) * (m(1, 1) * m(2, 3) - m(1, 3) * m(2, 1))
-            + m(0, 3) * (m(1, 1) * m(2, 2) - m(1, 2) * m(2, 1))
-    };
-    (0..4)
-        .map(|r| {
-            let sign = if r % 2 == 0 { 1 } else { -1 };
-            sign * cols[0][r] * minor(r)
-        })
-        .sum()
-}
-
-/// The clockwise rotation of the cell with normal `face` about the direction `dir`.
-///
-/// `dir` is the sum of the normals of one, two or three cells adjacent to `face`
-/// (a face, edge or corner of the 3D cell), giving a 90°, 180° or 120° twist. Returns
-/// `None` if `dir` is zero, has a component along `face`'s axis, or has entries
-/// outside `-1..=1`.
-///
-/// "Clockwise" is with respect to the orientation of the cell's 3-space in which
-/// `(b1, b2, b3)` is right-handed when `det(b1, b2, b3, n) = -1`. This matches the
-/// conventions of hypercubing.xyz notation (e.g. `RU` turns +w towards +z).
-pub fn cell_rotation(face: Face, dir: Vec4) -> Option<SignedPerm> {
-    let axis = face.axis().index();
-    if dir[axis] != 0 || dir.iter().any(|&x| !(-1..=1).contains(&x)) {
-        return None;
-    }
-    let d: [i32; 4] = dir.map(i32::from);
-    let n: [i32; 4] = face.vector().map(i32::from);
-    let k: i32 = d.iter().map(|x| x * x).sum();
-    if k == 0 {
-        return None;
-    }
-    let unit = |i: usize| {
-        let mut e = [0; 4];
-        e[i] = 1;
-        e
-    };
-    let images = std::array::from_fn(|j| {
-        if j == axis {
-            return unit(j).map(|x| x as i8);
-        }
-        let v = unit(j);
-        let dv: i32 = (0..4).map(|i| d[i] * v[i]).sum();
-        // Cross product within the cell's oriented 3-space.
-        let cross: [i32; 4] = std::array::from_fn(|i| -det4([d, v, unit(i), n]));
-        let image: [i32; 4] = std::array::from_fn(|i| match k {
-            1 => dv * d[i] - cross[i],
-            2 => dv * d[i] - v[i],
-            3 => {
-                let twice = dv * d[i] - v[i] - cross[i];
-                debug_assert!(twice % 2 == 0);
-                twice / 2
-            }
-            _ => unreachable!(),
-        });
-        image.map(|x| x as i8)
-    });
-    let rot = SignedPerm::from_images(images).expect("cell rotation is a signed permutation");
-    debug_assert!(rot.is_rotation());
-    Some(rot)
 }
 
 /// The reference vertex, position 0 (RUFI).
@@ -511,52 +472,23 @@ mod tests {
     }
 
     #[test]
-    fn cell_rotations_fix_their_cell() {
-        for face in Face::ALL {
-            let mut distinct = std::collections::HashSet::new();
-            for dir in all_dirs() {
-                if let Some(r) = cell_rotation(face, dir) {
-                    assert!(r.is_rotation());
-                    assert_eq!(r.apply(face.vector()), face.vector());
-                    let k: i32 = dir.iter().map(|&x| i32::from(x * x)).sum();
-                    assert_eq!(r.order(), [0, 4, 2, 3][k as usize]);
-                    assert_eq!(r.apply(dir), dir);
-                    distinct.insert(r);
-                }
+    fn symmetries_act_on_cells_and_positions() {
+        for &s in SignedPerm::all() {
+            for f in Face::ALL {
+                assert_eq!(s.face(f).vector(), s.apply(f.vector()));
             }
-            // 6 quarter turns, 6 edge half turns, 8 corner turns.
-            assert_eq!(distinct.len(), 20);
+            for p in 0..16 {
+                assert_eq!(position_vector(s.position(p)), s.apply(position_vector(p)));
+            }
         }
-    }
-
-    /// `RU` turns +w to +z (the convention of the previous implementation and of
-    /// hypercubing.xyz notation).
-    #[test]
-    fn quarter_turn_direction() {
-        let ru = cell_rotation(Face::R, Face::U.vector()).unwrap();
-        assert_eq!(ru.apply(Face::O.vector()), Face::F.vector());
-        assert_eq!(ru.apply(Face::F.vector()), Face::I.vector());
-        let ou = cell_rotation(Face::O, Face::U.vector()).unwrap();
-        assert_eq!(ou.apply(Face::F.vector()), Face::R.vector());
-    }
-
-    /// Corner and edge twists agree with composing quarter turns the way the previous
-    /// implementation defined them (e.g. `RUFO` = `RO` then `RU`).
-    #[test]
-    fn corner_and_edge_turns_match_quarter_turns() {
-        let q = |f: Face, g: Face| cell_rotation(f, g.vector()).unwrap();
-        let add = |a: Vec4, b: Vec4| std::array::from_fn(|i| a[i] + b[i]);
-        let ufo = add(add(Face::U.vector(), Face::F.vector()), Face::O.vector());
-        assert_eq!(
-            cell_rotation(Face::R, ufo).unwrap(),
-            q(Face::R, Face::U).compose(q(Face::R, Face::O))
-        );
-        let uf = add(Face::U.vector(), Face::F.vector());
-        let ru = q(Face::R, Face::U);
-        assert_eq!(
-            cell_rotation(Face::R, uf).unwrap(),
-            ru.compose(ru).compose(q(Face::R, Face::O))
-        );
+        for (a, b) in Face::ALL
+            .into_iter()
+            .flat_map(|a| Face::ALL.map(|b| (a, b)))
+        {
+            let turn = SignedPerm::turning(a, b);
+            assert!(turn.is_rotation());
+            assert_eq!(turn.face(a), b);
+        }
     }
 
     #[test]
@@ -566,15 +498,5 @@ mod tests {
             assert!(c.is_rotation());
             assert_eq!(c.apply(REFERENCE_VERTEX), position_vector(p));
         }
-    }
-
-    pub(crate) fn all_dirs() -> impl Iterator<Item = Vec4> {
-        (0..81).map(|mut i| {
-            std::array::from_fn(|_| {
-                let x = (i % 3) as i8 - 1;
-                i /= 3;
-                x
-            })
-        })
     }
 }

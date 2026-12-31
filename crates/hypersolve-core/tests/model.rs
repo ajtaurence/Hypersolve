@@ -2,10 +2,10 @@
 
 mod common;
 
+use common::oracle::Oracle;
+use hypersolve_core::Puzzle;
 use hypersolve_core::geometry::{Face, SignedPerm};
 use hypersolve_core::moves::{self, MOVE_FACES};
-use hypersolve_core::oracle::Oracle;
-use hypersolve_core::twist::{Layer, cell_twists};
 use hypersolve_core::{Cube, Move, N_MOVES, Twist};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -16,10 +16,8 @@ fn rng() -> StdRng {
 
 fn random_twist(rng: &mut StdRng) -> Twist {
     let face = Face::ALL[rng.random_range(0..8)];
-    let rots = cell_twists(face);
-    let rot = rots[rng.random_range(0..rots.len())].0;
-    let layer = [Layer::This, Layer::Other, Layer::Both][rng.random_range(0..3)];
-    Twist::new(face, rot, layer).unwrap()
+    let twist = Twist::all(face).nth(rng.random_range(0..23)).unwrap();
+    [twist, twist.across(), twist.whole()][rng.random_range(0..3)]
 }
 
 #[test]
@@ -28,9 +26,8 @@ fn generators() {
     let mut seen = std::collections::HashSet::new();
     for m in Move::all() {
         assert!(MOVE_FACES.contains(&m.face()));
-        let mut o = Oracle::SOLVED;
-        o.twist(m.twist());
-        assert_eq!(&o.to_cube(), m.cube());
+        let after = Oracle::SOLVED.after(&[m.twist()]);
+        assert_eq!(Oracle::of(&(*m.cube()).into()), after);
         m.cube().validate().unwrap();
         assert!(seen.insert(*m.cube()), "{m:?} duplicates another move");
         assert_eq!(m.cube().apply(m.inverse()), Cube::SOLVED);
@@ -43,7 +40,7 @@ fn generators() {
 }
 
 #[test]
-fn fast_model_matches_oracle() {
+fn states_match_the_oracle() {
     let mut rng = rng();
     for _ in 0..200 {
         let mut oracle = Oracle::SOLVED;
@@ -54,10 +51,33 @@ fn fast_model_matches_oracle() {
             cube = cube.apply(m);
             cube.validate().unwrap();
         }
-        assert_eq!(oracle.to_cube(), cube);
-        assert_eq!(Oracle::from_cube(&cube), oracle);
+        assert_eq!(Oracle::of(&cube.into()), oracle);
         assert!(cube.then(&cube.inverse()).is_solved());
         assert!(cube.inverse().then(&cube).is_solved());
+    }
+}
+
+/// Twists of any cell or the whole puzzle, one after another, and seen through symmetries.
+#[test]
+fn puzzles_match_the_oracle() {
+    let mut rng = rng();
+    let mut twists = |n| -> Vec<Twist> { (0..n).map(|_| random_twist(&mut rng)).collect() };
+    for i in 0..100 {
+        let (a, b) = (twists(15), twists(9));
+        let (x, y) = (Puzzle::SOLVED.after(&a), Puzzle::SOLVED.after(&b));
+        assert_eq!(Oracle::of(&x), Oracle::SOLVED.after(&a));
+        assert_eq!(x.then(&y), x.after(&b));
+        let back: Vec<Twist> = a.iter().rev().map(|t| t.inverse()).collect();
+        assert_eq!(x.after(&back), Puzzle::SOLVED);
+        for &s in SignedPerm::all().iter().skip(i % 7).step_by(7) {
+            let seen: Vec<Twist> = a.iter().map(|t| t.conjugated(s)).collect();
+            assert_eq!(x.conjugate(s), Puzzle::SOLVED.after(&seen), "{s:?}");
+            assert_eq!(Oracle::of(&x.conjugate(s)), Oracle::of(&x).conjugate(s));
+            if s.is_rotation() {
+                let held = Oracle::of(&x).0.map(|g| s.compose(g));
+                assert_eq!(Oracle::of(&x.rotated(s)), Oracle(held));
+            }
+        }
     }
 }
 
@@ -88,25 +108,16 @@ fn physical_twists_reduce_to_generators() {
     let mut rng = rng();
     for _ in 0..300 {
         let twists: Vec<Twist> = (0..25).map(|_| random_twist(&mut rng)).collect();
-        let mut oracle = Oracle::SOLVED;
-        for &t in &twists {
-            oracle.twist(t);
-        }
+        let puzzle = Puzzle::SOLVED.after(&twists);
+        assert_eq!(Oracle::of(&puzzle), Oracle::SOLVED.after(&twists));
         let (moves, frame) = moves::to_moves(twists.iter().copied());
-        assert_eq!(
-            Cube::SOLVED.apply_all(moves.iter().copied()),
-            oracle.to_cube()
-        );
-        assert_eq!(oracle.pieces[15], frame);
+        assert_eq!(Cube::SOLVED.apply_all(moves.iter().copied()), puzzle.cube());
+        assert_eq!(puzzle.frame(), frame);
 
         // The final rotation can be written with at most two whole-puzzle twists.
         let rot = moves::rotation_twists(frame);
         assert!(rot.len() <= 2, "{} twists for {frame:?}", rot.len());
-        let mut r = Oracle::SOLVED;
-        for t in rot {
-            r.twist(t);
-        }
-        assert_eq!(r.pieces[0], frame);
+        assert_eq!(Puzzle::SOLVED.after(&rot), Puzzle::SOLVED.rotated(frame));
 
         let simplified = moves::simplify(&moves);
         assert_eq!(
@@ -132,7 +143,6 @@ fn random_states() {
         c.validate().unwrap();
         assert_eq!(Cube::from_index(c.index()), Some(c));
         assert_eq!(c.to_string().parse::<Cube>(), Ok(c));
-        assert_eq!(Oracle::from_cube(&c).to_cube(), c);
     }
 }
 

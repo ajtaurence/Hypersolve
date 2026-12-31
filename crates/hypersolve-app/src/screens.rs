@@ -259,7 +259,7 @@ fn half_turn(h: &mut Harness<'_, App>) {
 #[test]
 fn turning_a_painting_records_nothing() {
     let mut h = plain();
-    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    let solved = hypersolve_core::Puzzle::SOLVED.stickers();
     h.state_mut().problem().from.painting = solved.map(Some);
     h.get_all_by_label("Painted").next().unwrap().click();
     settle(&mut h);
@@ -290,7 +290,7 @@ fn twists_can_change_under_an_unfinished_painting() {
             .click();
         settle(&mut h);
     }
-    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    let solved = hypersolve_core::Puzzle::SOLVED.stickers();
     h.state_mut().problem().from.painting = solved.map(Some);
     settle(&mut h);
     click(&mut h, "Twist");
@@ -301,7 +301,7 @@ fn twists_can_change_under_an_unfinished_painting() {
 #[test]
 fn an_end_can_be_painted_in_part() {
     let mut h = plain();
-    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    let solved = hypersolve_core::Puzzle::SOLVED.stickers();
     let some: Painting = std::array::from_fn(|i| (i < 16).then(|| solved[i]));
     let find = |h: &mut Harness<'_, App>| {
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
@@ -350,7 +350,7 @@ fn an_end_can_be_painted_in_part() {
 #[test]
 fn a_shown_path_follows_rotations() {
     let mut h = plain();
-    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    let solved = hypersolve_core::Puzzle::SOLVED.stickers();
     let to = &mut h.state_mut().problem().to;
     to.base = crate::problem::Base::Painted;
     to.painting = std::array::from_fn(|i| (i < 4).then(|| solved[i]));
@@ -370,7 +370,7 @@ fn a_shown_path_follows_rotations() {
 #[test]
 fn a_found_path_leads_from_one_end_to_the_other() {
     let mut h = plain();
-    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    let solved = hypersolve_core::Puzzle::SOLVED.stickers();
     let twists = |s: &str| parse_sequence(s).unwrap();
     let p = h.state_mut().problem();
     for e in [&mut p.from, &mut p.to] {
@@ -387,10 +387,8 @@ fn a_found_path_leads_from_one_end_to_the_other() {
     };
     let towards = from.towards(&to);
     let does = |m: &Move| {
-        let moved = hypersolve_core::oracle::Oracle::SOLVED;
-        towards
-            .start(&crate::problem::after(moved, &[m.twist()]))
-            .is_some()
+        let moved = hypersolve_core::Puzzle::SOLVED;
+        towards.start(&moved.after(&[m.twist()])).is_some()
     };
     let path = [Move::all().find(does).expect("one twist does it")];
     h.state_mut().find_path(&path);
@@ -546,7 +544,7 @@ fn paintings_are_made_copied_and_undone() {
     assert!(h.query_by_label("64 painted").is_some());
 
     click(&mut h, "Copy To");
-    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    let solved = hypersolve_core::Puzzle::SOLVED.stickers();
     assert_eq!(state(&mut h), Some(solved.map(Some)));
     click(&mut h, "Erase all");
     assert!(h.query_by_label("0 painted").is_some());
@@ -625,7 +623,7 @@ fn screens() {
     settle(&mut h);
     click(&mut h, "As solved");
     save(&mut h, "9-goal-blank");
-    let solved = hypersolve_core::oracle::Oracle::SOLVED.stickers();
+    let solved = hypersolve_core::Puzzle::SOLVED.stickers();
     h.state_mut().problem().to.painting = std::array::from_fn(|i| (i % 4 == 3).then(|| solved[i]));
     save(&mut h, "9a-goal");
     h.state_mut().problem().to.twists = parse_sequence("RU").unwrap();
@@ -639,10 +637,8 @@ fn screens() {
 
     // An algorithm for a pattern: the I cell's pieces but for one sticker each.
     h.state_mut().problem().to = Default::default();
-    let state = crate::problem::after(
-        hypersolve_core::oracle::Oracle::SOLVED,
-        &parse_sequence("OB LU OF2 LD OR LB2 UF").unwrap(),
-    );
+    let state =
+        hypersolve_core::Puzzle::SOLVED.after(&parse_sequence("OB LU OF2 LD OR LB2 UF").unwrap());
     let from = &mut h.state_mut().problem().from;
     from.base = crate::problem::Base::Painted;
     from.painting = std::array::from_fn(|i| (i % 8 != 1).then(|| state.stickers()[i]));

@@ -8,8 +8,7 @@
 //! twists it back.
 
 use eframe::egui::Pos2;
-use hypersolve_core::geometry::{Vec4, cell_rotation};
-use hypersolve_core::{Face, Layer, SignedPerm, Twist};
+use hypersolve_core::{Face, Handle, SignedPerm, Twist};
 
 use super::geometry::{Projector, V3, V4, contains, cross, dot, other_axes, sub};
 
@@ -19,27 +18,8 @@ const A: f32 = 0.42;
 /// One face of the gizmo, as drawn.
 #[derive(Clone, Debug)]
 pub struct Element {
-    /// The twist direction: a sum of one, two or three neighboring cell normals.
-    pub dir: Vec4,
+    pub handle: Handle,
     pub points: Vec<Pos2>,
-}
-
-/// The 26 directions of a cell of `face`: every vector of -1, 0, 1 that is 0 on its
-/// axis, except 0.
-pub fn directions(face: Face) -> Vec<Vec4> {
-    let axes = other_axes(face.axis().index());
-    let mut out = Vec::with_capacity(26);
-    for i in 0..27 {
-        let d = [i % 3, i / 3 % 3, i / 9].map(|x| x as i8 - 1);
-        if d != [0, 0, 0] {
-            let mut v = [0; 4];
-            for (k, &a) in axes.iter().enumerate() {
-                v[a] = d[k];
-            }
-            out.push(v);
-        }
-    }
-    out
 }
 
 /// The corners of the gizmo face for direction `d` (components on the three other
@@ -95,7 +75,8 @@ pub fn elements(face: Face, projector: &Projector, cell_scale: f32, size: f32) -
         return Vec::new();
     };
     let mut out = Vec::new();
-    for dir in directions(face) {
+    for handle in Handle::all(face) {
+        let dir = handle.dir();
         let d = axes.map(|a| dir[a]);
         let Some(corners) = polygon(d)
             .into_iter()
@@ -118,66 +99,29 @@ pub fn elements(face: Face, projector: &Projector, cell_scale: f32, size: f32) -
         else {
             continue;
         };
-        out.push(Element { dir, points });
+        out.push(Element { handle, points });
     }
     out
 }
 
 /// The element under screen point `p`, if any.
-pub fn pick(elements: &[Element], p: Pos2) -> Option<Vec4> {
+pub fn pick(elements: &[Element], p: Pos2) -> Option<Handle> {
     let mut elements = elements.iter();
-    elements.find(|e| contains(&e.points, p)).map(|e| e.dir)
+    elements.find(|e| contains(&e.points, p)).map(|e| e.handle)
 }
 
-/// The twist of `layer` of `face` about `dir`: clockwise as seen from that side,
-/// or back if `inverse`; a face direction is turned twice if `double`.
-pub fn twist(face: Face, dir: Vec4, layer: Layer, inverse: bool, double: bool) -> Option<Twist> {
-    let mut rot = cell_rotation(face, dir)?;
-    let is_face = dir.iter().filter(|&&x| x != 0).count() == 1;
-    if double && is_face {
-        rot = rot.compose(rot);
-    }
-    if inverse {
-        rot = rot.inverse();
-    }
-    Twist::new(face, rot, layer)
+/// Twists about `handle`: clockwise as seen from outside, or back if `inverse`; a face is
+/// turned twice if `double`.
+pub fn twist(handle: Handle, inverse: bool, double: bool) -> Twist {
+    let times = if double && handle.order() == 4 { 2 } else { 1 };
+    let twist = handle.twist(if inverse { -times } else { times });
+    twist.expect("less than a whole turn")
 }
 
 /// The whole-puzzle rotation bringing the cell of `face` to the center (where I is
 /// drawn), by a quarter turn through the W axis (a half turn for O); `None` for I.
 pub fn recenter(face: Face) -> Option<Twist> {
-    let w = 3;
-    let a = face.axis().index();
-    let mut images: [Vec4; 4] = std::array::from_fn(|i| {
-        let mut e = [0; 4];
-        e[i] = 1;
-        e
-    });
-    let fixed = match face {
-        Face::I => return None,
-        Face::O => {
-            // Half turn in the x–w plane.
-            images[0] = [-1, 0, 0, 0];
-            images[w] = [0, 0, 0, -1];
-            1
-        }
-        _ => {
-            // A quarter turn in the a–w plane taking the cell's normal to -w (I's)
-            // and -w to the opposite normal, keeping it a rotation.
-            let s = face.sign();
-            images[a] = [0, 0, 0, -s];
-            let mut back = [0; 4];
-            back[a] = s;
-            images[w] = back;
-            (0..3).find(|&b| b != a).unwrap()
-        }
-    };
-    let rot = SignedPerm::from_images(images)?;
-    Twist::new(
-        Face::from_axis(hypersolve_core::geometry::Axis::ALL[fixed], true),
-        rot,
-        Layer::Both,
-    )
+    Twist::of_puzzle(SignedPerm::turning(face, Face::I))
 }
 
 #[cfg(test)]
@@ -185,17 +129,17 @@ mod tests {
     use super::*;
     use crate::render::geometry::{Camera, Projection};
     use eframe::egui::{Rect, vec2};
-    use hypersolve_core::oracle::Oracle;
+    use hypersolve_core::Puzzle;
     use std::collections::HashSet;
 
     #[test]
     fn clicks_reach_every_twist_and_undo_each_other() {
         for face in Face::ALL {
             let mut reached = HashSet::new();
-            for dir in directions(face) {
+            for handle in Handle::all(face) {
                 for double in [false, true] {
-                    let t = twist(face, dir, Layer::This, false, double).unwrap();
-                    let back = twist(face, dir, Layer::This, true, double).unwrap();
+                    let t = twist(handle, false, double);
+                    let back = twist(handle, true, double);
                     assert_eq!(back, t.inverse());
                     reached.insert(t.rotation());
                 }
@@ -212,13 +156,9 @@ mod tests {
                 continue;
             };
             assert!(t.is_rotation());
-            assert_eq!(
-                t.rotation().apply(face.vector()),
-                Face::I.vector(),
-                "{face:?}"
-            );
+            assert_eq!(t.rotation().face(face), Face::I, "{face:?}");
             // As a whole-puzzle rotation, it leaves a solved puzzle solved.
-            let mut o = Oracle::SOLVED;
+            let mut o = Puzzle::SOLVED;
             o.twist(t);
             assert!(o.is_solved());
         }
@@ -236,7 +176,7 @@ mod tests {
             for e in &els {
                 let n = e.points.len() as f32;
                 let c = e.points.iter().fold(Pos2::ZERO, |a, p| a + p.to_vec2() / n);
-                assert_eq!(pick(&els, c), Some(e.dir), "{face:?} {:?}", e.dir);
+                assert_eq!(pick(&els, c), Some(e.handle), "{:?}", e.handle);
             }
         }
     }

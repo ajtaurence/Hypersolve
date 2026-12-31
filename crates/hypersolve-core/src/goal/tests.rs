@@ -3,11 +3,11 @@ use crate::moves::rotation_twists;
 use crate::{A4, Cube, Move};
 use rand::{Rng, SeedableRng};
 
-/// Turning the whole puzzle keeps what twists can't change, which [`some_bytes`] goes by.
+/// Turning the whole puzzle keeps what twists can't change, which [`some_pose`] goes by.
 #[test]
 fn rotations_are_even() {
     for &r in SignedPerm::rotations() {
-        let bytes = Oracle::rotated(r).bytes();
+        let bytes = crate::puzzle::rotated(r);
         let turned: u32 = bytes
             .iter()
             .map(|b| u32::from(A4::new(b >> 4).unwrap().c3()))
@@ -37,7 +37,7 @@ fn finds_a_state_if_there_is_one() {
         (pieces[p][0], pieces[p][1]) = (all, all);
     }
     let state = some_state(&pieces).expect("both swapped");
-    assert!(state.to_cube().validate().is_ok());
+    assert!(state.cube().validate().is_ok());
     // One piece turned by a third can't be made up for.
     for (p, pieces) in pieces.iter_mut().enumerate() {
         let turned = |o: &u8| A4::new(*o).unwrap().c3() == u8::from(p == 5);
@@ -70,8 +70,8 @@ fn finds_a_state_if_there_is_one() {
             let fits = some_state(&one).is_some();
             assert_eq!(kept[p][h] >> o & 1 == 1, fits);
         }
-        assert!(state.to_cube().validate().is_ok());
-        for (p, b) in state.bytes().into_iter().enumerate() {
+        assert!(state.cube().validate().is_ok());
+        for (p, b) in state.pose().into_iter().enumerate() {
             assert_ne!(pieces[p][usize::from(b & 15)] >> (b >> 4) & 1, 0);
         }
     }
@@ -82,7 +82,7 @@ fn finds_a_state_if_there_is_one() {
 #[test]
 fn fills_in_what_is_open() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(7);
-    let solved = Oracle::SOLVED.stickers();
+    let solved = Puzzle::SOLVED.stickers();
     let set = |f: &[Face]| f.iter().fold(0, |c, &f| c | 1 << f as u8);
     let mut colors: [Colors; N_STICKERS] = std::array::from_fn(|i| {
         let p = i / 4;
@@ -102,15 +102,15 @@ fn fills_in_what_is_open() {
     let fillings = Goal::new(colors).fillings();
     for _ in 0..50 {
         let state = fillings.random(&mut rng).expect("solved is one, turned");
-        assert!(state.to_cube().validate().is_ok());
+        assert!(state.cube().validate().is_ok());
     }
     // Everything open: any state may come up.
     let any = Goal::new([ANY; N_STICKERS]).fillings();
     let mut seen = std::collections::HashSet::new();
     for _ in 0..200 {
         let state = any.random(&mut rng).unwrap();
-        assert!(state.to_cube().validate().is_ok());
-        for (p, b) in state.bytes().into_iter().enumerate() {
+        assert!(state.cube().validate().is_ok());
+        for (p, b) in state.pose().into_iter().enumerate() {
             seen.insert((p, b));
         }
     }
@@ -121,7 +121,7 @@ fn fills_in_what_is_open() {
 fn counts_the_ways_to_fill_in() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(6);
     // With `n` pieces unknown, half their arrangements with a third of their turns.
-    let solved = Oracle::SOLVED.stickers();
+    let solved = Puzzle::SOLVED.stickers();
     for (n, ways) in [(1, 4), (2, 48), (3, 1728)] {
         let colors = std::array::from_fn(|i| match i / 4 < n {
             true => ANY,
@@ -130,11 +130,11 @@ fn counts_the_ways_to_fill_in() {
         let fillings = Goal::new(colors).fillings();
         let all = fillings.all(ways).unwrap();
         assert!(fillings.all(ways - 1).is_none());
-        assert!(all.iter().all(|s| s.to_cube().validate().is_ok()));
-        let all: std::collections::HashSet<_> = all.iter().map(Oracle::bytes).collect();
+        assert!(all.iter().all(|s| s.cube().validate().is_ok()));
+        let all: std::collections::HashSet<_> = all.iter().map(Puzzle::pose).collect();
         assert_eq!(all.len(), ways);
         for _ in 0..100 {
-            assert!(all.contains(&fillings.random(&mut rng).unwrap().bytes()));
+            assert!(all.contains(&fillings.random(&mut rng).unwrap().pose()));
         }
     }
     assert!(Goal::new([ANY; N_STICKERS]).fillings().all(5000).is_none());
@@ -145,7 +145,7 @@ fn counts_the_ways_to_fill_in() {
 fn towards_finds_every_start() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(8);
     let mut goal = |keep: f64| {
-        let colors = Oracle::from_cube(&Cube::random(&mut rng)).stickers();
+        let colors = Puzzle::from(Cube::random(&mut rng)).stickers();
         Goal::new(colors.map(|c| match rng.random_bool(keep) {
             true => 1 << c as u8,
             false => ANY,
@@ -159,7 +159,7 @@ fn towards_finds_every_start() {
     let (mut some, mut none) = (0, 0);
     for (from, to) in goals {
         let towards = from.towards(&to);
-        let mut moved = Oracle::SOLVED;
+        let mut moved = Puzzle::SOLVED;
         for _ in 0..rng.random_range(0..4) {
             moved.twist(Move::new(rng.random_range(0..92)).unwrap().twist());
         }
@@ -177,9 +177,7 @@ fn towards_finds_every_start() {
         if let Some(n) = least {
             let (start, r) = found.expect("one was found by chance");
             assert!(from.shows(&start));
-            let mut end = start.then(&moved);
-            end.rotate(r);
-            assert!(to.shows(&end));
+            assert!(to.shows(&start.then(&moved).rotated(r)));
             assert!(rotation_twists(r).len() <= n);
             some += 1;
         }
@@ -195,8 +193,8 @@ fn backward_matches_are_what_shows() {
     let moves: Vec<Move> = Move::all().collect();
     let (mut met, mut keyed) = (0, 0);
     for n in 0..300 {
-        let mut start = Oracle::from_cube(&Cube::random(&mut rng));
-        start.rotate(SignedPerm::rotations()[rng.random_range(0..192)]);
+        let start = Puzzle::from(Cube::random(&mut rng))
+            .rotated(SignedPerm::rotations()[rng.random_range(0..192)]);
         let path: Vec<Move> = (0..n % 4).map(|_| moves[rng.random_range(0..92)]).collect();
         // Some of the stickers of a state one move away or not at all.
         let mut target = start;
@@ -245,11 +243,11 @@ fn backward_matches_are_what_shows() {
             }
         });
         let filled = goal.random_state(&mut rng).expect("the target is one");
-        assert!(goal.shows(&filled) && filled.to_cube().validate().is_ok());
+        assert!(goal.shows(&filled) && filled.cube().validate().is_ok());
         let stickers = filled.stickers();
         assert!((0..64).all(|i| goal.colors[i] >> stickers[i] as u8 & 1 == 1));
         let back = goal.backward(&start);
-        let turn = goal.anchor_turn();
+        let turn = pieces::turn_to_fixed(goal.anchor());
         let y = Cube::SOLVED.apply_all(path.iter().copied());
         let right = back.holds_after(&y);
         // The moves as twists of the puzzle as it is held, whichever way it met it.
@@ -259,8 +257,7 @@ fn backward_matches_are_what_shows() {
                 end.twist(m.twist().conjugated(w.inverse()));
             }
             let holds = right[i / 64] >> (i % 64) & 1 == 1;
-            let mut held = end;
-            held.rotate(turn.inverse().compose(*w));
+            let held = end.rotated(turn.inverse().compose(*w));
             assert_eq!(goal.shows(&held), holds);
             met += usize::from(holds);
             if let Some(keys) = &back.keys {

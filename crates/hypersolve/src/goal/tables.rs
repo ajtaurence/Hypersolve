@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use hypersolve_core::a4::MUL;
-use hypersolve_core::goal::{BYTES, Backward, Keys};
-use hypersolve_core::{Cube, Move, N_MOVES};
+use hypersolve_core::goal::{BYTES, Backward, Held, Keys};
+use hypersolve_core::{Move, N_MOVES};
 
 /// Tables over three positions. More cut fewer nodes than they cost.
 const BOUNDS: usize = 8;
@@ -157,11 +157,11 @@ pub(super) struct Near {
 }
 
 impl Near {
-    pub(super) fn new(starts: &[Cube], keys: &Keys, threads: usize) -> Near {
+    pub(super) fn new(starts: &[Held], keys: &Keys, threads: usize) -> Near {
         // By whole keys while layers are small, since a state missed would hide those
         // behind it.
         let mut seen = HashSet::new();
-        let mut layers: Vec<Vec<(u128, Cube)>> = Vec::new();
+        let mut layers: Vec<Vec<(u128, Held)>> = Vec::new();
         let mut frontier = Vec::new();
         for &x in starts {
             let key = keys.of_state(&x);

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use hypersolve::goal::GoalSolver;
 use hypersolve::{BuildOptions, FastOptions, FastSolver, FastTables, OptimalOptions, TableStore};
-use hypersolve_core::oracle::Oracle;
+use hypersolve_core::Puzzle;
 use hypersolve_core::stickers::{place, sticker_side};
 use hypersolve_core::{Cube, Face, Goal};
 use rand::SeedableRng;
@@ -23,7 +23,7 @@ fn main() {
     let only = args.get(3).cloned().unwrap_or_default();
     let open = args.get(4).is_some_and(|s| s == "open");
     let limit = Duration::from_secs_f64(secs);
-    let solved = Oracle::SOLVED.stickers();
+    let solved = Puzzle::SOLVED.stickers();
     let colors = |faces: &[Face]| {
         Goal::painted(&std::array::from_fn(|i| {
             faces.contains(&sticker_side(i)).then_some(solved[i])
@@ -55,7 +55,7 @@ fn main() {
             let c = Cube::random(&mut rng);
             let start = Instant::now();
             let solver = if open {
-                let state = Oracle::from_cube(&c);
+                let state = Puzzle::from(c);
                 let shown = state.stickers();
                 let mut painting = [None; 64];
                 let mut left_out = false;

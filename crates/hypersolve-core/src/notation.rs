@@ -9,14 +9,12 @@
 //! about a corner) is written as two, e.g. `xy zx`. The cell form (`{1-2}RU`) is
 //! still accepted as input.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-use crate::geometry::{Axis, Face, SignedPerm, Vec4, cell_rotation};
-use crate::moves::shortest_rotations;
-use crate::twist::{Direction, Layer, PRINT_ORDER, Twist};
+use crate::geometry::{Axis, Face, SignedPerm};
+use crate::twist::{Handle, Twist};
 
 /// A twist notation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
@@ -120,97 +118,92 @@ impl fmt::Display for Twist {
     }
 }
 
-fn direction_faces(dir: Vec4) -> impl Iterator<Item = Face> {
-    PRINT_ORDER
-        .into_iter()
-        .filter(move |&a| dir[a] != 0)
-        .map(move |a| Face::from_axis(Axis::ALL[a], dir[a] > 0))
-}
-
 /// The axis letters of plane rotations.
 const AXIS_LETTERS: [char; 4] = ['x', 'y', 'z', 'w'];
 
-/// The rotation turning +`a` to +`b` (a quarter turn), or both to their negatives.
-fn plane_rotation(a: usize, b: usize, half: bool) -> SignedPerm {
-    let mut perm = [0, 1, 2, 3];
-    let neg = if half {
-        (1 << a) | (1 << b)
-    } else {
-        perm[a] = b as u8;
-        perm[b] = a as u8;
-        1 << b
+/// How a rotation of the whole puzzle is written: as few plane rotations as make it, in the
+/// order they are done (one if it is in a plane, and at most two if it keeps a cell in place).
+/// Panics if `r` is a reflection.
+pub fn format_rotation(r: SignedPerm) -> String {
+    assert!(r.is_rotation());
+    let positive = |a: usize| Face::from_axis(Axis::ALL[a], true);
+    let mut names = Vec::new();
+    let mut name = |a: usize, b: usize, turns: &str| {
+        names.push(format!("{}{}{turns}", AXIS_LETTERS[a], AXIS_LETTERS[b]));
     };
-    SignedPerm::new(perm, neg).expect("a permutation")
-}
-
-/// Every plane rotation by name: quarter turns `ab` (both orders), then half turns
-/// `ab2`.
-fn plane_rotations() -> Vec<(SignedPerm, String)> {
-    let mut out = Vec::new();
-    for half in [false, true] {
-        for (a, &la) in AXIS_LETTERS.iter().enumerate() {
-            for (b, &lb) in AXIS_LETTERS.iter().enumerate() {
-                if a == b || (half && b < a) {
-                    continue;
-                }
-                let mut name: String = [la, lb].into_iter().collect();
-                if half {
-                    name.push('2');
-                }
-                out.push((plane_rotation(a, b, half), name));
-            }
+    // First put the axes in place: each quarter turn does what `left` does to one of them.
+    let mut left = r;
+    for i in 0..4 {
+        while left.perm()[i] as usize != i {
+            let (j, sign) = left.image(i);
+            let (a, b) = if sign > 0 { (i, j) } else { (j, i) };
+            name(a, b, "");
+            let quarter = SignedPerm::quarter_turn(positive(a), positive(b));
+            left = left.compose(quarter.inverse());
         }
     }
-    out
-}
-
-/// How a whole-puzzle rotation is written: as few plane rotations as make it
-/// (one if it is in a plane), the first such in `plane_rotations` order. Any of
-/// the 192 rotations can be written; one that fixes a cell takes at most two. Panics if
-/// `r` is a reflection.
-pub fn format_rotation(r: SignedPerm) -> String {
-    static NAMES: LazyLock<HashMap<SignedPerm, String>> = LazyLock::new(|| {
-        let shortest = shortest_rotations(&plane_rotations());
-        let names = shortest.into_iter().map(|(r, names)| (r, names.join(" ")));
-        names.collect()
-    });
-    NAMES.get(&r).expect("a rotation, not a reflection").clone()
+    // Then an even number of them are reversed, which half turns do two at a time.
+    let reversed: Vec<usize> = (0..4).filter(|i| left.neg() >> i & 1 == 1).collect();
+    for pair in reversed.chunks(2) {
+        name(pair[0], pair[1], "2");
+    }
+    names.join(" ")
 }
 
 /// A plane rotation token (`xy`, `zw2`, `yx'`), if `s` is one.
 fn parse_plane_rotation(s: &str) -> Option<Result<Twist, ParseTwistError>> {
     let mut chars = s.chars();
-    let axis = |c: Option<char>| c.and_then(|c| AXIS_LETTERS.iter().position(|&l| l == c));
-    let (a, b) = (axis(chars.next())?, axis(chars.next())?);
-    let rest: String = chars.collect();
-    let (half, inverse) = match rest.as_str() {
-        "" => (false, false),
-        "'" => (false, true),
-        "2" | "2'" => (true, false),
+    let mut cell = || {
+        let letter = chars.next()?;
+        let axis = AXIS_LETTERS.iter().position(|&l| l == letter)?;
+        Some(Face::from_axis(Axis::ALL[axis], true))
+    };
+    let (a, b) = (cell()?, cell()?);
+    let turns = match chars.as_str() {
+        "" => 1,
+        "'" => 3,
+        "2" | "2'" => 2,
         _ => return Some(Err(ParseTwistError::UnexpectedSuffix(s.into()))),
     };
     if a == b {
         return Some(Err(ParseTwistError::InvalidDirection(s.into())));
     }
-    let r = plane_rotation(a, b, half);
-    let r = if inverse { r.inverse() } else { r };
-    // Stored as a both-layer twist of a cell on an axis the rotation leaves alone.
-    let fixed = (0..4)
-        .find(|&i| i != a && i != b)
-        .expect("two axes are fixed");
-    let face = Face::from_axis(Axis::ALL[fixed], true);
-    Some(Twist::new(face, r, Layer::Both).ok_or_else(|| ParseTwistError::DoesNothing(s.into())))
+    let quarter = SignedPerm::quarter_turn(a, b);
+    let rotation = (1..turns).fold(quarter, |r, _| quarter.compose(r));
+    Some(Ok(
+        Twist::of_puzzle(rotation).expect("two axes stay in place")
+    ))
+}
+
+/// The layers of a cell's axis that are turned.
+#[derive(Copy, Clone)]
+enum Layers {
+    /// The cell's own.
+    This,
+    /// The opposite one, as seen from the cell.
+    Other,
+    Both,
+}
+
+impl Layers {
+    /// What is written as `twist`, but of these layers.
+    fn of(self, twist: Twist) -> Twist {
+        match self {
+            Layers::This => twist,
+            Layers::Other => twist.across(),
+            Layers::Both => twist.whole(),
+        }
+    }
 }
 
 fn format_standard(t: &Twist) -> String {
     if t.is_rotation() {
         return format_rotation(t.rotation());
     }
-    let mut s = String::new();
-    s.push(t.face().symbol());
-    let d = t.direction();
-    s.extend(direction_faces(d.dir).map(Face::symbol));
-    if d.double {
+    let (handle, times) = t.handle();
+    let mut s = String::from(handle.cell().symbol());
+    s.extend(handle.neighbors().map(Face::symbol));
+    if times == 2 {
         s.push('2');
     }
     s
@@ -221,18 +214,18 @@ fn parse_standard(s: &str) -> Result<Twist, ParseTwistError> {
         return r;
     }
     let err_layers = || ParseTwistError::InvalidLayers(s.into());
-    let (layer, rest) = match s.strip_prefix('{') {
+    let (layers, rest) = match s.strip_prefix('{') {
         Some(rest) => {
             let (mask, rest) = rest.split_once('}').ok_or_else(err_layers)?;
-            let layer = match mask {
-                "1" => Layer::This,
-                "2" => Layer::Other,
-                "1-2" | "1,2" | "2,1" => Layer::Both,
+            let layers = match mask {
+                "1" => Layers::This,
+                "2" => Layers::Other,
+                "1-2" | "1,2" | "2,1" => Layers::Both,
                 _ => return Err(err_layers()),
             };
-            (layer, rest)
+            (layers, rest)
         }
-        None => (Layer::This, s),
+        None => (Layers::This, s),
     };
 
     let mut chars = rest.chars().peekable();
@@ -240,116 +233,85 @@ fn parse_standard(s: &str) -> Result<Twist, ParseTwistError> {
     let face =
         Face::from_symbol(face_char).ok_or_else(|| ParseTwistError::InvalidFace(s.into()))?;
 
-    let mut dir: Vec4 = [0; 4];
-    let mut axes_used = 1u8 << face.axis().index();
-    let mut n_dir = 0;
+    let mut dir = [0; 4];
     while let Some(f) = chars.peek().and_then(|&c| Face::from_symbol(c)) {
         chars.next();
-        let bit = 1 << f.axis().index();
-        if axes_used & bit != 0 {
+        let along = &mut dir[f.axis().index()];
+        if *along != 0 || f.axis() == face.axis() {
             return Err(ParseTwistError::InvalidDirection(s.into()));
         }
-        axes_used |= bit;
-        dir[f.axis().index()] = f.sign();
-        n_dir += 1;
+        *along = f.sign();
     }
-    if n_dir == 0 {
-        return Err(ParseTwistError::MissingDirection(s.into()));
-    }
+    let handle =
+        Handle::new(face, dir).ok_or_else(|| ParseTwistError::MissingDirection(s.into()))?;
 
-    let double = chars.next_if_eq(&'2').is_some();
-    let inverse = chars.next_if_eq(&'\'').is_some();
+    let mut times = 1 + i8::from(chars.next_if_eq(&'2').is_some());
+    if chars.next_if_eq(&'\'').is_some() {
+        times = -times;
+    }
     if chars.next().is_some() {
         return Err(ParseTwistError::UnexpectedSuffix(s.into()));
     }
 
-    let twist = Twist::from_direction(face, Direction { dir, double }, layer)
-        .ok_or_else(|| ParseTwistError::DoesNothing(s.into()))?;
-    Ok(if inverse { twist.inverse() } else { twist })
+    let twist = handle.twist(times);
+    let twist = twist.ok_or_else(|| ParseTwistError::DoesNothing(s.into()))?;
+    Ok(layers.of(twist))
 }
 
-/// MC4D's sticker numbering for the 2^4: 27 slots per cell, cells in MC4D order.
-fn mc4d_slots() -> &'static [Option<(Face, Vec4)>] {
-    static SLOTS: LazyLock<Vec<Option<(Face, Vec4)>>> = LazyLock::new(|| {
-        const ORDER: [Face; 8] = [
-            Face::I,
-            Face::B,
-            Face::D,
-            Face::L,
-            Face::R,
-            Face::U,
-            Face::F,
-            Face::O,
-        ];
-        let mut coords: Vec<[i8; 3]> = Vec::new();
-        for x in -1..=1 {
-            for y in -1..=1 {
-                for z in -1..=1 {
-                    coords.push([x, y, z]);
+/// The handle at each of MC4D's sticker numbers for the 2^4: 27 for each cell, the last one
+/// inside it.
+fn mc4d_handles() -> &'static [Option<Handle>] {
+    static HANDLES: LazyLock<Vec<Option<Handle>>> = LazyLock::new(|| {
+        use Face::*;
+        // Corners, then edges, then faces, then the inside.
+        let each = |i: i8| [i / 9, i / 3 % 3, i % 3].map(|x| 1 - x);
+        let mut places: Vec<[i8; 3]> = (0..27).map(each).collect();
+        places.sort_by_key(|p| p.iter().filter(|&&x| x == 0).count());
+        let handles = [I, B, D, L, R, U, F, O].into_iter().flat_map(|cell| {
+            let axes = (0..4).rev().filter(move |&a| a != cell.axis().index());
+            places.iter().map(move |&place| {
+                let mut dir = [0; 4];
+                for (a, x) in axes.clone().zip(place) {
+                    dir[a] = x;
                 }
-            }
-        }
-        // Corners, then edges, then centers, then the core.
-        coords.sort_by_key(|c| std::cmp::Reverse(c.iter().map(|x| x * x).sum::<i8>()));
-        ORDER
-            .into_iter()
-            .flat_map(|face| {
-                let axes: Vec<usize> = (0..4).rev().filter(|&a| a != face.axis().index()).collect();
-                coords.iter().map(move |c| {
-                    let mut dir = [0; 4];
-                    for i in 0..3 {
-                        dir[axes[i]] = -c[i];
-                    }
-                    (dir != [0; 4]).then_some((face, dir))
-                })
+                Handle::new(cell, dir)
             })
-            .collect()
+        });
+        handles.collect()
     });
-    &SLOTS
+    &HANDLES
 }
 
 fn parse_mc4d(s: &str) -> Result<Twist, ParseTwistError> {
     let err = || ParseTwistError::InvalidMc4d(s.into());
     let parts: Vec<&str> = s.split(',').collect();
-    let [id, amount, mask] = parts[..] else {
+    let [id, times, mask] = parts[..] else {
         return Err(err());
     };
     let id: usize = id.parse().map_err(|_| err())?;
-    let amount: i8 = amount.parse().map_err(|_| err())?;
-    let layer = match mask {
-        "1" => Layer::This,
-        "2" => Layer::Other,
-        "3" => Layer::Both,
+    let times: i8 = times.parse().map_err(|_| err())?;
+    if !matches!(times.unsigned_abs(), 1 | 2) {
+        return Err(err());
+    }
+    let layers = match mask {
+        "1" => Layers::This,
+        "2" => Layers::Other,
+        "3" => Layers::Both,
         _ => return Err(err()),
     };
-    let (face, dir) = mc4d_slots().get(id).copied().flatten().ok_or_else(err)?;
-    let double = match amount.unsigned_abs() {
-        1 => false,
-        2 => true,
-        _ => return Err(err()),
-    };
-    let twist = Twist::from_direction(face, Direction { dir, double }, layer)
-        .ok_or_else(|| ParseTwistError::DoesNothing(s.into()))?;
-    Ok(if amount < 0 { twist.inverse() } else { twist })
+    let handle = mc4d_handles().get(id).copied().flatten().ok_or_else(err)?;
+    let twist = handle.twist(times);
+    let twist = twist.ok_or_else(|| ParseTwistError::DoesNothing(s.into()))?;
+    Ok(layers.of(twist))
 }
 
 /// Formats in MC4D notation. Face half turns are written as two quarter turns.
 fn format_mc4d(t: &Twist) -> String {
-    let mask = if t.layer() == Layer::Both { 3 } else { 1 };
-    let slots = mc4d_slots();
-    let find = |want: fn(crate::geometry::SignedPerm) -> crate::geometry::SignedPerm| {
-        slots.iter().position(|slot| {
-            slot.is_some_and(|(face, dir)| {
-                face == t.face() && cell_rotation(face, dir).map(want) == Some(t.rotation())
-            })
-        })
-    };
-    if let Some(id) = find(|r| r) {
-        format!("{id},1,{mask}")
-    } else {
-        let id = find(|r| r.compose(r)).expect("every twist is a slot or a doubled slot");
-        format!("{id},1,{mask} {id},1,{mask}")
-    }
+    let (handle, times) = t.handle();
+    let id = mc4d_handles().iter().position(|&h| h == Some(handle));
+    let id = id.expect("every handle has a number");
+    let mask = if t.is_rotation() { 3 } else { 1 };
+    vec![format!("{id},1,{mask}"); usize::from(times)].join(" ")
 }
 
 #[cfg(test)]
@@ -361,15 +323,8 @@ mod tests {
     }
 
     fn all_twists() -> Vec<Twist> {
-        let mut v = Vec::new();
-        for face in Face::ALL {
-            for &(rot, _) in crate::twist::cell_twists(face) {
-                for layer in [Layer::This, Layer::Other, Layer::Both] {
-                    v.push(Twist::new(face, rot, layer).unwrap());
-                }
-            }
-        }
-        v
+        let cells = Face::ALL.into_iter().flat_map(Twist::all);
+        cells.flat_map(|t| [t, t.whole()]).collect()
     }
 
     #[test]
@@ -406,17 +361,36 @@ mod tests {
 
     /// `{2}` twists turn the opposite layer exactly like the named cell would.
     #[test]
-    fn other_layer_formats_correctly() {
-        for face in Face::ALL {
-            for &(rot, _) in crate::twist::cell_twists(face) {
-                let t = Twist::new(face, rot, Layer::Other).unwrap();
-                let reparsed: Twist = t.to_string().parse().unwrap();
-                let mut a = crate::oracle::Oracle::SOLVED;
-                let mut b = a;
-                a.twist(t);
-                b.twist(reparsed);
-                assert_eq!(a, b);
+    fn other_layer_turns_the_same_way() {
+        for twist in Face::ALL.into_iter().flat_map(Twist::all) {
+            let other = t(&format!("{{2}}{twist}"));
+            assert_eq!(other.face(), twist.face().opposite());
+            assert_eq!(other.rotation(), twist.rotation());
+        }
+    }
+
+    /// Every rotation is written as it is, with as few plane rotations as can make it.
+    #[test]
+    fn rotations_are_written_shortest() {
+        let planes: Vec<SignedPerm> = ["x", "y", "z", "w"]
+            .iter()
+            .flat_map(|a| ["x", "y", "z", "w"].map(|b| format!("{a}{b}")))
+            .flat_map(|ab| [ab.clone(), ab + "2"])
+            .filter_map(|name| Some(name.parse::<Twist>().ok()?.rotation()))
+            .collect();
+        let mut reached = std::collections::HashMap::from([(SignedPerm::IDENTITY, 0)]);
+        for n in 1..=4 {
+            for r in reached.keys().copied().collect::<Vec<_>>() {
+                for p in &planes {
+                    reached.entry(p.compose(r)).or_insert(n);
+                }
             }
+        }
+        for r in SignedPerm::rotations() {
+            let twists = parse_sequence(&format_rotation(*r)).unwrap();
+            let made = twists.iter().map(|t| t.rotation());
+            assert_eq!(made.fold(SignedPerm::IDENTITY, |r, t| t.compose(r)), *r);
+            assert_eq!(twists.len(), reached[r], "{r:?}");
         }
     }
 
@@ -439,22 +413,19 @@ mod tests {
     #[test]
     fn plane_rotations_follow_hypercubing_xyz() {
         let xy = t("xy").rotation();
-        assert_eq!(xy.apply(Face::R.vector()), Face::U.vector());
-        assert_eq!(xy.apply(Face::U.vector()), Face::L.vector());
-        assert_eq!(xy.apply(Face::O.vector()), Face::O.vector());
+        assert_eq!(xy.face(Face::R), Face::U);
+        assert_eq!(xy.face(Face::U), Face::L);
+        assert_eq!(xy.face(Face::O), Face::O);
         assert_eq!(t("yx"), t("xy").inverse());
         assert_eq!(t("xy'"), t("yx"));
-        assert_eq!(t("yw").rotation().apply(Face::U.vector()), Face::O.vector());
-        assert_eq!(
-            t("xw2").rotation().apply(Face::O.vector()),
-            Face::I.vector()
-        );
+        assert_eq!(t("yw").rotation().face(Face::U), Face::O);
+        assert_eq!(t("xw2").rotation().face(Face::O), Face::I);
         assert_eq!(t("xw2"), t("wx2"));
         // Every rotation has a name of at most two plane rotations, and only single
         // plane rotations get one token.
         let rotations: std::collections::HashSet<Twist> = all_twists()
             .into_iter()
-            .filter(Twist::is_rotation)
+            .filter(|t| t.is_rotation())
             .collect();
         let single = rotations
             .iter()
@@ -468,13 +439,13 @@ mod tests {
 
     #[test]
     fn mc4d_round_trips() {
-        let slots = mc4d_slots();
+        let slots = mc4d_handles();
         assert_eq!(slots.len(), 216);
         assert_eq!(slots.iter().filter(|s| s.is_some()).count(), 208);
         for tw in all_twists() {
             let s = Notation::Mc4d.format_twist(&tw);
             let parsed = Notation::Mc4d.parse_sequence(&s).unwrap();
-            let mut a = crate::oracle::Oracle::SOLVED;
+            let mut a = crate::Puzzle::SOLVED;
             let mut b = a;
             a.twist(tw);
             for p in parsed {
@@ -487,7 +458,10 @@ mod tests {
     #[test]
     fn detects_notation() {
         assert_eq!(parse_sequence("RU 12,1,1 {2}IF").unwrap().len(), 3);
-        assert_eq!(parse_sequence("4,-1,3").unwrap()[0].layer(), Layer::Both);
+        assert_eq!(
+            parse_sequence("4,-1,3").unwrap()[0].to_string(),
+            t("4,-1,3").whole().to_string()
+        );
         let empty = Notation::detect("").parse_twist("");
         assert_eq!(empty, Err(ParseTwistError::Empty));
     }

@@ -18,8 +18,8 @@
 use std::time::Duration;
 
 use hypersolve_core::kernels::{self, Kernel, WithKernel};
-use hypersolve_core::moves::TWISTS_PER_FACE;
 use hypersolve_core::sequence::SequenceFilter;
+use hypersolve_core::twist::N_TURNS;
 use hypersolve_core::{Cube, Move, N_MOVES};
 use hypersolve_tables::cell_filter::CellFilter;
 use hypersolve_tables::class_ball::ClassBall;
@@ -349,7 +349,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
         let cells = self.cells;
         let mut moves = self.allowed() & self.lists.axes[axis];
         let [first, others @ ..] = OTHER_AXES[axis];
-        let mut twisted = [(0u8, Cube::SOLVED, 0u64); TWISTS_PER_FACE];
+        let mut twisted = [(0u8, Cube::SOLVED, 0u64); N_TURNS];
         let mut n = 0;
         while moves != 0 {
             let i = moves.trailing_zeros();

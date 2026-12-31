@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod oracle;
+
 use hypersolve_core::{Cube, Move, N_MOVES};
 
 /// The states at each exact distance from solved (each layer sorted), by

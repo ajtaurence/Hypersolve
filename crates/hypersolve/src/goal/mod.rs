@@ -30,9 +30,9 @@ mod tests;
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
+use hypersolve_core::Puzzle;
 use hypersolve_core::goal::{Backward, Keys, Towards};
 use hypersolve_core::moves::to_moves;
-use hypersolve_core::oracle::Oracle;
 use hypersolve_core::sequence::SequenceFilter;
 use hypersolve_core::{Cube, Goal, Move, SignedPerm};
 use hypersolve_tables::parallel::{MOST_THREADS, share};
@@ -42,7 +42,7 @@ use self::tables::{Bound, Near, Prepend, index, prepend, triples};
 /// Where sequences start.
 #[derive(Debug)]
 enum Start {
-    State(Oracle),
+    State(Puzzle),
     /// Any state that meets a goal, and for checking sequences from there.
     Open(Goal, Box<Towards>),
 }
@@ -75,7 +75,7 @@ impl GoalSolver {
     /// Makes the tables for getting from `cube` to `goal`, or `None` if it is clear that no
     /// state looks like the goal.
     pub fn new(cube: &Cube, goal: &Goal, threads: usize) -> Option<GoalSolver> {
-        let state = Oracle::from_cube(cube);
+        let state = Puzzle::from(*cube);
         let back = goal.backward(&state);
         GoalSolver::with(Start::State(state), goal, back, threads)
     }
@@ -188,7 +188,7 @@ impl GoalSolver {
 
     /// Whether `moves` get to the goal.
     fn is_met_after(&self, moves: &[Move]) -> bool {
-        let after = |mut state: Oracle| {
+        let after = |mut state: Puzzle| {
             for m in moves {
                 state.twist(m.twist());
             }
@@ -196,7 +196,7 @@ impl GoalSolver {
         };
         match &self.start {
             Start::State(state) => self.goal.is_met(&after(*state)),
-            Start::Open(_, towards) => towards.start(&after(Oracle::SOLVED)).is_some(),
+            Start::Open(_, towards) => towards.start(&after(Puzzle::SOLVED)).is_some(),
         }
     }
 
@@ -209,11 +209,11 @@ impl GoalSolver {
         };
         let ends = self.goal.fillings().all(most)?;
         // The same ones held another way are no others.
-        let ends: HashSet<Cube> = ends.iter().map(|end| end.to_cube().inverse()).collect();
+        let ends: HashSet<Cube> = ends.iter().map(|end| end.cube().inverse()).collect();
         if starts.len().saturating_mul(ends.len()) > most {
             return None;
         }
-        let way = |from: &Oracle, end: &Cube| (end.then(&from.to_cube()), from.pieces[15]);
+        let way = |from: &Puzzle, end: &Cube| (end.then(&from.cube()), from.frame());
         let mut ways: Vec<_> = starts
             .iter()
             .flat_map(|from| ends.iter().map(move |end| way(from, end)))

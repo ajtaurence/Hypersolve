@@ -3,20 +3,22 @@
 //! A [`Goal`] says which colors each sticker may be, such as a painting with blanks: a
 //! state meets it if, turned as a whole in some way, every sticker is one of its colors.
 
+use std::sync::LazyLock;
+
 mod backward;
 mod pieces;
 #[cfg(test)]
 mod tests;
 
-use crate::geometry::{Face, N_POSITIONS, SignedPerm, position_index, position_vector};
-use crate::oracle::{Oracle, piece_byte};
-use crate::stickers::{N_STICKERS, Painting, home, piece_colors, sticker, sticker_side};
+use crate::geometry::{Face, N_POSITIONS, SignedPerm};
+use crate::puzzle::{Puzzle, piece_rotation};
+use crate::stickers::{N_STICKERS, Painting, piece_colors, sticker, sticker_side};
 
-pub use backward::{BYTES, Backward, HoldSet, Keys};
+pub use backward::{BYTES, Backward, Held, HoldSet, Keys};
 pub use pieces::{Fillings, Towards};
 
-pub(crate) use pieces::{NONE, Pieces, homes, in_some_state};
-use pieces::{some_state, turn_to_fixed};
+use pieces::{EVERY, Pieces, and, or, some_state};
+pub(crate) use pieces::{NONE, choices, homes, in_some_state};
 
 /// The position that the solver's moves don't touch.
 const FIXED: u8 = 15;
@@ -44,15 +46,15 @@ impl Goal {
     }
 
     /// Whether `state` looks right as it is held.
-    pub fn shows(&self, state: &Oracle) -> bool {
-        self.shows_turned(state, SignedPerm::IDENTITY)
+    pub fn shows(&self, state: &Puzzle) -> bool {
+        self.shows_turned(&state.pieces(), SignedPerm::IDENTITY)
     }
 
-    /// Whether `state` looks right once it is rotated by `r`.
-    fn shows_turned(&self, state: &Oracle, r: SignedPerm) -> bool {
+    /// Whether a puzzle of these [`Puzzle::pieces`] looks right once it is rotated by `r`.
+    fn shows_turned(&self, pieces: &[SignedPerm; N_POSITIONS], r: SignedPerm) -> bool {
         (0..N_POSITIONS as u8).all(|h| {
-            let g = r.compose(state.pieces[h as usize]);
-            let p = position_index(g.apply(position_vector(h)));
+            let g = r.compose(pieces[usize::from(h)]);
+            let p = g.position(h);
             self.takes(p, &piece_colors(g, p))
         })
     }
@@ -63,13 +65,17 @@ impl Goal {
     }
 
     /// The rotations of the whole puzzle after which `state` looks right.
-    pub fn rotations<'a>(&'a self, state: &'a Oracle) -> impl Iterator<Item = SignedPerm> + 'a {
-        let rotations = SignedPerm::rotations().iter().copied();
-        rotations.filter(|&r| self.shows_turned(state, r))
+    pub fn rotations(&self, state: &Puzzle) -> impl Iterator<Item = SignedPerm> {
+        let pieces = state.pieces();
+        // Each puts one of the pieces there at the position that takes the fewest.
+        let anchor = self.anchor();
+        let holds = choices(anchor, &self.allowed_at(anchor))
+            .map(move |(g, h)| g.compose(pieces[usize::from(h)].inverse()));
+        holds.filter(move |&r| self.shows_turned(&pieces, r))
     }
 
     /// Whether `state` meets the goal, turned as a whole in some way.
-    pub fn is_met(&self, state: &Oracle) -> bool {
+    pub fn is_met(&self, state: &Puzzle) -> bool {
         self.rotations(state).next().is_some()
     }
 
@@ -81,13 +87,13 @@ impl Goal {
     }
 
     /// A state that looks right, filling in at random what is open, if there is one.
-    pub fn random_state<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> Option<Oracle> {
+    pub fn random_state<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> Option<Puzzle> {
         self.fillings().random(rng)
     }
 
     /// A state that meets this goal, if every other one is as good for getting to `to`, since
     /// all that `to` is about is painted.
-    pub fn stand_in(&self, to: &Goal) -> Option<Oracle> {
+    pub fn stand_in(&self, to: &Goal) -> Option<Puzzle> {
         let keys = to.keys()?;
         let pieces = self.pieces();
         let alike = pieces.iter().zip(&keys.state).all(|(pieces, keys)| {
@@ -114,47 +120,58 @@ impl Goal {
 
     /// The pieces each position may hold, whatever is at the others.
     pub(crate) fn allowed(&self) -> [Pieces; N_POSITIONS] {
-        let mut pieces = [NONE; N_POSITIONS];
-        for (p, pieces) in pieces.iter_mut().enumerate() {
-            for (g, h) in self.choices(p as u8) {
-                pieces[usize::from(h)] |= 1 << (piece_byte(g, h, p as u8) >> 4);
-            }
-        }
-        pieces
+        std::array::from_fn(|p| self.allowed_at(p as u8))
     }
 
-    /// The pieces position `p` may hold, as their rotations and homes.
-    fn choices(&self, p: u8) -> Vec<(SignedPerm, u8)> {
-        SignedPerm::rotations()
-            .iter()
-            .filter(|&&g| self.takes(p, &piece_colors(g, p)))
-            .map(|&g| (g, home(g, p)))
-            .collect()
+    /// The pieces position `p` may hold.
+    fn allowed_at(&self, p: u8) -> Pieces {
+        /// The pieces that show each color on each sticker.
+        static SHOWING: LazyLock<[[Pieces; 8]; N_STICKERS]> = LazyLock::new(|| {
+            let mut showing = [[NONE; 8]; N_STICKERS];
+            for (p, b) in (0..N_POSITIONS as u8).flat_map(|p| (0..BYTES as u8).map(move |b| (p, b)))
+            {
+                for (a, f) in piece_colors(piece_rotation(b, p), p)
+                    .into_iter()
+                    .enumerate()
+                {
+                    showing[sticker(p, a)][f as usize][usize::from(b & 15)] |= 1 << (b >> 4);
+                }
+            }
+            showing
+        });
+        (0..4).map(|a| sticker(p, a)).fold(EVERY, |pieces, i| {
+            let colors = (0..8).filter(|f| self.colors[i] >> f & 1 == 1);
+            and(&pieces, &colors.fold(NONE, |s, f| or(&s, &SHOWING[i][f])))
+        })
     }
 
     /// The goal seen through rotation `r`: states conjugated by it meet it when they met
     /// this one.
     fn turned(&self, r: SignedPerm) -> Goal {
-        let turn = |f: Face| Face::from_vector(r.apply(f.vector())).expect("a cell");
         let mut colors = [ANY; N_STICKERS];
         for (i, &may) in self.colors.iter().enumerate() {
-            let p = position_index(r.apply(position_vector((i / 4) as u8)));
-            let side = turn(sticker_side(i));
+            let p = r.position((i / 4) as u8);
+            let side = r.face(sticker_side(i));
             if may != ANY {
                 colors[sticker(p, side.axis().index())] = Face::ALL
                     .into_iter()
                     .filter(|&f| may >> f as u8 & 1 == 1)
-                    .fold(0, |c, f| c | 1 << turn(f) as u8);
+                    .fold(0, |c, f| c | 1 << r.face(f) as u8);
             }
         }
         Goal { colors }
     }
 
-    /// The rotation that brings the position with the fewest choices to the fixed one.
-    fn anchor_turn(&self) -> SignedPerm {
-        let anchor = (0..N_POSITIONS as u8)
-            .min_by_key(|&p| self.choices(p).len())
-            .expect("positions");
-        turn_to_fixed(anchor)
+    /// The position that may hold the fewest pieces.
+    fn anchor(&self) -> u8 {
+        let count = |p| {
+            self.allowed_at(p)
+                .iter()
+                .map(|o| o.count_ones())
+                .sum::<u32>()
+        };
+        (0..N_POSITIONS as u8)
+            .min_by_key(|&p| count(p))
+            .expect("positions")
     }
 }

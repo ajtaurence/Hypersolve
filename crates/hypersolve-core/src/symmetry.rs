@@ -18,10 +18,10 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use crate::a4::A4;
-use crate::cube::Cube;
-use crate::geometry::{N_POSITIONS, SignedPerm, position_frame, position_index, position_vector};
+use crate::cube::{Cube, then};
+use crate::geometry::{N_POSITIONS, SignedPerm, position_frame};
 use crate::moves::Move;
-use crate::oracle::{Oracle, piece_rotation};
+use crate::puzzle::{Pose, piece_byte, piece_rotation, rotated};
 use crate::twist::Twist;
 
 /// Number of frames.
@@ -80,28 +80,32 @@ struct SymData {
     right: [u8; N_POSITIONS],
 }
 
+/// The 24 frames that take position `p` to that of the reference piece, one for each axis
+/// permutation, in index order.
+fn frames_to_reference(p: u8) -> impl Iterator<Item = Symmetry> + Clone {
+    (0..N_SYMMETRIES as u16).step_by(16).map(move |f| {
+        // Changing the sign of an axis first takes positions to those across it.
+        let now = SignedPerm::all()[usize::from(f)].inverse().position(15);
+        Symmetry(f + u16::from(now ^ p))
+    })
+}
+
 static SYMMETRIES: LazyLock<Vec<SymData>> = LazyLock::new(|| {
     SignedPerm::all()
         .iter()
         .map(|&s| {
-            let pos: [u8; 16] =
-                std::array::from_fn(|p| position_index(s.apply(position_vector(p as u8))));
-            let alpha: [u8; 16] = std::array::from_fn(|p| {
-                let a = position_frame(pos[p])
+            let pos: [u8; 16] = std::array::from_fn(|p| s.position(p as u8));
+            let alpha: [SignedPerm; 16] = std::array::from_fn(|p| {
+                position_frame(pos[p])
                     .inverse()
                     .compose(s)
-                    .compose(position_frame(p as u8));
-                perm_index(a.perm())
+                    .compose(position_frame(p as u8))
             });
             SymData {
                 perm: s,
                 pos,
-                left: alpha,
-                right: alpha.map(|a| {
-                    (0..24)
-                        .find(|&b| PERM_MUL[usize::from(a)][usize::from(b)] == 0)
-                        .unwrap()
-                }),
+                left: alpha.map(|a| perm_index(a.perm())),
+                right: alpha.map(|a| perm_index(a.inverse().perm())),
             }
         })
         .collect()
@@ -109,12 +113,12 @@ static SYMMETRIES: LazyLock<Vec<SymData>> = LazyLock::new(|| {
 
 /// The whole-puzzle rotation that solves the reference piece when it is at position
 /// `p` with orientation `o`, as a position action, and as a rotation.
-static RENORMALIZE: LazyLock<Vec<[(Cube, SignedPerm); 12]>> = LazyLock::new(|| {
+static RENORMALIZE: LazyLock<Vec<[(Pose, SignedPerm); 12]>> = LazyLock::new(|| {
     (0..16u8)
         .map(|p| {
             std::array::from_fn(|o| {
                 let w = piece_rotation(15 | (o as u8) << 4, p).inverse();
-                (Cube::from_bytes_unchecked(Oracle::rotated(w).bytes()), w)
+                (rotated(w), w)
             })
         })
         .collect()
@@ -170,7 +174,7 @@ impl Symmetry {
 
     /// The 24 frames fixing LDBO (12 rotations, 12 reflections).
     pub fn automorphisms() -> impl Iterator<Item = Symmetry> + Clone {
-        Symmetry::all().filter(|s| s.is_automorphism())
+        frames_to_reference(15)
     }
 
     /// The generator `S m S⁻¹`, for automorphisms; `None` otherwise.
@@ -178,10 +182,7 @@ impl Symmetry {
         if !self.is_automorphism() {
             return None;
         }
-        let t = m.twist().conjugated(self.perm());
-        Some(
-            Move::from_face_rotation(t.face(), t.rotation()).expect("automorphisms fix I, R, U, F"),
-        )
+        Move::from_twist(m.twist().conjugated(self.perm()))
     }
 }
 
@@ -208,7 +209,7 @@ impl Cube {
         }
         let (action, w) = &RENORMALIZE[ref_pos as usize][(raw[ref_pos as usize] >> 4) as usize];
         (
-            Cube::from_bytes_unchecked(raw).then(action),
+            Cube::from_bytes_unchecked(then(&raw, action)),
             w.compose(d.perm),
         )
     }
@@ -289,31 +290,30 @@ struct KeyTables {
     neighbor: Box<[u8]>,
 }
 
-/// The exact pair code: over the frames with pivot `a`, the smallest `(label, position,
-/// orientation)` of piece `b` in the image, as `label << 8 | position << 4 |
-/// orientation`. Only the two pieces matter, so the other positions hold filler.
-fn pair_code_exact(a: u8, pa: u8, oa: u8, b: u8, pb: u8, ob: u8) -> u16 {
-    let filler = (0..16).find(|&c| c != a && c != b).unwrap();
-    let mut raw = [filler; 16];
-    raw[pa as usize] = a | oa << 4;
-    raw[pb as usize] = b | ob << 4;
-    let x = Cube::from_bytes_unchecked(raw);
-    Symmetry::all()
-        .filter(|s| s.data().pos[a as usize] == 15)
-        .map(|s| {
-            let y = x.conjugate(s).0.bytes();
-            let l = s.data().pos[b as usize];
-            let q = y.iter().position(|&v| v & 15 == l).unwrap() as u16;
-            u16::from(l) << 8 | q << 4 | u16::from(y[q as usize] >> 4)
-        })
-        .min()
-        .unwrap()
+/// The pair code of pieces `a` and `b` by their positions and orientations: over the frames
+/// with pivot `a`, the smallest `(label, position, orientation)` of `b` in the image. The
+/// label is always the same (0 for the opposite piece, 7 for a neighbor), so this is only
+/// `position << 4 | orientation`.
+fn pair_code(a: u8, b: u8) -> impl Fn((u8, u8), (u8, u8)) -> u8 {
+    let frames = frames_to_reference(a).map(|s| (s.perm().position(b), s.perm()));
+    let label = frames.clone().map(|(l, _)| l).min().expect("24 frames");
+    let frames: Vec<_> = frames.filter(|f| f.0 == label).map(|f| f.1).collect();
+    move |(pa, oa), (pb, ob)| {
+        // How `b` is turned once the whole puzzle is, so that `a` is solved.
+        let turned = piece_rotation(a | oa << 4, pa)
+            .inverse()
+            .compose(piece_rotation(b | ob << 4, pb));
+        let codes = frames.iter().map(|&s| {
+            let g = s.compose(turned).compose(s.inverse());
+            let p = g.position(label);
+            p << 4 | piece_byte(g, label, p) >> 4
+        });
+        codes.min().expect("some have the smallest label")
+    }
 }
 
 // The pair codes depend on the pieces' homes and positions only through the parities
-// of `a` and `pa` and the difference `pa ^ pb` (checked by test). The label in the
-// code is constant (0 for the opposite piece, 7 for a neighbor), so a byte holds the
-// rest.
+// of `a` and `pa` and the difference `pa ^ pb` (checked by test).
 
 #[inline(always)]
 fn parities(a: u8, pa: u8) -> usize {
@@ -336,44 +336,29 @@ fn neighbor_index(a: u8, pa: u8, oa: u8, axis: usize, pb: u8, ob: u8) -> usize {
 
 static KEY_TABLES: LazyLock<KeyTables> = LazyLock::new(|| {
     let mut pivot = [[0u16; 24]; 16];
-    let mut count = [0usize; 16];
     let mut slots = [0u8; N_SYMMETRIES];
     let mut by_slots = [[u16::MAX; 256]; 16];
-    for s in Symmetry::all() {
-        let pos = &s.data().pos;
-        let h = pos.iter().position(|&q| q == 15).unwrap();
-        pivot[h][count[h]] = s.0;
-        count[h] += 1;
-        let mut packed = 0u8;
-        for i in 0..4 {
-            let j = (pos[h ^ 1 << i] ^ 15).trailing_zeros() as u8;
-            debug_assert_eq!(pos[h ^ 1 << i] ^ 15, 1 << j);
-            packed |= j << (2 * i);
+    for h in 0..16 {
+        for (pivot, s) in pivot[h].iter_mut().zip(frames_to_reference(h as u8)) {
+            // The neighbor across an axis goes across where that axis goes.
+            let packed = (0..4).fold(0, |packed, i| packed | s.perm().perm()[i] << (2 * i));
+            *pivot = s.0;
+            slots[s.index()] = packed;
+            by_slots[h][usize::from(packed)] = s.0;
         }
-        slots[s.index()] = packed;
-        by_slots[h][packed as usize] = s.0;
     }
     // Three bytes of padding, for 32-bit gathers.
     let mut opposite = vec![0; 4 * 16 * 144 + 3];
     let mut neighbor = vec![0; 4 * 4 * 16 * 144 + 3];
-    let byte = |code: u16, label: u16| {
-        assert_eq!(code >> 8, label, "pair code label");
-        code as u8
-    };
     for a in [15, 14] {
-        for pa in [15, 14] {
-            for m in 1..16u8 {
-                let pb = pa ^ m;
-                for oa in 0..12u8 {
-                    for ob in 0..12u8 {
-                        opposite[opposite_index(a, pa, oa, pb, ob)] =
-                            byte(pair_code_exact(a, pa, oa, a ^ 15, pb, ob), 0);
-                        for axis in 0..4 {
-                            neighbor[neighbor_index(a, pa, oa, axis, pb, ob)] =
-                                byte(pair_code_exact(a, pa, oa, a ^ 1 << axis, pb, ob), 7);
-                        }
-                    }
-                }
+        let of_opposite = pair_code(a, a ^ 15);
+        let of_neighbor: [_; 4] = std::array::from_fn(|axis| pair_code(a, a ^ 1 << axis));
+        for i in 0..2 * 15 * 144u16 {
+            let (pa, m, oa, ob) = (14 + i / 2160, 1 + i / 144 % 15, i / 12 % 12, i % 12);
+            let [pa, pb, oa, ob] = [pa, pa ^ m, oa, ob].map(|x| x as u8);
+            opposite[opposite_index(a, pa, oa, pb, ob)] = of_opposite((pa, oa), (pb, ob));
+            for (axis, code) in of_neighbor.iter().enumerate() {
+                neighbor[neighbor_index(a, pa, oa, axis, pb, ob)] = code((pa, oa), (pb, ob));
             }
         }
     }
@@ -623,7 +608,7 @@ impl Cube {
 /// one side. So for neighbors `a` and `b` (homes differing in `axis`) with frames `A`
 /// and `B`, what every symmetry preserves is the triple of `axis`, `A⁻¹` of the
 /// difference of their positions, and `A⁻¹ B`, up to renaming the axes. There are 39
-/// such triples; tested against [`pair_code_exact`].
+/// such triples; tested against [`pair_code`].
 ///
 /// Permutations are written as their indices in [`PERMS`], `4 s + k`.
 struct HashTables {
@@ -800,6 +785,22 @@ mod key_tests {
         assert_eq!(sum, 0xf6c3_969a_5393_a96a);
     }
 
+    /// Saved tables and seeded scrambles also depend on what each move is and does.
+    #[test]
+    fn moves_and_cell_hashes_stay_the_same() {
+        let mut moves = 0xcbf2_9ce4_8422_2325u64;
+        let (mut x, mut cells) = (Cube::SOLVED, 0u64);
+        for m in Move::all() {
+            let [inverse, order] = [m.inverse().index() as u8, m.order()];
+            for b in m.cube().bytes().into_iter().chain([inverse, order]) {
+                moves = (moves ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+            x = x.apply(m);
+            cells = (0..4).fold(cells, |k, axis| k.rotate_left(1) ^ x.cell_hash(axis));
+        }
+        assert_eq!((moves, cells), (7060973199057927277, 13855629307628514915));
+    }
+
     /// The formula for neighbors tells apart exactly what the exact codes do.
     #[test]
     fn hash_values_match_pair_codes() {
@@ -890,14 +891,14 @@ mod key_tests {
             let pb = (pa + rng.random_range(1..16u8)) & 15;
             let (oa, ob) = (rng.random_range(0..12u8), rng.random_range(0..12u8));
             assert_eq!(
-                pair_code_exact(a, pa, oa, a ^ 15, pb, ob),
-                u16::from(t.opposite[opposite_index(a, pa, oa, pb, ob)]),
+                pair_code(a, a ^ 15)((pa, oa), (pb, ob)),
+                t.opposite[opposite_index(a, pa, oa, pb, ob)],
                 "{a} {pa} {oa} {pb} {ob}"
             );
             let axis = rng.random_range(0..4);
             assert_eq!(
-                pair_code_exact(a, pa, oa, a ^ 1 << axis, pb, ob),
-                0x700 | u16::from(t.neighbor[neighbor_index(a, pa, oa, axis, pb, ob)]),
+                pair_code(a, a ^ 1 << axis)((pa, oa), (pb, ob)),
+                t.neighbor[neighbor_index(a, pa, oa, axis, pb, ob)],
                 "{a} {pa} {oa} {axis} {pb} {ob}"
             );
         }

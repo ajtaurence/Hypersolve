@@ -259,19 +259,20 @@ impl PhaseOne {
             }
             from = to;
         }
-        t.down = near
-            .iter()
-            .map(|&r| {
-                let to = t.step(r);
-                bits(u128::MAX >> (128 - N_MOVES))
-                    .filter(|&i| t.tail_index.get(to.0[i]).is_some())
-                    .fold(0, |a, i| a | 1 << i)
-            })
-            .collect();
+        t.within4 = Index::new(near.iter().copied());
+        // Every start of a tail is within 3, so what is a move before it is within 4.
+        let mut down = vec![0; near.len()];
+        for &start in &starts {
+            let before = t.step(start);
+            for m in Move::all() {
+                let i = t.within4.get(before.0[m.inverse().index()]);
+                down[i.expect("within 4") as usize] |= 1 << m.index();
+            }
+        }
+        t.down = down.into();
         for &r in &near {
             t.near[(near_hash(r) >> 5) as usize] |= 1 << (near_hash(r) & 31);
         }
-        t.within4 = Index::new(near.iter().copied());
         t
     }
 

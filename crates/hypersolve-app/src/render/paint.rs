@@ -8,7 +8,7 @@
 
 use eframe::egui::{self, Color32, CursorIcon, PointerButton, Sense, Stroke};
 use hypersolve_core::Face;
-use hypersolve_core::oracle::Oracle;
+use hypersolve_core::Puzzle;
 use hypersolve_core::stickers::{N_STICKERS, Painting, sticker_side};
 
 use super::geometry::{Camera, Look, Projector, Quad, pick, project, sticker_cell};
@@ -56,14 +56,14 @@ impl Area {
 #[derive(Debug)]
 pub struct PaintView {
     /// The painted puzzle, turned as a whole.
-    held: Oracle,
+    held: Puzzle,
     quads: Vec<Quad>,
 }
 
 impl Default for PaintView {
     fn default() -> Self {
         PaintView {
-            held: Oracle::SOLVED,
+            held: Puzzle::SOLVED,
             quads: Vec::new(),
         }
     }
@@ -141,7 +141,7 @@ impl PaintView {
         }
         if response.double_clicked() && hovered.is_none() {
             *camera = Camera::default();
-            self.held = Oracle::SOLVED;
+            self.held = Puzzle::SOLVED;
         }
 
         let look = Look {
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn a_click_paints_a_sticker_a_piece_or_a_cell() {
-        let solved = Oracle::SOLVED.stickers();
+        let solved = Puzzle::SOLVED.stickers();
         for (area, n) in [
             (Area::Sticker, 1),
             (Area::Piece, 4),

@@ -1,12 +1,12 @@
 //! The Details window: everything known about one end of the problem.
 
 use eframe::egui;
-use hypersolve_core::oracle::Oracle;
+use hypersolve_core::Puzzle;
 use hypersolve_core::symmetry::Symmetry;
 use hypersolve_core::{Cube, Twist};
 
 use crate::problem::Endpoint;
-use crate::tools::{self, Analysis, ORDER_LIMIT};
+use crate::tools::{self, Analysis};
 
 /// Facts about a state.
 #[derive(Clone, Debug)]
@@ -15,7 +15,7 @@ struct StateFacts {
     solved: bool,
     index: u128,
     odd: bool,
-    order: Option<u64>,
+    order: usize,
     /// How many of the 384 symmetries leave it unchanged (up to rotation).
     symmetries: usize,
     /// Distinct states in its class (symmetric images and their inverses; of 768).
@@ -27,12 +27,12 @@ struct StateFacts {
 }
 
 impl StateFacts {
-    fn of(o: &Oracle) -> StateFacts {
-        let cube = o.to_cube();
+    fn of(o: &Puzzle) -> StateFacts {
+        let cube = o.cube();
         // The symmetries that take a state to this one.
         let ways = |c: Cube| Symmetry::all().filter(move |&s| c.conjugate(s).0 == cube);
         StateFacts {
-            exactly_solved: *o == Oracle::SOLVED,
+            exactly_solved: *o == Puzzle::SOLVED,
             solved: o.is_solved(),
             index: cube.index(),
             odd: cube.permutation_parity(),
@@ -48,7 +48,7 @@ impl StateFacts {
 /// Facts by what they are about (some take a while to work out).
 #[derive(Debug, Default)]
 pub struct Details {
-    cache: Option<(Oracle, Vec<Twist>, StateFacts, Analysis)>,
+    cache: Option<(Puzzle, Vec<Twist>, StateFacts, Analysis)>,
 }
 
 /// A row of facts: name, value, and a tooltip (empty for none).
@@ -86,7 +86,6 @@ fn show(ui: &mut egui::Ui, f: &StateFacts, twists: Option<&Analysis>) {
     // Titled groups of (name, value, tooltip) rows, shown in one grid.
     let mut sections: Vec<(&str, Vec<Fact>)> = Vec::new();
     let yes_no = |b: bool| if b { "Yes" } else { "No" }.to_owned();
-    let order = |o: Option<u64>| o.map_or(format!("over {ORDER_LIMIT}"), |k| k.to_string());
     if let Some(a) = twists {
         let mut length = a.twists.to_string();
         if a.rotations > 0 {
@@ -110,7 +109,11 @@ fn show(ui: &mut egui::Ui, f: &StateFacts, twists: Option<&Analysis>) {
                     },
                     "",
                 ),
-                ("Order", order(a.order), "Repetitions that return to solved"),
+                (
+                    "Order",
+                    a.order.to_string(),
+                    "Repetitions that return to solved",
+                ),
             ],
         ));
     }
@@ -138,7 +141,7 @@ fn show(ui: &mut egui::Ui, f: &StateFacts, twists: Option<&Analysis>) {
             ),
             (
                 "Order",
-                order(f.order),
+                f.order.to_string(),
                 "Repetitions of a sequence reaching it that return to solved",
             ),
         ],

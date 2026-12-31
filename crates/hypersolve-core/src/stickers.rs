@@ -5,19 +5,18 @@
 //! along axis `a` (on the cell [`sticker_side`]). A color is named by the cell it
 //! belongs to when solved, so a [`Face`].
 //!
-//! - [`Oracle::stickers`] and [`Oracle::from_stickers`] convert between a physical
-//!   state and its colors, with errors that say what is wrong and where.
+//! - [`Puzzle::stickers`] and [`Puzzle::from_stickers`] convert between a puzzle
+//!   and its colors, with errors that say what is wrong and where.
 //! - [`deduce`] takes a partial painting and fills in every sticker whose color is
 //!   forced by the rest: by its own piece, by which pieces are left, and by the
 //!   parity and twist rules.
 
 use std::fmt;
 
-use crate::geometry::{
-    Axis, Face, N_POSITIONS, SignedPerm, position_index, position_name, position_vector,
-};
-use crate::goal::{BYTES, Goal, NONE, homes, in_some_state};
-use crate::oracle::{Oracle, piece_rotation};
+use crate::Cube;
+use crate::geometry::{Axis, Face, N_POSITIONS, SignedPerm, position_name};
+use crate::goal::{Goal, NONE, choices, homes, in_some_state};
+use crate::puzzle::{Pose, Puzzle, piece_byte, piece_rotation};
 
 pub const N_STICKERS: usize = 64;
 
@@ -34,31 +33,46 @@ pub const fn sticker(p: u8, axis: usize) -> usize {
 
 /// The cell sticker `i` lies on.
 pub fn sticker_side(i: usize) -> Face {
-    let (p, a) = ((i / 4) as u8, i % 4);
-    Face::from_axis(Axis::ALL[a], position_vector(p)[a] > 0)
+    Face::at(Axis::ALL[i % 4], (i / 4) as u8)
 }
 
 /// Where sticker `i` of a solved puzzle is in `state`.
-pub fn place(state: &Oracle, i: usize) -> usize {
-    let g = state.pieces[i / 4];
-    let side = Face::from_vector(g.apply(sticker_side(i).vector())).expect("a cell");
-    let p = position_index(g.apply(position_vector((i / 4) as u8)));
-    sticker(p, side.axis().index())
+pub fn place(state: &Puzzle, i: usize) -> usize {
+    let g = state.piece((i / 4) as u8);
+    let side = g.face(sticker_side(i));
+    sticker(g.position((i / 4) as u8), side.axis().index())
 }
 
 /// The colors a piece with rotation `g` shows at position `p`, by axis: the color on
 /// axis `a` is the home side that `g` turned to face out along `a`.
 pub(crate) fn piece_colors(g: SignedPerm, p: u8) -> [Face; 4] {
     let inv = g.inverse();
-    std::array::from_fn(|a| {
-        Face::from_vector(inv.apply(sticker_side(sticker(p, a)).vector()))
-            .expect("a signed permutation maps faces to faces")
-    })
+    std::array::from_fn(|a| inv.face(sticker_side(sticker(p, a))))
 }
 
-/// The home position of the piece with rotation `g` at position `p`.
-pub(crate) fn home(g: SignedPerm, p: u8) -> u8 {
-    position_index(g.inverse().apply(position_vector(p)))
+/// The rotation of the piece that shows `colors` at position `p`, by axis, if there is one:
+/// it turns the cell of each color to where that is seen.
+fn piece_showing(colors: [Face; 4], p: u8) -> Option<SignedPerm> {
+    let (mut perm, mut neg) = ([0; 4], 0);
+    for (a, color) in colors.into_iter().enumerate() {
+        let from = color.axis().index();
+        perm[from] = a as u8;
+        neg |= u8::from(color.sign() != sticker_side(sticker(p, a)).sign()) << from;
+    }
+    // Two colors of an axis leave another out.
+    let axes = colors.iter().fold(0u8, |m, c| m | 1 << c.axis().index());
+    let g = SignedPerm::new(perm, neg).filter(|_| axes == 0b1111)?;
+    g.is_rotation().then_some(g)
+}
+
+/// The color of every sticker of a puzzle with this pose.
+fn pose_colors(pose: &Pose) -> Colors {
+    std::array::from_fn(|i| {
+        let p = (i / 4) as u8;
+        piece_rotation(pose[i / 4], p)
+            .inverse()
+            .face(sticker_side(i))
+    })
 }
 
 /// Why stickers do not describe a state.
@@ -122,52 +136,42 @@ impl StickerError {
     }
 }
 
-impl Oracle {
+impl Puzzle {
     /// The color of every sticker.
     pub fn stickers(&self) -> Colors {
-        let mut out = [Face::R; N_STICKERS];
-        for h in 0..N_POSITIONS as u8 {
-            let g = self.pieces[h as usize];
-            let p = self.position_of(h);
-            for (a, c) in piece_colors(g, p).into_iter().enumerate() {
-                out[sticker(p, a)] = c;
-            }
-        }
-        out
+        pose_colors(&self.pose())
     }
 
     /// The state with these colors, if a real puzzle can show them.
-    pub fn from_stickers(colors: &Colors) -> Result<Oracle, StickerError> {
+    pub fn from_stickers(colors: &Colors) -> Result<Puzzle, StickerError> {
         for color in Face::ALL {
             let count = colors.iter().filter(|&&c| c == color).count();
             if count != 8 {
                 return Err(StickerError::ColorCount { color, count });
             }
         }
-        let mut o = Oracle::SOLVED;
+        let mut pose = [0; N_POSITIONS];
         let mut at = [None; N_POSITIONS];
         for p in 0..N_POSITIONS as u8 {
             let want: [Face; 4] = std::array::from_fn(|a| colors[sticker(p, a)]);
-            let g = *SignedPerm::rotations()
-                .iter()
-                .find(|&&g| piece_colors(g, p) == want)
-                .ok_or(StickerError::ImpossiblePiece { position: p })?;
-            let h = home(g, p);
+            let g = piece_showing(want, p).ok_or(StickerError::ImpossiblePiece { position: p })?;
+            let h = g.inverse().position(p);
             if let Some(q) = at[h as usize] {
                 return Err(StickerError::DuplicatePiece { positions: [q, p] });
             }
             at[h as usize] = Some(p);
-            o.pieces[h as usize] = g;
+            pose[usize::from(p)] = piece_byte(g, h, p);
         }
-        check(&o)?;
-        Ok(o)
+        let puzzle = Puzzle::from_pose(&pose);
+        check(&puzzle.cube())?;
+        Ok(puzzle)
     }
 }
 
-/// Whether twists can reach `o` (whose pieces are all distinct).
-fn check(o: &Oracle) -> Result<(), StickerError> {
+/// Whether twists can reach `cube` (whose pieces are all distinct).
+fn check(cube: &Cube) -> Result<(), StickerError> {
     use crate::cube::InvalidCube;
-    match o.to_cube().validate() {
+    match cube.validate() {
         Ok(()) => Ok(()),
         Err(InvalidCube::OddPermutation) => Err(StickerError::SwappedPieces),
         Err(InvalidCube::TwistedOrientation) => Err(StickerError::TwistedPiece),
@@ -227,12 +231,9 @@ pub fn deduce(painting: &Painting) -> Deduction {
     }
     // The colors each sticker has in some matching state, as bit masks.
     let mut possible = [0u8; N_STICKERS];
-    for (p, b) in (0..N_POSITIONS as u8).flat_map(|p| (0..BYTES as u8).map(move |b| (p, b))) {
-        if pieces[usize::from(p)][usize::from(b & 15)] >> (b >> 4) & 1 == 1 {
-            for (a, f) in piece_colors(piece_rotation(b, p), p)
-                .into_iter()
-                .enumerate()
-            {
+    for (p, pieces) in (0..).zip(&pieces) {
+        for (g, _) in choices(p, pieces) {
+            for (a, f) in piece_colors(g, p).into_iter().enumerate() {
                 possible[sticker(p, a)] |= 1 << f as u8;
             }
         }
@@ -247,7 +248,7 @@ pub fn deduce(painting: &Painting) -> Deduction {
 
 fn full_problem(painting: &Painting) -> StickerError {
     let colors: Colors = std::array::from_fn(|i| painting[i].expect("full"));
-    Oracle::from_stickers(&colors)
+    Puzzle::from_stickers(&colors)
         .err()
         .unwrap_or(StickerError::NoState)
 }
@@ -255,23 +256,27 @@ fn full_problem(painting: &Painting) -> StickerError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::twist::{Layer, Twist, cell_twists};
+    use crate::A4;
+    use crate::cube::THEN_BYTE;
+    use crate::twist::Twist;
     use std::time::{Duration, Instant};
 
-    fn scrambled(n: usize, seed: usize) -> Oracle {
-        let mut all = Vec::new();
-        for f in Face::ALL {
-            for &(rot, _) in cell_twists(f) {
-                for layer in [Layer::This, Layer::Both] {
-                    all.push(Twist::new(f, rot, layer).unwrap());
-                }
-            }
-        }
-        let mut o = Oracle::SOLVED;
+    fn scrambled(n: usize, seed: usize) -> Puzzle {
+        let cells = Face::ALL.into_iter().flat_map(Twist::all);
+        let all: Vec<Twist> = cells.flat_map(|t| [t, t.whole()]).collect();
+        let mut o = Puzzle::SOLVED;
         for i in 0..n {
             o.twist(all[(i * 37 + seed * 101 + 11) % all.len()]);
         }
         o
+    }
+
+    /// `o` with the piece at position 7 turned by a third in place.
+    fn twisted_piece(o: &Puzzle) -> Pose {
+        let third = (0..12).filter_map(A4::new).find(|a| a.c3() == 1).unwrap();
+        let mut pose = o.pose();
+        pose[7] = THEN_BYTE[usize::from(third.index())][usize::from(pose[7])];
+        pose
     }
 
     fn painting(colors: &Colors) -> Painting {
@@ -280,7 +285,7 @@ mod tests {
 
     #[test]
     fn solved_stickers_match_their_cells() {
-        let s = Oracle::SOLVED.stickers();
+        let s = Puzzle::SOLVED.stickers();
         for (i, &c) in s.iter().enumerate() {
             assert_eq!(c, sticker_side(i));
         }
@@ -291,7 +296,7 @@ mod tests {
         for seed in 0..30 {
             let o = scrambled(25, seed);
             let colors = o.stickers();
-            assert_eq!(Oracle::from_stickers(&colors), Ok(o));
+            assert_eq!(Puzzle::from_stickers(&colors), Ok(o));
             for i in 0..N_STICKERS {
                 assert_eq!(colors[place(&o, i)], sticker_side(i));
             }
@@ -307,7 +312,7 @@ mod tests {
         let mut c = good;
         c.swap(sticker(5, 0), sticker(5, 1));
         assert_eq!(
-            Oracle::from_stickers(&c),
+            Puzzle::from_stickers(&c),
             Err(StickerError::ImpossiblePiece { position: 5 })
         );
 
@@ -315,48 +320,21 @@ mod tests {
         let mut c = good;
         c[sticker(2, 3)] = c[sticker(2, 3)].opposite();
         assert!(matches!(
-            Oracle::from_stickers(&c),
+            Puzzle::from_stickers(&c),
             Err(StickerError::ColorCount { .. })
         ));
 
-        // One piece twisted in place (a third turn about its own corner).
-        let p = 7;
-        let h = (0..16).find(|&h| o.position_of(h) == p).unwrap();
-        let v = position_vector(p);
-        let turn = SignedPerm::rotations()
-            .iter()
-            .copied()
-            .find(|r| r.apply(v) == v && r.order() == 3)
-            .unwrap();
-        let mut t = o;
-        t.pieces[h as usize] = turn.compose(o.pieces[h as usize]);
+        // One piece twisted in place, or two swapped.
+        let twisted = pose_colors(&twisted_piece(&o));
         assert_eq!(
-            Oracle::from_stickers(&t.stickers()),
+            Puzzle::from_stickers(&twisted),
             Err(StickerError::TwistedPiece)
         );
-
-        // Two pieces swapped: the same rotation of 4-space can't do it alone, so
-        // build it from a state that swaps two pieces and twists nothing else.
-        let mut swapped = o;
-        let (h1, h2) = (3, 9);
-        let (p1, p2) = (o.position_of(h1), o.position_of(h2));
-        // Rotations taking each piece to the other's position, keeping its colors
-        // a real piece.
-        let find = |h: u8, to: u8| {
-            *SignedPerm::rotations()
-                .iter()
-                .find(|g| position_index(g.apply(position_vector(h))) == to)
-                .unwrap()
-        };
-        swapped.pieces[h1 as usize] = find(h1, p2);
-        swapped.pieces[h2 as usize] = find(h2, p1);
-        let err = Oracle::from_stickers(&swapped.stickers()).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                StickerError::SwappedPieces | StickerError::TwistedPiece
-            ),
-            "{err:?}"
+        let mut pose = o.pose();
+        pose.swap(3, 9);
+        assert_eq!(
+            Puzzle::from_stickers(&pose_colors(&pose)),
+            Err(StickerError::SwappedPieces)
         );
     }
 
@@ -512,17 +490,8 @@ mod tests {
         assert!(deduce(&p).problem.is_some());
         // A twisted piece, with everything painted.
         let o = scrambled(30, 2);
-        let h = (0..16).find(|&h| o.position_of(h) == 7).unwrap();
-        let v = position_vector(7);
-        let turn = SignedPerm::rotations()
-            .iter()
-            .copied()
-            .find(|r| r.apply(v) == v && r.order() == 3)
-            .unwrap();
-        let mut t = o;
-        t.pieces[h as usize] = turn.compose(o.pieces[h as usize]);
         assert_eq!(
-            deduce(&painting(&t.stickers())).problem,
+            deduce(&painting(&pose_colors(&twisted_piece(&o)))).problem,
             Some(StickerError::TwistedPiece)
         );
     }

@@ -26,10 +26,9 @@
 use std::collections::VecDeque;
 
 use eframe::egui::{self, Color32, CursorIcon, PointerButton, Pos2, Sense, Shape, Stroke};
-use hypersolve_core::geometry::Vec4;
+use hypersolve_core::Puzzle;
 use hypersolve_core::moves::rotation_twists;
-use hypersolve_core::oracle::Oracle;
-use hypersolve_core::{Face, Layer, SignedPerm, Twist};
+use hypersolve_core::{Face, Handle, SignedPerm, Twist};
 use serde::{Deserialize, Serialize};
 
 use super::geometry::{
@@ -101,7 +100,7 @@ struct Live {
 #[derive(Debug)]
 pub struct PuzzleView {
     /// The state drawn (physical), before any queued steps.
-    shown: Oracle,
+    shown: Puzzle,
     /// The camera's 4D part: the puzzle is drawn turned by this. `base` is after
     /// the queued steps, `shown_base` before them.
     base: SignedPerm,
@@ -121,7 +120,7 @@ pub struct PuzzleView {
 impl Default for PuzzleView {
     fn default() -> Self {
         PuzzleView {
-            shown: Oracle::SOLVED,
+            shown: Puzzle::SOLVED,
             base: SignedPerm::IDENTITY,
             shown_base: SignedPerm::IDENTITY,
             queue: VecDeque::new(),
@@ -146,7 +145,7 @@ pub struct View<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Target {
     /// A face of the gizmo of a cell.
-    Gizmo(Face, Vec4),
+    Gizmo(Handle),
     /// A sticker on a cell (its gizmo isn't under the pointer).
     Cell(Face),
 }
@@ -162,8 +161,8 @@ impl PuzzleView {
                 end.twist(twist);
             }
         }
-        if end != *session.oracle() {
-            self.shown = *session.oracle();
+        if end != *session.puzzle() {
+            self.shown = *session.puzzle();
             self.shown_base = self.base;
             self.queue.clear();
             self.progress = 0.0;
@@ -210,12 +209,8 @@ impl PuzzleView {
     }
 
     /// The state as drawn: `shown` turned by the camera's 4D part.
-    fn drawn(&self) -> Oracle {
-        let mut o = self.shown;
-        for t in rotation_twists(self.shown_base) {
-            o.twist(t);
-        }
-        o
+    fn drawn(&self) -> Puzzle {
+        self.shown.rotated(self.shown_base)
     }
 
     /// Records the camera's turn, if it has passed a whole-puzzle rotation: at the
@@ -296,10 +291,8 @@ impl PuzzleView {
 
     /// What is under `p`: the shown gizmo first, then the stickers.
     fn target(&self, p: Pos2) -> Option<Target> {
-        if let Some(cell) = self.cell
-            && let Some(dir) = gizmo::pick(&self.gizmo, p)
-        {
-            return Some(Target::Gizmo(cell, dir));
+        if let Some(handle) = gizmo::pick(&self.gizmo, p) {
+            return Some(Target::Gizmo(handle));
         }
         pick(&self.quads, p).map(|i| Target::Cell(sticker_cell(&self.drawn(), i)))
     }
@@ -313,22 +306,23 @@ impl PuzzleView {
         controls: &Controls,
     ) -> Option<Click> {
         let cell = match target {
-            Target::Gizmo(cell, _) | Target::Cell(cell) => cell,
+            Target::Gizmo(handle) => handle.cell(),
+            Target::Cell(cell) => cell,
         };
         if mods.command && button == PointerButton::Primary {
             return gizmo::recenter(cell).map(Click::View);
         }
-        let Target::Gizmo(cell, dir) = target else {
+        let Target::Gizmo(handle) = target else {
             return None;
         };
-        let layer = if mods.shift { Layer::Both } else { Layer::This };
         let (inverse, double) = match button {
             PointerButton::Primary => (!controls.left_click_clockwise, false),
             PointerButton::Secondary => (controls.left_click_clockwise, false),
             PointerButton::Middle => (false, true),
             _ => return None,
         };
-        gizmo::twist(cell, dir, layer, inverse, double).map(Click::Twist)
+        let twist = gizmo::twist(handle, inverse, double);
+        Some(Click::Twist(if mods.shift { twist.whole() } else { twist }))
     }
 
     /// Shows the session's puzzle, with the colors of `look` in place of a solved puzzle's. If
@@ -389,16 +383,17 @@ impl PuzzleView {
         // The gizmo follows the cell under the pointer, and stays while the pointer
         // is on it (even over another cell's stickers).
         self.cell = match target {
-            Some(Target::Gizmo(cell, _)) | Some(Target::Cell(cell)) => Some(cell),
+            Some(Target::Gizmo(handle)) => Some(handle.cell()),
+            Some(Target::Cell(cell)) => Some(cell),
             None => None,
         };
-        let hovered_dir = match target {
-            Some(Target::Gizmo(_, dir)) => Some(dir),
+        let hovered = match target {
+            Some(Target::Gizmo(handle)) => Some(handle),
             _ => None,
         };
         if response.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::AllScroll);
-        } else if hovered_dir.is_some() {
+        } else if hovered.is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
 
@@ -432,7 +427,7 @@ impl PuzzleView {
             }
             _ => Vec::new(),
         };
-        painter.extend(gizmo_shapes(&self.gizmo, hovered_dir, controls));
+        painter.extend(gizmo_shapes(&self.gizmo, hovered, controls));
     }
 }
 
@@ -494,11 +489,11 @@ fn nearest_rotation(camera: &Camera, base: SignedPerm) -> SignedPerm {
 }
 
 /// The gizmo's faces, translucent, with the one under the pointer stronger.
-fn gizmo_shapes(elements: &[Element], hovered: Option<Vec4>, controls: &Controls) -> Vec<Shape> {
+fn gizmo_shapes(elements: &[Element], hovered: Option<Handle>, controls: &Controls) -> Vec<Shape> {
     let base = controls.gizmo_opacity.clamp(0.0, 1.0);
     let mut out = Vec::new();
     for e in elements {
-        let strength = if Some(e.dir) == hovered {
+        let strength = if Some(e.handle) == hovered {
             (base * 2.5).min(0.9)
         } else {
             base
@@ -579,7 +574,7 @@ mod tests {
         view.record(session, drawn, camera);
         view.finish_all();
         assert_eq!(view.drawn(), expected);
-        assert_eq!(*session.oracle(), view.shown);
+        assert_eq!(*session.puzzle(), view.shown);
     }
 
     #[test]
@@ -631,7 +626,7 @@ mod tests {
             view.follow_camera(session, camera);
             view.finish_all();
             assert_eq!(view.drawn(), before);
-            assert_eq!(*session.oracle(), view.shown);
+            assert_eq!(*session.puzzle(), view.shown);
         };
         follow(&mut view, &mut session, &camera);
         assert!(session.timeline().is_empty());
@@ -702,7 +697,7 @@ mod tests {
         assert_eq!(view.base, SignedPerm::IDENTITY);
         view.finish_all();
         assert_eq!(view.drawn(), expected);
-        assert_eq!(*session.oracle(), view.shown);
+        assert_eq!(*session.puzzle(), view.shown);
     }
 
     /// Tessellated as egui will, every face stays within its own bounds (plus the

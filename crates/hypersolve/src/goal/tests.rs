@@ -30,9 +30,8 @@ fn until(stop: &Stop, time_limit: Option<Duration>) -> FastOptions {
 /// Some of the stickers of `cube`, held some way: by themselves, whole pieces or whole
 /// colors.
 fn goal(rng: &mut StdRng, cube: &Cube, kind: usize, keep: f64) -> Goal {
-    let mut o = Oracle::from_cube(cube);
-    o.rotate(SignedPerm::rotations()[rng.random_range(0..192)]);
-    let colors = o.stickers();
+    let turn = SignedPerm::rotations()[rng.random_range(0..192)];
+    let colors = Puzzle::from(*cube).rotated(turn).stickers();
     let pieces: [bool; 16] = std::array::from_fn(|_| rng.random_bool(keep));
     let faces: [bool; 8] = std::array::from_fn(|_| rng.random_bool(keep));
     let painting: Painting = std::array::from_fn(|i| {
@@ -53,7 +52,7 @@ fn end(cube: &Cube, path: &[Move]) -> Cube {
 /// Those of `states` that look like the goal.
 fn looks_right(goal: &Goal, states: &[Cube]) -> HashSet<Cube> {
     std::thread::scope(|s| {
-        let right = |c: &&Cube| goal.is_met(&Oracle::from_cube(c));
+        let right = |c: &&Cube| goal.is_met(&Puzzle::from(**c));
         let parts: Vec<_> = states
             .chunks(states.len().div_ceil(16))
             .map(|part| s.spawn(move || part.iter().filter(right).copied().collect()))
@@ -108,7 +107,7 @@ fn finds_the_closest_states() {
         let mut last = usize::MAX;
         solver.improve(None, &until(&stop, None), &mut |p| {
             assert!(p.len() < last && p.len() >= d);
-            let end = Oracle::from_cube(&end(&start, p));
+            let end = Puzzle::from(end(&start, p));
             assert!(goal.is_met(&end));
             last = p.len();
             stop.stop();
@@ -143,7 +142,7 @@ fn lists_what_does_not_get_there_earlier() {
         }
     }
     // One cell's pieces, which look right already.
-    let solved = Oracle::SOLVED.stickers();
+    let solved = Puzzle::SOLVED.stickers();
     for (i, colors) in goals[1].iter_mut().enumerate() {
         *colors = if i < 32 {
             1 << solved[i] as u8
@@ -164,7 +163,7 @@ fn lists_what_does_not_get_there_earlier() {
             ..OptimalOptions::default()
         });
         assert!(got.finished);
-        let met = |path: &[Move]| goal.is_met(&Oracle::from_cube(&end(&start, path)));
+        let met = |path: &[Move]| goal.is_met(&Puzzle::from(end(&start, path)));
         let first: Vec<bool> = Move::all().map(|a| met(&[a])).collect();
         let mut expected = HashSet::new();
         if met(&[]) {
@@ -218,7 +217,7 @@ fn finds_the_closest_between_goals() {
         let to = goal(&mut rng, &near, i / 9 % 3, keep);
         let towards = from.towards(&to);
         let leads = |path: &[Move]| {
-            let mut moved = Oracle::SOLVED;
+            let mut moved = Puzzle::SOLVED;
             for m in path {
                 moved.twist(m.twist());
             }
@@ -229,8 +228,7 @@ fn finds_the_closest_between_goals() {
                 for m in path {
                     end.twist(m.twist());
                 }
-                end.rotate(r);
-                assert!(to.shows(&end));
+                assert!(to.shows(&end.rotated(r)));
             }
             found.is_some()
         };
@@ -288,7 +286,7 @@ fn each_way_by_itself_finds_the_same() {
         let a = Cube::random(&mut rng);
         let b = scramble(&mut rng, a, 3);
         let mut painted = |c: &Cube, open: usize| {
-            let mut painting = Oracle::from_cube(c).stickers().map(Some);
+            let mut painting = Puzzle::from(*c).stickers().map(Some);
             for p in rand::seq::index::sample(&mut rng, 16, open) {
                 painting[4 * p..4 * p + 4].fill(None);
             }
@@ -334,7 +332,7 @@ fn each_way_by_itself_finds_the_same() {
 #[test]
 fn the_table_around_the_start_changes_nothing() {
     let mut rng = StdRng::seed_from_u64(2);
-    let solved = Oracle::SOLVED.stickers();
+    let solved = Puzzle::SOLVED.stickers();
     for (n, faces) in [
         (4, vec![]),
         (6, vec![]),
@@ -364,7 +362,7 @@ fn the_table_around_the_start_changes_nothing() {
 /// The same piece in two places.
 #[test]
 fn what_cannot_be_has_no_solver() {
-    let solved = Oracle::SOLVED.stickers();
+    let solved = Puzzle::SOLVED.stickers();
     let mut painting: Painting = [None; 64];
     for i in 0..4 {
         painting[i] = Some(solved[i]);
@@ -386,9 +384,8 @@ fn fills_in_what_is_open() {
     let mut rng = StdRng::seed_from_u64(6);
     for (n, open) in [(12, false), (12, true), (15, false)] {
         let held = |rng: &mut StdRng, state: &Cube, n: usize| {
-            let mut o = Oracle::from_cube(state);
-            o.rotate(SignedPerm::rotations()[rng.random_range(0..192)]);
-            let colors = o.stickers();
+            let turn = SignedPerm::rotations()[rng.random_range(0..192)];
+            let colors = Puzzle::from(*state).rotated(turn).stickers();
             Goal::painted(&std::array::from_fn(|i| (i / 4 < n).then_some(colors[i])))
         };
         let start = Cube::random(&mut rng);
@@ -405,13 +402,13 @@ fn fills_in_what_is_open() {
         let mut last = usize::MAX;
         let limit = Some(Duration::from_secs(20));
         solver.improve(Some(&fast), &until(&stop, limit), &mut |p| {
-            let mut moved = Oracle::SOLVED;
+            let mut moved = Puzzle::SOLVED;
             for m in p {
                 moved.twist(m.twist());
             }
             assert!(match open {
                 true => towards.start(&moved).is_some(),
-                false => to.is_met(&Oracle::from_cube(&end(&start, p))),
+                false => to.is_met(&Puzzle::from(end(&start, p))),
             });
             assert!(p.len() < last);
             last = p.len();
