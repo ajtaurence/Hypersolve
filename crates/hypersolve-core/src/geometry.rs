@@ -189,7 +189,7 @@ impl SignedPerm {
     };
 
     /// Swaps the x and y axes (a reflection).
-    pub const SWAP_XY: SignedPerm = SignedPerm {
+    pub(crate) const SWAP_XY: SignedPerm = SignedPerm {
         perm: [1, 0, 2, 3],
         neg: 0,
     };
@@ -453,13 +453,13 @@ pub fn cell_rotation(face: Face, dir: Vec4) -> Option<SignedPerm> {
 }
 
 /// The reference vertex, position 0 (RUFI).
-pub const REFERENCE_VERTEX: Vec4 = position_vector(0);
+pub(crate) const REFERENCE_VERTEX: Vec4 = position_vector(0);
 
 /// A fixed rotation taking the reference vertex to position `p`.
 ///
 /// It is the diagonal sign flip to `p`, composed with an x/y swap when that flip is
 /// a reflection. Piece orientations are measured relative to these frames.
-pub const fn position_frame(p: u8) -> SignedPerm {
+pub(crate) const fn position_frame(p: u8) -> SignedPerm {
     let x = position_vector(p);
     let mut signs = [0; 4];
     let mut i = 0;

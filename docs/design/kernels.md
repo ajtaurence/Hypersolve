@@ -33,7 +33,6 @@ checked against the oracle derivation by a test (`UPDATE_GENERATED=1` regenerate
 |---|---|---|---|
 | dependent chain of moves (DFS latency) | 8.1 ns/move | 5.8 ns/move | 6.0 ns/move |
 | `expand`: all 92 children of a state | 6.9 ns/child | 1.03 ns/child | 0.40 ns/child |
-| `then_many`: one move on a batch | 4.7 ns/state | 0.84 ns/state | 0.31 ns/state |
 
 The chain is latency-bound, so the tiers converge there; the SIMD tiers differ in
 throughput. The scalar tier composes orientations through a 4 KB table.

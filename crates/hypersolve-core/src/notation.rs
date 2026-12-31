@@ -15,6 +15,7 @@ use std::str::FromStr;
 use std::sync::LazyLock;
 
 use crate::geometry::{Axis, Face, SignedPerm, Vec4, cell_rotation};
+use crate::moves::shortest_rotations;
 use crate::twist::{Direction, Layer, PRINT_ORDER, Twist};
 
 /// A twist notation.
@@ -144,7 +145,7 @@ fn plane_rotation(a: usize, b: usize, half: bool) -> SignedPerm {
 
 /// Every plane rotation by name: quarter turns `ab` (both orders), then half turns
 /// `ab2`.
-fn plane_rotations() -> Vec<(String, SignedPerm)> {
+fn plane_rotations() -> Vec<(SignedPerm, String)> {
     let mut out = Vec::new();
     for half in [false, true] {
         for (a, &la) in AXIS_LETTERS.iter().enumerate() {
@@ -156,7 +157,7 @@ fn plane_rotations() -> Vec<(String, SignedPerm)> {
                 if half {
                     name.push('2');
                 }
-                out.push((name, plane_rotation(a, b, half)));
+                out.push((plane_rotation(a, b, half), name));
             }
         }
     }
@@ -169,30 +170,9 @@ fn plane_rotations() -> Vec<(String, SignedPerm)> {
 /// `r` is a reflection.
 pub fn format_rotation(r: SignedPerm) -> String {
     static NAMES: LazyLock<HashMap<SignedPerm, String>> = LazyLock::new(|| {
-        let planes = plane_rotations();
-        let mut names = HashMap::from([(SignedPerm::IDENTITY, String::new())]);
-        let mut frontier = vec![SignedPerm::IDENTITY];
-        // Breadth first, so each rotation gets a shortest spelling.
-        while !frontier.is_empty() {
-            let mut next = Vec::new();
-            for r in frontier {
-                for (name, p) in &planes {
-                    let q = p.compose(r);
-                    if !names.contains_key(&q) {
-                        let prefix = &names[&r];
-                        let spelled = if prefix.is_empty() {
-                            name.clone()
-                        } else {
-                            format!("{prefix} {name}")
-                        };
-                        names.insert(q, spelled);
-                        next.push(q);
-                    }
-                }
-            }
-            frontier = next;
-        }
-        names
+        let shortest = shortest_rotations(&plane_rotations());
+        let names = shortest.into_iter().map(|(r, names)| (r, names.join(" ")));
+        names.collect()
     });
     NAMES.get(&r).expect("a rotation, not a reflection").clone()
 }

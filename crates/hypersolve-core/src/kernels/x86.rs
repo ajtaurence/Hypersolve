@@ -151,15 +151,6 @@ fn expand_x_impl(c: &Cube, out: &mut [Cube; N_MOVES]) {
     }
 }
 
-#[inline]
-#[target_feature(enable = "ssse3")]
-fn then_many_x_impl(states: &mut [Cube], b: &Cube) {
-    let bx = load(b);
-    for s in states {
-        *s = store(then_x(load(s), bx));
-    }
-}
-
 impl Kernel for Ssse3 {
     const NAME: &'static str = "ssse3";
 
@@ -179,12 +170,6 @@ impl Kernel for Ssse3 {
     fn expand(self, c: &Cube, out: &mut [Cube; N_MOVES]) {
         // SAFETY: as above.
         unsafe { expand_x_impl(c, out) }
-    }
-
-    #[inline]
-    fn then_many(self, states: &mut [Cube], b: &Cube) {
-        // SAFETY: as above.
-        unsafe { then_many_x_impl(states, b) }
     }
 }
 
@@ -223,22 +208,6 @@ fn then_batch_impl(a: &Cube, bs: &[Cube], out: &mut [Cube]) {
     }
     for (b, o) in b_rest.iter().zip(o_rest) {
         *o = store(then_x(ax, load(b)));
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-fn then_many_impl(states: &mut [Cube], b: &Cube) {
-    let bx = load(b);
-    let bz = _mm512_broadcast_i32x4(bx);
-    let (chunks, rest) = states.as_chunks_mut::<4>();
-    for chunk in chunks {
-        let p = chunk.as_mut_ptr().cast::<__m512i>();
-        // SAFETY: the chunk is four contiguous 16-byte states.
-        unsafe { _mm512_storeu_si512(p, then_z(_mm512_loadu_si512(p), bz)) };
-    }
-    for s in rest {
-        *s = store(then_x(load(s), bx));
     }
 }
 
@@ -297,12 +266,6 @@ impl Kernel for Avx512 {
     fn expand(self, c: &Cube, out: &mut [Cube; N_MOVES]) {
         // SAFETY: as above.
         unsafe { expand_impl(c, out) }
-    }
-
-    #[inline]
-    fn then_many(self, states: &mut [Cube], b: &Cube) {
-        // SAFETY: as above.
-        unsafe { then_many_impl(states, b) }
     }
 }
 

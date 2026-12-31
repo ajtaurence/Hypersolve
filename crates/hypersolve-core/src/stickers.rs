@@ -12,12 +12,12 @@
 //!   parity and twist rules.
 
 use std::fmt;
-use std::time::{Duration, Instant};
 
 use crate::geometry::{
     Axis, Face, N_POSITIONS, SignedPerm, position_index, position_name, position_vector,
 };
-use crate::oracle::Oracle;
+use crate::goal::{BYTES, Goal, NONE, homes, in_some_state};
+use crate::oracle::{Oracle, piece_rotation};
 
 pub const N_STICKERS: usize = 64;
 
@@ -182,141 +182,13 @@ pub struct Deduction {
     pub colors: Painting,
     /// Why no state matches the painting, if none does.
     pub problem: Option<StickerError>,
-    /// Whether the search finished everywhere. If not (it gave up on some very
-    /// open cases), a few forced stickers may have been left blank; nothing filled in
-    /// is ever wrong.
-    pub exact: bool,
 }
-
-/// A piece choice at a position: its rotation and its home.
-type Choice = (SignedPerm, u8);
-
-/// The rotations each position could hold each piece in: `[position][home]`.
-type ByHome = [[Vec<SignedPerm>; N_POSITIONS]; N_POSITIONS];
-
-/// Whether every open position can get its own piece: a perfect matching between
-/// positions and the pieces each could hold (`masks`), by augmenting paths.
-pub(crate) fn has_matching(masks: &[u16]) -> bool {
-    fn augment(p: usize, masks: &[u16], seen: &mut u16, owner: &mut [Option<usize>; 16]) -> bool {
-        let mut m = masks[p] & !*seen;
-        while m != 0 {
-            let h = m.trailing_zeros() as usize;
-            m &= m - 1;
-            *seen |= 1 << h;
-            if owner[h].is_none_or(|q| augment(q, masks, seen, owner)) {
-                owner[h] = Some(p);
-                return true;
-            }
-        }
-        false
-    }
-    let mut owner = [None; 16];
-    (0..masks.len()).all(|p| augment(p, masks, &mut 0, &mut owner))
-}
-
-/// Searches for a state agreeing with the candidates, with distinct pieces that
-/// twists can reach.
-struct Search<'a> {
-    by_home: &'a ByHome,
-    /// The pieces each position could hold.
-    homes: [u16; N_POSITIONS],
-    chosen: [Option<Choice>; N_POSITIONS],
-    used: u16,
-    nodes: usize,
-    deadline: Instant,
-}
-
-impl Search<'_> {
-    fn new(by_home: &ByHome, deadline: Instant) -> Search<'_> {
-        Search {
-            by_home,
-            homes: std::array::from_fn(|p| {
-                (0..16)
-                    .filter(|&h| !by_home[p][h].is_empty())
-                    .fold(0, |m, h| m | 1 << h)
-            }),
-            chosen: [None; N_POSITIONS],
-            used: 0,
-            nodes: 0,
-            deadline,
-        }
-    }
-
-    fn choose(&mut self, p: usize, c: Choice) {
-        self.chosen[p] = Some(c);
-        self.used |= 1 << c.1;
-    }
-
-    fn unchoose(&mut self, p: usize) {
-        if let Some((_, h)) = self.chosen[p].take() {
-            self.used &= !(1 << h);
-        }
-    }
-
-    /// `Some(true)` with `chosen` complete if a state exists, `Some(false)` if none
-    /// does, `None` if time ran out.
-    fn run(&mut self) -> Option<bool> {
-        self.nodes += 1;
-        if self.nodes.is_multiple_of(64) && Instant::now() > self.deadline {
-            return None;
-        }
-        let open: Vec<usize> = (0..N_POSITIONS)
-            .filter(|&p| self.chosen[p].is_none())
-            .collect();
-        if open.is_empty() {
-            let mut o = Oracle::SOLVED;
-            for c in self.chosen.iter().flatten() {
-                o.pieces[c.1 as usize] = c.0;
-            }
-            return Some(check(&o).is_ok());
-        }
-        let masks: Vec<u16> = open.iter().map(|&p| self.homes[p] & !self.used).collect();
-        if !has_matching(&masks) {
-            return Some(false);
-        }
-        // The open position with the fewest choices left.
-        let options = |i: usize| {
-            let (p, mut m, mut n) = (open[i], masks[i], 0);
-            while m != 0 {
-                n += self.by_home[p][m.trailing_zeros() as usize].len();
-                m &= m - 1;
-            }
-            n
-        };
-        let i = (0..open.len()).min_by_key(|&i| options(i)).expect("open");
-        let (p, m) = (open[i], masks[i]);
-        for h in 0..N_POSITIONS as u8 {
-            if m >> h & 1 == 0 {
-                continue;
-            }
-            for k in 0..self.by_home[p][h as usize].len() {
-                let g = self.by_home[p][h as usize][k];
-                self.choose(p, (g, h));
-                match self.run() {
-                    Some(false) => self.unchoose(p),
-                    Some(true) => return Some(true),
-                    None => {
-                        self.unchoose(p);
-                        return None;
-                    }
-                }
-            }
-        }
-        Some(false)
-    }
-}
-
-/// How long [`deduce`] may search. Real paintings take a few milliseconds; this
-/// keeps contrived ones from stalling a UI (some forced colors are then left blank).
-const TIME_LIMIT: Duration = Duration::from_millis(40);
 
 /// Fills in every sticker whose color is forced by the painted ones.
 pub fn deduce(painting: &Painting) -> Deduction {
-    let deadline = Instant::now() + TIME_LIMIT;
     let mut out = Deduction {
         colors: *painting,
         problem: None,
-        exact: true,
     };
     // No color more than 8 times.
     for color in Face::ALL {
@@ -326,18 +198,9 @@ pub fn deduce(painting: &Painting) -> Deduction {
             return out;
         }
     }
-    // The pieces each position could hold, given its own painted stickers.
-    let mut by_home: ByHome = std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
-    for p in 0..N_POSITIONS as u8 {
-        for &g in SignedPerm::rotations() {
-            let colors = piece_colors(g, p);
-            if (0..4).all(|a| painting[sticker(p, a)].is_none_or(|c| c == colors[a])) {
-                by_home[p as usize][home(g, p) as usize].push(g);
-            }
-        }
-    }
-    let homes = Search::new(&by_home, deadline).homes;
-    if let Some(p) = (0..N_POSITIONS).find(|&p| homes[p] == 0) {
+    let allowed = Goal::painted(painting).allowed();
+    let homes = homes(&allowed);
+    if let Some(p) = homes.iter().position(|&h| h == 0) {
         out.problem = Some(StickerError::ImpossiblePiece { position: p as u8 });
         return out;
     }
@@ -353,72 +216,27 @@ pub fn deduce(painting: &Painting) -> Deduction {
         }
     }
 
-    // The colors seen at each sticker in some matching state, as bit masks.
+    let pieces = in_some_state(&allowed);
+    if pieces[0] == NONE {
+        out.problem = Some(match painting.iter().all(Option::is_some) {
+            // A full painting: say exactly what is wrong.
+            true => full_problem(painting),
+            false => StickerError::NoState,
+        });
+        return out;
+    }
+    // The colors each sticker has in some matching state, as bit masks.
     let mut possible = [0u8; N_STICKERS];
-    let record = |chosen: &[Option<Choice>; N_POSITIONS], possible: &mut [u8; N_STICKERS]| {
-        for (p, c) in chosen.iter().enumerate() {
-            if let Some((g, _)) = c {
-                for (a, f) in piece_colors(*g, p as u8).into_iter().enumerate() {
-                    possible[sticker(p as u8, a)] |= 1 << f as u8;
-                }
-            }
-        }
-    };
-    // Every color each piece alone allows: what is shown when the search is cut
-    // short, so nothing is ever filled in unproven.
-    let allow_all = |possible: &mut [u8; N_STICKERS]| {
-        for p in 0..N_POSITIONS {
-            for g in by_home[p].iter().flatten() {
-                for (a, f) in piece_colors(*g, p as u8).into_iter().enumerate() {
-                    possible[sticker(p as u8, a)] |= 1 << f as u8;
-                }
-            }
-        }
-    };
-
-    let mut first = Search::new(&by_home, deadline);
-    match first.run() {
-        Some(true) => record(&first.chosen, &mut possible),
-        Some(false) => {
-            out.problem = Some(match painting.iter().all(Option::is_some) {
-                // A full painting: say exactly what is wrong.
-                true => full_problem(painting),
-                false => StickerError::NoState,
-            });
-            return out;
-        }
-        None => {
-            out.exact = false;
-            allow_all(&mut possible);
-        }
-    }
-
-    'questions: for p in 0..N_POSITIONS {
-        if !out.exact {
-            break;
-        }
-        for h in 0..N_POSITIONS {
-            for &g in &by_home[p][h] {
-                let colors = piece_colors(g, p as u8);
-                // Only a choice showing a color not yet seen could change anything.
-                if (0..4).all(|a| possible[sticker(p as u8, a)] >> colors[a] as u8 & 1 == 1) {
-                    continue;
-                }
-                let mut s = Search::new(&by_home, deadline);
-                s.choose(p, (g, h as u8));
-                match s.run() {
-                    Some(true) => record(&s.chosen, &mut possible),
-                    Some(false) => {}
-                    None => {
-                        out.exact = false;
-                        allow_all(&mut possible);
-                        break 'questions;
-                    }
-                }
+    for (p, b) in (0..N_POSITIONS as u8).flat_map(|p| (0..BYTES as u8).map(move |b| (p, b))) {
+        if pieces[usize::from(p)][usize::from(b & 15)] >> (b >> 4) & 1 == 1 {
+            for (a, f) in piece_colors(piece_rotation(b, p), p)
+                .into_iter()
+                .enumerate()
+            {
+                possible[sticker(p, a)] |= 1 << f as u8;
             }
         }
     }
-
     for (i, c) in out.colors.iter_mut().enumerate() {
         if c.is_none() && possible[i].count_ones() == 1 {
             *c = Some(Face::ALL[possible[i].trailing_zeros() as usize]);
@@ -438,6 +256,7 @@ fn full_problem(painting: &Painting) -> StickerError {
 mod tests {
     use super::*;
     use crate::twist::{Layer, Twist, cell_twists};
+    use std::time::{Duration, Instant};
 
     fn scrambled(n: usize, seed: usize) -> Oracle {
         let mut all = Vec::new();
@@ -471,7 +290,11 @@ mod tests {
     fn stickers_round_trip() {
         for seed in 0..30 {
             let o = scrambled(25, seed);
-            assert_eq!(Oracle::from_stickers(&o.stickers()), Ok(o));
+            let colors = o.stickers();
+            assert_eq!(Oracle::from_stickers(&colors), Ok(o));
+            for i in 0..N_STICKERS {
+                assert_eq!(colors[place(&o, i)], sticker_side(i));
+            }
         }
     }
 
@@ -564,7 +387,6 @@ mod tests {
             }
             let d = deduce(&p);
             assert_eq!((d.colors, d.problem), (painting(&good), None));
-            assert!(d.exact);
 
             // The last piece blank: the rules leave it four orientations, so its
             // stickers stay blank, but nothing else is disturbed.
@@ -632,7 +454,7 @@ mod tests {
         );
         // Five positions that must all hold one of four pieces: the four with both
         // R and U (RUFI, RUFO, RUBI, RUBO). Painting R and U on five pieces leaves
-        // no way to give each its own; the matching sees it without searching.
+        // no way to give each its own.
         let mut p = [None; N_STICKERS];
         for q in 0..5u8 {
             p[sticker(q, 0)] = Some(Face::R);
@@ -648,8 +470,7 @@ mod tests {
         );
     }
 
-    /// Random paintings (mostly impossible ones) never take much longer than the
-    /// time limit, and anything filled in agrees with what was painted.
+    /// Random paintings (mostly impossible ones) don't take long, and anything filled in agrees with what was painted.
     #[test]
     fn random_paintings_stay_fast() {
         let mut x = 12345u64;
@@ -674,7 +495,7 @@ mod tests {
                 }
             }
         }
-        assert!(worst < TIME_LIMIT * 3, "{worst:?}");
+        assert!(worst < Duration::from_millis(120), "{worst:?}");
     }
 
     #[test]

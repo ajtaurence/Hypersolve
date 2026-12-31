@@ -43,9 +43,6 @@ pub trait Kernel: Copy + Send + Sync + fmt::Debug + 'static {
     /// All 92 children: `out[i]` is `c` with generator `i` applied.
     fn expand(self, c: &Cube, out: &mut [Cube; N_MOVES]);
 
-    /// Replaces every state `s` with `s.then(b)`.
-    fn then_many(self, states: &mut [Cube], b: &Cube);
-
     /// `out[i] = a.then(bs[i])` for `i < min(bs.len(), out.len())`.
     #[inline]
     fn then_batch(self, a: &Cube, bs: &[Cube], out: &mut [Cube]) {
@@ -88,7 +85,7 @@ pub trait Kernel: Copy + Send + Sync + fmt::Debug + 'static {
         let mut out = 0;
         let mut bit = 1;
         while mask != 0 {
-            let low = mask & mask.wrapping_neg();
+            let low = mask.isolate_lowest_one();
             if x & low != 0 {
                 out |= bit;
             }

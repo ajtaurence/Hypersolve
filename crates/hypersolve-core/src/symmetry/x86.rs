@@ -46,12 +46,7 @@ static TABLES: LazyLock<Option<Tables>> = LazyLock::new(|| {
             for (p, &q) in d.pos.iter().enumerate() {
                 posinv[q as usize] = p as u8;
             }
-            [
-                d.pos,
-                posinv,
-                d.left.map(|x| h.of_s4[usize::from(x)]),
-                d.right.map(|x| h.of_s4[usize::from(x)]),
-            ]
+            [d.pos, posinv, d.left, d.right]
         })
         .collect();
     let renorm = (0..16)

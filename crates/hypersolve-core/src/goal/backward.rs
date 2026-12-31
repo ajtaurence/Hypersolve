@@ -1,10 +1,10 @@
 //! A goal as a backward search sees it.
 
-use super::pieces::{NONE, Pieces, and, brought, byte, bytes_of, rotated, rotation, turn_to_fixed};
+use super::pieces::{NONE, Pieces, and, brought, turn_to_fixed};
 use super::{ANY, Colors, FIXED, Goal};
 use crate::Cube;
 use crate::geometry::{Face, N_POSITIONS, SignedPerm};
-use crate::oracle::Oracle;
+use crate::oracle::{Oracle, piece_byte, piece_rotation};
 use crate::stickers::{piece_colors, sticker, sticker_side};
 
 /// The most ways to hold the puzzle.
@@ -132,7 +132,7 @@ impl Goal {
     /// hold, so sequences found this way need checking ([`Goal::towards`]).
     pub fn backward_from(&self, from: &Goal) -> Backward {
         let turns = SignedPerm::rotations();
-        let turn_bytes: Vec<_> = turns.iter().map(|&r| bytes_of(&rotated(r))).collect();
+        let turn_bytes: Vec<_> = turns.iter().map(|&r| Oracle::rotated(r).bytes()).collect();
         // The ways to hold `from` in which position `p` looks right.
         let holds = |from: &[Pieces; N_POSITIONS], to: &[Pieces; N_POSITIONS], p: usize| {
             let fits = |&i: &usize| and(&brought(from, turn_bytes[i][p]), &to[p]) != NONE;
@@ -173,7 +173,7 @@ impl Goal {
         let mut allowed = [[false; BYTES]; N_POSITIONS];
         for p in 0..N_POSITIONS as u8 {
             for (g, h) in goal.choices(p) {
-                allowed[p as usize][usize::from(byte(g, h, p))] = true;
+                allowed[p as usize][usize::from(piece_byte(g, h, p))] = true;
             }
         }
         let mut holds = Vec::new();
@@ -183,7 +183,7 @@ impl Goal {
             let hold = g.compose(state.pieces[h as usize].inverse());
             let mut held = state;
             held.rotate(hold);
-            let at = Cube::from_bytes_unchecked(bytes_of(&held));
+            let at = Cube::from_bytes_unchecked(held.bytes());
             for (p, matches) in matches.iter_mut().enumerate() {
                 for (b, matches) in matches.iter_mut().enumerate() {
                     // Only position `p` of the result is looked at.
@@ -277,7 +277,7 @@ impl Goal {
         for p in 0..N_POSITIONS as u8 {
             for b in 0..BYTES as u8 {
                 let h = b & 15;
-                let g = rotation(b, p);
+                let g = piece_rotation(b, p);
                 let mut state = 0u128;
                 for (a, f) in piece_colors(g, p).into_iter().enumerate() {
                     let label = labels[h as usize].iter().find(|&&c| c >> f as u8 & 1 == 1);

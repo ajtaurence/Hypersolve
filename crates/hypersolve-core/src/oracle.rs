@@ -24,7 +24,7 @@ impl Default for Oracle {
 }
 
 /// The orientation of a piece with rotation `g` from home `h`, now at position `p`.
-pub(crate) fn orientation(g: SignedPerm, h: u8, p: u8) -> A4 {
+fn orientation(g: SignedPerm, h: u8, p: u8) -> A4 {
     let o = position_frame(p)
         .inverse()
         .compose(g)
@@ -33,8 +33,21 @@ pub(crate) fn orientation(g: SignedPerm, h: u8, p: u8) -> A4 {
     A4::from_perm(o.perm()).expect("orientation is an even axis permutation")
 }
 
+/// The byte of a [`Cube`] for the piece with rotation `g` from home `h`, now at position `p`.
+pub(crate) fn piece_byte(g: SignedPerm, h: u8, p: u8) -> u8 {
+    h | orientation(g, h, p).index() << 4
+}
+
+/// The rotation of the piece that byte `b` of a [`Cube`] puts at position `p`.
+pub(crate) fn piece_rotation(b: u8, p: u8) -> SignedPerm {
+    let o = A4::new(b >> 4).expect("an orientation");
+    position_frame(p)
+        .compose(orientation_rotation(o))
+        .compose(position_frame(b & 15).inverse())
+}
+
 /// The rotation fixing the reference vertex with orientation `a`.
-pub(crate) fn orientation_rotation(a: A4) -> SignedPerm {
+fn orientation_rotation(a: A4) -> SignedPerm {
     let perm = a.perm();
     let signs: [i8; 4] =
         std::array::from_fn(|i| REFERENCE_VERTEX[perm[i] as usize] * REFERENCE_VERTEX[i]);
@@ -51,6 +64,13 @@ impl Oracle {
     pub const SOLVED: Oracle = Oracle {
         pieces: [SignedPerm::IDENTITY; N_POSITIONS],
     };
+
+    /// The solved puzzle, rotated as a whole by `r`.
+    pub fn rotated(r: SignedPerm) -> Oracle {
+        Oracle {
+            pieces: [r; N_POSITIONS],
+        }
+    }
 
     /// Current position of the piece whose home is `h`.
     pub fn position_of(&self, h: u8) -> u8 {
@@ -123,25 +143,30 @@ impl Oracle {
     pub fn to_cube(&self) -> Cube {
         let mut o = *self;
         o.normalize();
-        let mut pieces = [0; N_POSITIONS];
-        let mut orientations = [A4::IDENTITY; N_POSITIONS];
+        Cube::from_bytes_unchecked(o.bytes())
+    }
+
+    /// What is at each position, as bytes of a [`Cube`], but not normalized.
+    pub(crate) fn bytes(&self) -> [u8; N_POSITIONS] {
+        let mut bytes = [0; N_POSITIONS];
         for h in 0..N_POSITIONS as u8 {
-            let p = o.position_of(h);
-            pieces[p as usize] = h;
-            orientations[p as usize] = orientation(o.pieces[h as usize], h, p);
+            let p = self.position_of(h);
+            bytes[p as usize] = piece_byte(self.pieces[h as usize], h, p);
         }
-        Cube::from_parts_unchecked(pieces, orientations)
+        bytes
+    }
+
+    /// The state that has these [`Oracle::bytes`].
+    pub(crate) fn from_bytes(bytes: &[u8; N_POSITIONS]) -> Oracle {
+        let mut o = Oracle::SOLVED;
+        for (p, &b) in bytes.iter().enumerate() {
+            o.pieces[usize::from(b & 15)] = piece_rotation(b, p as u8);
+        }
+        o
     }
 
     pub fn from_cube(cube: &Cube) -> Oracle {
-        let mut o = Oracle::SOLVED;
-        for p in 0..N_POSITIONS as u8 {
-            let h = cube.piece_at(p);
-            o.pieces[h as usize] = position_frame(p)
-                .compose(orientation_rotation(cube.orientation_at(p)))
-                .compose(position_frame(h).inverse());
-        }
-        o
+        Oracle::from_bytes(&cube.bytes())
     }
 }
 

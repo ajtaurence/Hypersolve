@@ -20,11 +20,4 @@ impl Kernel for Scalar {
             *o = c.then(m);
         }
     }
-
-    #[inline]
-    fn then_many(self, states: &mut [Cube], b: &Cube) {
-        for s in states {
-            *s = s.then(b);
-        }
-    }
 }

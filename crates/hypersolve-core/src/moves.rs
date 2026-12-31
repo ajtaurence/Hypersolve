@@ -4,6 +4,7 @@
 //! Every cell twist then equals, up to rotation, a twist of one of the four cells that
 //! do not contain LDBO (I, R, U, F), giving 4 × 23 = 92 generators in STM.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -158,7 +159,7 @@ impl fmt::Display for Move {
 /// `frame` is the rotation of the physical puzzle relative to the normalized state:
 /// physical = `frame` applied to normalized. It is updated in place. Returns the
 /// generator to apply to the normalized state, or `None` for a whole-puzzle rotation.
-pub fn normalize_twist(frame: &mut SignedPerm, t: Twist) -> Option<Move> {
+pub(crate) fn normalize_twist(frame: &mut SignedPerm, t: Twist) -> Option<Move> {
     // The twist as seen in the normalized frame.
     let back = frame.inverse();
     let n = back.apply(t.face().vector());
@@ -193,34 +194,39 @@ pub fn to_moves(twists: impl IntoIterator<Item = Twist>) -> (Vec<Move>, SignedPe
 
 /// A shortest sequence of whole-puzzle rotations (`{1-2}` twists) equal to `rot`.
 pub fn rotation_twists(rot: SignedPerm) -> Vec<Twist> {
-    static TABLE: LazyLock<Vec<(SignedPerm, Vec<Twist>)>> = LazyLock::new(|| {
-        let singles: Vec<Twist> = [Face::R, Face::U, Face::F, Face::O]
+    static TABLE: LazyLock<HashMap<SignedPerm, Vec<Twist>>> = LazyLock::new(|| {
+        let singles: Vec<(SignedPerm, Twist)> = [Face::R, Face::U, Face::F, Face::O]
             .into_iter()
             .flat_map(|f| cell_twists(f).iter().map(move |&(r, _)| (f, r)))
             .map(|(f, r)| Twist::new(f, r, Layer::Both).unwrap())
+            .map(|t| (t.rotation(), t))
             .collect();
-        let mut table: Vec<(SignedPerm, Vec<Twist>)> = vec![(SignedPerm::IDENTITY, vec![])];
-        let mut frontier = table.clone();
-        while table.len() < 192 {
-            let mut next = Vec::new();
-            for (r, seq) in &frontier {
-                for t in &singles {
-                    // Doing `seq` then `t` rotates by `t ∘ r`.
-                    let r2 = t.rotation().compose(*r);
-                    if !table.iter().chain(&next).any(|(x, _)| *x == r2) {
-                        let mut seq2 = seq.clone();
-                        seq2.push(*t);
-                        next.push((r2, seq2));
-                    }
-                }
-            }
-            table.extend(next.iter().cloned());
-            frontier = next;
-        }
-        table
+        shortest_rotations(&singles)
     });
     assert!(rot.is_rotation());
-    TABLE.iter().find(|(r, _)| *r == rot).unwrap().1.clone()
+    TABLE[&rot].clone()
+}
+
+/// The shortest sequence of `steps`, which turn as given, for each rotation they reach: the
+/// first in the order of `steps`.
+pub(crate) fn shortest_rotations<T: Clone>(
+    steps: &[(SignedPerm, T)],
+) -> HashMap<SignedPerm, Vec<T>> {
+    let mut found = HashMap::from([(SignedPerm::IDENTITY, Vec::new())]);
+    let mut queue = VecDeque::from([SignedPerm::IDENTITY]);
+    while let Some(r) = queue.pop_front() {
+        for (step, name) in steps {
+            // Doing the sequence, then the step.
+            let next = step.compose(r);
+            if !found.contains_key(&next) {
+                let mut sequence = found[&r].clone();
+                sequence.push(name.clone());
+                found.insert(next, sequence);
+                queue.push_back(next);
+            }
+        }
+    }
+    found
 }
 
 /// Merges adjacent generators on the same cell and drops ones that cancel.

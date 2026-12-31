@@ -1,4 +1,3 @@
-use super::pieces::{bytes_of, rotated};
 use super::*;
 use crate::moves::rotation_twists;
 use crate::{A4, Cube, Move};
@@ -8,7 +7,7 @@ use rand::{Rng, SeedableRng};
 #[test]
 fn rotations_are_even() {
     for &r in SignedPerm::rotations() {
-        let bytes = bytes_of(&rotated(r));
+        let bytes = Oracle::rotated(r).bytes();
         let turned: u32 = bytes
             .iter()
             .map(|b| u32::from(A4::new(b >> 4).unwrap().c3()))
@@ -48,6 +47,7 @@ fn finds_a_state_if_there_is_one() {
         }
     }
     assert_eq!(some_state(&pieces), None);
+    assert_eq!(in_some_state(&pieces), [NONE; N_POSITIONS]);
 
     let mut rng = rand::rngs::StdRng::seed_from_u64(4);
     for _ in 0..200 {
@@ -62,8 +62,16 @@ fn finds_a_state_if_there_is_one() {
             }
         }
         let state = some_state(&pieces).expect("the one it is around");
+        let kept = in_some_state(&pieces);
+        for (p, h, o) in (0..16 * 16 * 12).map(|i| (i / 192, i / 12 % 16, i % 12)) {
+            let mut one = pieces;
+            one[p] = NONE;
+            one[p][h] = pieces[p][h] & 1 << o;
+            let fits = some_state(&one).is_some();
+            assert_eq!(kept[p][h] >> o & 1 == 1, fits);
+        }
         assert!(state.to_cube().validate().is_ok());
-        for (p, b) in bytes_of(&state).into_iter().enumerate() {
+        for (p, b) in state.bytes().into_iter().enumerate() {
             assert_ne!(pieces[p][usize::from(b & 15)] >> (b >> 4) & 1, 0);
         }
     }
@@ -102,7 +110,7 @@ fn fills_in_what_is_open() {
     for _ in 0..200 {
         let state = any.random(&mut rng).unwrap();
         assert!(state.to_cube().validate().is_ok());
-        for (p, b) in bytes_of(&state).into_iter().enumerate() {
+        for (p, b) in state.bytes().into_iter().enumerate() {
             seen.insert((p, b));
         }
     }
@@ -123,10 +131,10 @@ fn counts_the_ways_to_fill_in() {
         let all = fillings.all(ways).unwrap();
         assert!(fillings.all(ways - 1).is_none());
         assert!(all.iter().all(|s| s.to_cube().validate().is_ok()));
-        let all: std::collections::HashSet<_> = all.iter().map(bytes_of).collect();
+        let all: std::collections::HashSet<_> = all.iter().map(Oracle::bytes).collect();
         assert_eq!(all.len(), ways);
         for _ in 0..100 {
-            assert!(all.contains(&bytes_of(&fillings.random(&mut rng).unwrap())));
+            assert!(all.contains(&fillings.random(&mut rng).unwrap().bytes()));
         }
     }
     assert!(Goal::new([ANY; N_STICKERS]).fillings().all(5000).is_none());

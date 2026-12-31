@@ -221,7 +221,7 @@ impl Cube {
 
 /// `THEN_BYTE[o][s]` is byte `s` (piece and orientation) with its orientation
 /// left-multiplied by `o`. Sized 16 × 256 so lookups need no bounds checks.
-static THEN_BYTE: [[u8; 256]; 16] = {
+pub(crate) static THEN_BYTE: [[u8; 256]; 16] = {
     let mut t = [[0; 256]; 16];
     let mut o = 0;
     while o < 12 {

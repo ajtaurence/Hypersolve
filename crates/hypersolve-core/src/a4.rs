@@ -73,7 +73,7 @@ pub const MUL: [[u8; 12]; 12] = {
 };
 
 /// `INV[a]` is the index of `a⁻¹`.
-pub const INV: [u8; 12] = {
+pub(crate) const INV: [u8; 12] = {
     let mut table = [0; 12];
     let mut a = 0;
     while a < 12 {
@@ -92,7 +92,7 @@ pub const INV: [u8; 12] = {
 /// `K4_ROT[4·c + k]` is the K4 part of `c ∘ k ∘ c⁻¹` (conjugating K4 by the C3
 /// element `c`). With it, `(k₁∘c₁)(k₂∘c₂) = (k₁ ⊕ K4_ROT[4·c₁ + k₂]) ∘ (c₁ + c₂)`, which
 /// SIMD kernels evaluate with two 16-entry byte shuffles. Entries 12..16 are padding.
-pub const K4_ROT: [u8; 16] = {
+pub(crate) const K4_ROT: [u8; 16] = {
     let mut t = [0; 16];
     let mut c = 0;
     while c < 3 {
@@ -108,7 +108,7 @@ pub const K4_ROT: [u8; 16] = {
 };
 
 /// `C3_ADD[4·c₁ + c₂] = (c₁ + c₂) mod 3`.
-pub const C3_ADD: [u8; 16] = {
+pub(crate) const C3_ADD: [u8; 16] = {
     let mut t = [0; 16];
     let mut i = 0;
     while i < 12 {

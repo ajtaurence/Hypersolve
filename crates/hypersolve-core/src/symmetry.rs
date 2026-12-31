@@ -21,7 +21,7 @@ use crate::a4::A4;
 use crate::cube::Cube;
 use crate::geometry::{N_POSITIONS, SignedPerm, position_frame, position_index, position_vector};
 use crate::moves::Move;
-use crate::oracle::orientation_rotation;
+use crate::oracle::{Oracle, piece_rotation};
 use crate::twist::Twist;
 
 /// Number of frames.
@@ -37,58 +37,46 @@ impl fmt::Debug for Symmetry {
     }
 }
 
-/// S4 = all axis permutations; indices `0..12` are A4 (same indices as [`A4`]) and
-/// `12..24` are the odd permutations `(0 1) ∘ a`.
-struct S4 {
-    mul: [[u8; 24]; 24],
-    inv: [u8; 24],
+/// A permutation of the axes.
+type Perm = [u8; 4];
+
+/// See [`PERMS`] and [`HashTables`].
+const TAU: Perm = [1, 0, 2, 3];
+
+fn compose(a: Perm, b: Perm) -> Perm {
+    b.map(|x| a[usize::from(x)])
 }
 
-/// The axis permutation with S4 index `i`.
-fn s4_perm(i: u8) -> [u8; 4] {
-    let a = A4::new(i % 12).unwrap().perm();
-    if i < 12 {
-        a
-    } else {
-        a.map(|x| [1, 0, 2, 3][x as usize])
-    }
-}
-
-static S4_TABLES: LazyLock<S4> = LazyLock::new(|| {
-    let perms: Vec<[u8; 4]> = (0..24).map(s4_perm).collect();
-    let index = |p: [u8; 4]| perms.iter().position(|&q| q == p).unwrap() as u8;
-    let mut mul = [[0; 24]; 24];
-    let mut inv = [0; 24];
-    for a in 0..24 {
-        for b in 0..24 {
-            let (pa, pb) = (perms[a], perms[b]);
-            mul[a][b] = index(pb.map(|x| pa[x as usize]));
-            if mul[a][b] == 0 {
-                inv[a] = b as u8;
-            }
-        }
-    }
-    S4 { mul, inv }
+/// All axis permutations, `k ∘ s` at `4 s + k` for the members `k` of K4 and `s` of S3, so
+/// that those of [`A4`] come first with the same indices. The odd members of S3 are those that
+/// keep the axis that its C3 keeps.
+static PERMS: LazyLock<Vec<Perm>> = LazyLock::new(|| {
+    let even = A4::ALL.map(A4::perm);
+    let kept = (0..4).find(|&i| even[4][i] == i as u8).unwrap();
+    let odd = even.iter().map(|&a| compose(TAU, a));
+    let odd = odd.filter(|p| p[kept] == kept as u8);
+    let s3 = even.iter().copied().step_by(4).chain(odd);
+    s3.flat_map(|s| (0..4).map(move |k| compose(even[k], s)))
+        .collect()
 });
 
-fn s4_index(perm: [u8; 4]) -> u8 {
-    match A4::from_perm(perm) {
-        Some(a) => a.index(),
-        None => {
-            // perm = (0 1) ∘ a  =>  a = (0 1) ∘ perm.
-            let a = perm.map(|x| [1, 0, 2, 3][x as usize]);
-            12 + A4::from_perm(a).unwrap().index()
-        }
-    }
+/// The index of `p` in [`PERMS`].
+fn perm_index(p: Perm) -> u8 {
+    PERMS.iter().position(|&q| q == p).unwrap() as u8
 }
+
+/// The product of two [`PERMS`], by index.
+static PERM_MUL: LazyLock<[[u8; 24]; 24]> = LazyLock::new(|| {
+    std::array::from_fn(|a| std::array::from_fn(|b| perm_index(compose(PERMS[a], PERMS[b]))))
+});
 
 struct SymData {
     perm: SignedPerm,
     /// Position `p` maps to `pos[p]`.
     pos: [u8; N_POSITIONS],
-    /// S4 index of `α(p) = c_{σp}⁻¹ ∘ S ∘ c_p`.
+    /// Index in [`PERMS`] of `α(p) = c_{σp}⁻¹ ∘ S ∘ c_p`.
     left: [u8; N_POSITIONS],
-    /// S4 index of `α(h)⁻¹`.
+    /// Index of `α(h)⁻¹`.
     right: [u8; N_POSITIONS],
 }
 
@@ -103,13 +91,17 @@ static SYMMETRIES: LazyLock<Vec<SymData>> = LazyLock::new(|| {
                     .inverse()
                     .compose(s)
                     .compose(position_frame(p as u8));
-                s4_index(a.perm())
+                perm_index(a.perm())
             });
             SymData {
                 perm: s,
                 pos,
                 left: alpha,
-                right: alpha.map(|a| S4_TABLES.inv[a as usize]),
+                right: alpha.map(|a| {
+                    (0..24)
+                        .find(|&b| PERM_MUL[usize::from(a)][usize::from(b)] == 0)
+                        .unwrap()
+                }),
             }
         })
         .collect()
@@ -121,20 +113,8 @@ static RENORMALIZE: LazyLock<Vec<[(Cube, SignedPerm); 12]>> = LazyLock::new(|| {
     (0..16u8)
         .map(|p| {
             std::array::from_fn(|o| {
-                let g15 = position_frame(p)
-                    .compose(orientation_rotation(A4::new(o as u8).unwrap()))
-                    .compose(position_frame(15).inverse());
-                let w = g15.inverse();
-                let mut bytes = [0; 16];
-                for src in 0..16u8 {
-                    let q = position_index(w.apply(position_vector(src)));
-                    let beta = position_frame(q)
-                        .inverse()
-                        .compose(w)
-                        .compose(position_frame(src));
-                    bytes[q as usize] = src | A4::from_perm(beta.perm()).unwrap().index() << 4;
-                }
-                (Cube::from_bytes_unchecked(bytes), w)
+                let w = piece_rotation(15 | (o as u8) << 4, p).inverse();
+                (Cube::from_bytes_unchecked(Oracle::rotated(w).bytes()), w)
             })
         })
         .collect()
@@ -210,7 +190,7 @@ impl Cube {
     /// solutions of `self` to solutions of the result (see the module docs).
     pub fn conjugate(&self, s: Symmetry) -> (Cube, SignedPerm) {
         let d = s.data();
-        let s4 = &S4_TABLES.mul;
+        let mul = &*PERM_MUL;
         let src = self.bytes();
         let mut raw = [0u8; 16];
         let mut ref_pos = 0;
@@ -219,7 +199,7 @@ impl Cube {
             let (h, o) = ((b & 15) as usize, (b >> 4) as usize);
             let q = d.pos[p];
             let h2 = d.pos[h];
-            let o2 = s4[s4[d.left[p] as usize][o] as usize][d.right[h] as usize];
+            let o2 = mul[mul[d.left[p] as usize][o] as usize][d.right[h] as usize];
             debug_assert!(o2 < 12);
             raw[q as usize] = h2 | o2 << 4;
             if h2 == 15 {
@@ -521,7 +501,7 @@ impl Cube {
     }
 
     /// [`Cube::class_hash`] without SIMD (the same result).
-    pub fn class_hash_scalar(&self) -> u64 {
+    pub(crate) fn class_hash_scalar(&self) -> u64 {
         self.hash_scalar(None)
     }
 
@@ -645,11 +625,8 @@ impl Cube {
 /// difference of their positions, and `A⁻¹ B`, up to renaming the axes. There are 39
 /// such triples; tested against [`pair_code_exact`].
 ///
-/// Permutations are written as codes `4 s + k`, a product of a member `k` of K4 and a
-/// member `s` of S3.
+/// Permutations are written as their indices in [`PERMS`], `4 s + k`.
 struct HashTables {
-    /// The codes of the S4 indices.
-    of_s4: [u8; 24],
     /// The frame, by `position odd << 5 | home odd << 4 | orientation`.
     frame: [u8; 64],
     inverse: [u8; 64],
@@ -666,9 +643,6 @@ struct HashTables {
     /// The value of a triple, by `form << 4 | difference`: below 128.
     value: [u8; 128],
 }
-
-/// See [`HashTables`].
-const TAU: [u8; 4] = [1, 0, 2, 3];
 
 impl HashTables {
     #[inline(always)]
@@ -696,29 +670,19 @@ impl HashTables {
 }
 
 static HASH_TABLES: LazyLock<HashTables> = LazyLock::new(|| {
-    type P = [u8; 4];
-    let compose = |a: P, b: P| b.map(|x| a[usize::from(x)]);
-    let invert = |a: P| {
+    let invert = |a: Perm| {
         let mut r = [0; 4];
         for (i, &x) in a.iter().enumerate() {
             r[usize::from(x)] = i as u8;
         }
         r
     };
-    let apply = |p: P, d: u8| (0..4).fold(0, |r, i| r | (d >> i & 1) << p[i]);
-    let k4: Vec<P> = (0..4).map(s4_perm).collect();
-    let c3 = [0, 4, 8].map(s4_perm);
-    let fixed = (0..4).find(|&i| c3[1][i] == i as u8).unwrap();
-    let odd = (12..24).map(s4_perm).filter(|p| p[fixed] == fixed as u8);
-    let s3: Vec<P> = c3.into_iter().chain(odd).collect();
-    let perms: Vec<P> = s3
-        .iter()
-        .flat_map(|&s| k4.iter().map(move |&k| compose(k, s)))
-        .collect();
-    let code = |p: P| perms.iter().position(|&q| q == p).unwrap() as u8;
+    let apply = |p: Perm, d: u8| (0..4).fold(0, |r, i| r | (d >> i & 1) << p[i]);
+    let (perms, code) = (&*PERMS, perm_index);
+    let k4 = &perms[..4];
+    let s3: Vec<Perm> = perms.iter().copied().step_by(4).collect();
 
     let mut t = HashTables {
-        of_s4: std::array::from_fn(|i| code(s4_perm(i as u8))),
         frame: [0; 64],
         inverse: [0; 64],
         act: [0; 64],
@@ -756,8 +720,8 @@ static HASH_TABLES: LazyLock<HashTables> = LazyLock::new(|| {
         }
     }
     // The least pair of the axis and `r` over all renamings is the standard form.
-    let rename = |g: P, axis: usize, r: P| (g[axis], compose(compose(g, r), invert(g)));
-    let mut forms: Vec<(u8, P)> = Vec::new();
+    let rename = |g: Perm, axis: usize, r: Perm| (g[axis], compose(compose(g, r), invert(g)));
+    let mut forms: Vec<(u8, Perm)> = Vec::new();
     for axis in 0..4 {
         for (i, &r) in perms.iter().enumerate() {
             let g = *perms.iter().min_by_key(|&&g| rename(g, axis, r)).unwrap();
@@ -823,6 +787,18 @@ fn sort4(mut v: [u8; 4]) -> [u8; 4] {
 mod key_tests {
     use super::*;
     use rand::{Rng, SeedableRng};
+
+    /// Saved tables hold these hashes, so they must never change.
+    #[test]
+    fn class_hashes_stay_the_same() {
+        let mut sum = Cube::SOLVED.class_hash();
+        let mut x = Cube::SOLVED;
+        for i in 0..1000u32 {
+            x = x.apply(Move::new(((i * i + 7) % 92) as u8).unwrap());
+            sum = sum.rotate_left(1) ^ x.class_hash();
+        }
+        assert_eq!(sum, 0xf6c3_969a_5393_a96a);
+    }
 
     /// The formula for neighbors tells apart exactly what the exact codes do.
     #[test]

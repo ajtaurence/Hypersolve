@@ -39,18 +39,6 @@ fn kernels(c: &mut Criterion) {
             })
         });
         g.finish();
-
-        // Throughput: one move applied to a batch of states.
-        let mut g = c.benchmark_group("then_many");
-        g.throughput(Throughput::Elements(states.len() as u64));
-        g.bench_function(K::NAME, |b| {
-            let mut batch = states.to_vec();
-            b.iter(|| {
-                k.then_many(&mut batch, Move::new(5).unwrap().cube());
-                black_box(&batch);
-            })
-        });
-        g.finish();
     }
 
     run(c, Scalar, &states, &moves);

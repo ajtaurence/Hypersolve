@@ -9,15 +9,14 @@ mod pieces;
 mod tests;
 
 use crate::geometry::{Face, N_POSITIONS, SignedPerm, position_index, position_vector};
-use crate::oracle::Oracle;
-use crate::stickers::{
-    N_STICKERS, Painting, has_matching, home, piece_colors, sticker, sticker_side,
-};
+use crate::oracle::{Oracle, piece_byte};
+use crate::stickers::{N_STICKERS, Painting, home, piece_colors, sticker, sticker_side};
 
 pub use backward::{BYTES, Backward, HoldSet, Keys};
 pub use pieces::{Fillings, Towards};
 
-use pieces::{NONE, Pieces, byte, homes, some_state, turn_to_fixed};
+pub(crate) use pieces::{NONE, Pieces, homes, in_some_state};
+use pieces::{some_state, turn_to_fixed};
 
 /// The position that the solver's moves don't touch.
 const FIXED: u8 = 15;
@@ -108,23 +107,17 @@ impl Goal {
         }
     }
 
-    /// The pieces each position may hold in some state that looks right, or at least with
-    /// pieces that go to different positions everywhere.
+    /// The pieces each position holds in the states that look right.
     fn pieces(&self) -> [Pieces; N_POSITIONS] {
+        in_some_state(&self.allowed())
+    }
+
+    /// The pieces each position may hold, whatever is at the others.
+    pub(crate) fn allowed(&self) -> [Pieces; N_POSITIONS] {
         let mut pieces = [NONE; N_POSITIONS];
         for (p, pieces) in pieces.iter_mut().enumerate() {
             for (g, h) in self.choices(p as u8) {
-                pieces[usize::from(h)] |= 1 << (byte(g, h, p as u8) >> 4);
-            }
-        }
-        let homes = homes(&pieces);
-        for (p, pieces) in pieces.iter_mut().enumerate() {
-            for (h, orientations) in pieces.iter_mut().enumerate() {
-                let mut homes = homes;
-                homes[p] &= 1 << h;
-                if !has_matching(&homes) {
-                    *orientations = 0;
-                }
+                pieces[usize::from(h)] |= 1 << (piece_byte(g, h, p as u8) >> 4);
             }
         }
         pieces

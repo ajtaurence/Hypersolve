@@ -41,15 +41,6 @@ fn check<K: Kernel>(k: K) {
         );
         assert_eq!(k.pext(x, m), Scalar.pext(x, m), "{} pext", K::NAME);
     }
-    for len in 0..13 {
-        let b = Cube::random(&mut rng);
-        let start = rng.random_range(0..states.len() - len);
-        let mut fast = states[start..start + len].to_vec();
-        let mut slow = fast.clone();
-        k.then_many(&mut fast, &b);
-        Scalar.then_many(&mut slow, &b);
-        assert_eq!(fast, slow, "{} len {len}", K::NAME);
-    }
 }
 
 #[test]
