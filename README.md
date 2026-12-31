@@ -20,8 +20,9 @@ as a desktop app and a Rust library.
   usually something like 12 to 17: proving much more is out of reach.
 - **Goes from any state to any other**, not only to solved. Shortening a sequence is
   one case of that.
-- **Makes random-state scrambles** from a seed that anyone can check them against
-  (library only for now).
+- **Solves partial goals**: paint only the stickers that matter, at either end or both, to
+  solve just some pieces or find algorithms for a pattern.
+- **Makes random-state scrambles** from a seed that anyone can check them against.
 
 Lengths are in the slice-turn metric (STM): any twist of one cell is one move, and
 rotating the whole puzzle is free.
@@ -117,14 +118,9 @@ The [design notes](docs/design/README.md) have the details and measurements.
 | `crates/hypersolve` | The solvers and scrambles |
 | `crates/hypersolve-app` | The desktop app |
 
-## Goals
+## Planned
 
-- **Partial goals**: several colors for one sticker, such as for orienting pieces, and
-  shorter paths to goals far away.
 - **Restricted moves**: search with only the twists you allow.
-- **[Hyperspeedcube](https://hypercubing.xyz/software/hyperspeedcube/) logs**: import a
-  solve, and see where it could have been shorter.
-- **Better bounds** for random states, from above and below.
 
 ## Development
 

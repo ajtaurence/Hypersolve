@@ -134,4 +134,3 @@ Without that it would stay as far off as the drag that recorded the rotation end
   pieces. The solver takes any set of colors; painting them needs a design.
 - **Limiting the moves allowed.** Filtering results is easy; searching that way needs
   tables for those moves.
-- Importing Hyperspeedcube logs, and showing the distance at each step of a solve.
