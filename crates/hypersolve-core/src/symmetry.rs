@@ -233,23 +233,11 @@ impl Cube {
         )
     }
 
-    /// The conjugate `S X S⁻¹`, renormalized, without its frame: the same state as
-    /// `self.conjugate(s).0`, with vector instructions where available.
-    #[inline]
-    pub fn image(&self, s: Symmetry) -> Cube {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(t) = x86::Tables::get() {
-            // SAFETY: the tables exist only if the CPU has the features.
-            return unsafe { x86::conjugate(t, self, s.0) };
-        }
-        self.conjugate(s).0
-    }
-
     /// The canonical representative of this state's class under all 384 frames and
     /// inversion: the conjugate with the smallest [`Cube::to_u128`].
     ///
-    /// This is the brute-force definition (768 conjugations); faster equivalent keys
-    /// are a later optimization.
+    /// This is the brute-force definition (768 conjugations). [`Cube::class_hash`] is a
+    /// much faster way to compare classes.
     pub fn canonical(&self) -> Cube {
         let inv = self.inverse();
         Symmetry::all()
@@ -521,6 +509,7 @@ impl Cube {
     /// [`Cube::cell_hash`] for several axes, in much less time than one by one.
     #[inline]
     pub fn cell_hashes<const N: usize>(&self, axes: [usize; N]) -> [u64; N] {
+        debug_assert!(axes.iter().all(|&a| a < 4));
         #[cfg(target_arch = "x86_64")]
         if x86::Tables::get().is_some() {
             // SAFETY: the tables exist only if the CPU has the features.
@@ -659,6 +648,8 @@ impl Cube {
 /// Permutations are written as codes `4 s + k`, a product of a member `k` of K4 and a
 /// member `s` of S3.
 struct HashTables {
+    /// The codes of the S4 indices.
+    of_s4: [u8; 24],
     /// The frame, by `position odd << 5 | home odd << 4 | orientation`.
     frame: [u8; 64],
     inverse: [u8; 64],
@@ -727,6 +718,7 @@ static HASH_TABLES: LazyLock<HashTables> = LazyLock::new(|| {
     let code = |p: P| perms.iter().position(|&q| q == p).unwrap() as u8;
 
     let mut t = HashTables {
+        of_s4: std::array::from_fn(|i| code(s4_perm(i as u8))),
         frame: [0; 64],
         inverse: [0; 64],
         act: [0; 64],

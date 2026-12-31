@@ -12,8 +12,7 @@ use std::arch::x86_64::*;
 use std::sync::LazyLock;
 
 use super::{
-    HASH_TABLES, KEY_TABLES, MIX, N_SYMMETRIES, Poses, RENORMALIZE, S4_TABLES, SYMMETRIES,
-    finish_hash, s4_perm,
+    HASH_TABLES, KEY_TABLES, MIX, N_SYMMETRIES, Poses, RENORMALIZE, SYMMETRIES, finish_hash,
 };
 use crate::cube::Cube;
 use crate::kernels::x86::then_x;
@@ -32,79 +31,6 @@ pub(super) struct Tables {
     renorm: Box<[Cube]>,
 }
 
-fn compose(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
-    b.map(|x| a[x as usize])
-}
-
-fn inverse(a: [u8; 4]) -> [u8; 4] {
-    let mut r = [0; 4];
-    for (i, &x) in a.iter().enumerate() {
-        r[x as usize] = i as u8;
-    }
-    r
-}
-
-/// S4 codes: the decomposition of every S4 index, and the tables.
-struct Codes {
-    of_s4: [u8; 24],
-    act: [u8; 64],
-    s3mul: [u8; 64],
-}
-
-fn codes() -> Codes {
-    let k4: Vec<[u8; 4]> = (0..4).map(s4_perm).collect();
-    // C3 part of A4: indices 0, 4, 8; they fix one axis, and S3 is its stabilizer.
-    let c3: Vec<[u8; 4]> = [0, 4, 8].iter().map(|&i| s4_perm(i)).collect();
-    let fixed = (0..4).find(|&i| c3[1][i] == i as u8).unwrap();
-    let mut s3 = c3.clone();
-    s3.extend(
-        (12..24)
-            .map(s4_perm)
-            .filter(|p| p[fixed] == fixed as u8)
-            .collect::<Vec<_>>(),
-    );
-    assert_eq!(s3.len(), 6);
-    let code = |x: [u8; 4]| -> u8 {
-        for (si, &s) in s3.iter().enumerate() {
-            let k = compose(x, inverse(s));
-            if let Some(ki) = k4.iter().position(|&q| q == k) {
-                return (4 * si + ki) as u8;
-            }
-        }
-        unreachable!("K4 ⋊ S3 covers S4")
-    };
-    let of_s4: [u8; 24] = std::array::from_fn(|i| code(s4_perm(i as u8)));
-    for (a, &c) in of_s4.iter().enumerate().take(12) {
-        assert_eq!(c, a as u8, "A4 indices are their own codes");
-    }
-    let mut act = [0; 64];
-    let mut s3mul = [0; 64];
-    for (si, &s) in s3.iter().enumerate() {
-        for (ki, &k) in k4.iter().enumerate() {
-            let c = compose(compose(s, k), inverse(s));
-            act[4 * si + ki] = k4.iter().position(|&q| q == c).unwrap() as u8;
-        }
-        for (ti, &t) in s3.iter().enumerate() {
-            let st = compose(s, t);
-            s3mul[8 * si + ti] = 4 * s3.iter().position(|&q| q == st).unwrap() as u8;
-        }
-    }
-    // The product rule agrees with S4 multiplication.
-    let mul = |x: u8, y: u8| {
-        let k = (x & 3) ^ act[usize::from((x & 0x1c) | (y & 3))];
-        s3mul[usize::from((x & 0x1c) << 1 | y >> 2)] | k
-    };
-    for a in 0..24 {
-        for b in 0..24 {
-            assert_eq!(
-                mul(of_s4[a], of_s4[b]),
-                of_s4[usize::from(S4_TABLES.mul[a][b])]
-            );
-        }
-    }
-    Codes { of_s4, act, s3mul }
-}
-
 static TABLES: LazyLock<Option<Tables>> = LazyLock::new(|| {
     let ok = crate::kernels::level() == crate::kernels::Level::Avx512
         && is_x86_feature_detected!("avx512vbmi")
@@ -112,7 +38,7 @@ static TABLES: LazyLock<Option<Tables>> = LazyLock::new(|| {
     if !ok {
         return None;
     }
-    let c = codes();
+    let h = &*HASH_TABLES;
     let frames = (0..N_SYMMETRIES)
         .map(|f| {
             let d = &SYMMETRIES[f];
@@ -123,8 +49,8 @@ static TABLES: LazyLock<Option<Tables>> = LazyLock::new(|| {
             [
                 d.pos,
                 posinv,
-                d.left.map(|x| c.of_s4[usize::from(x)]),
-                d.right.map(|x| c.of_s4[usize::from(x)]),
+                d.left.map(|x| h.of_s4[usize::from(x)]),
+                d.right.map(|x| h.of_s4[usize::from(x)]),
             ]
         })
         .collect();
@@ -133,8 +59,8 @@ static TABLES: LazyLock<Option<Tables>> = LazyLock::new(|| {
         .collect();
     Some(Tables {
         frames,
-        act: c.act,
-        s3mul: c.s3mul,
+        act: h.act,
+        s3mul: h.s3mul,
         renorm,
     })
 });

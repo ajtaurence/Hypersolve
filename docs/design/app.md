@@ -63,8 +63,8 @@ shortest paths was asked for. Both obey the limits on path length and time. With
 length limit, the exhaustive search finishing without a path proves that none exists.
 
 For a partial goal the two run `GoalSolver::improve` and `GoalSolver::solve_with_progress`,
-with one set of tables made for the goal. The fast solver's tables are used too, but not the
-optimal solver's.
+with one set of tables made for the goal. The fast solver's tables are used too, and the
+optimal solver's if the goal leaves little open ([goals.md](goals.md)).
 
 Paths are listed in full under a heading for each length, and only as many as were asked
 for: the fast solver leaves longer ones on its way to a short one. The list (`paths.rs`)
@@ -110,8 +110,8 @@ Ctrl-click there only changes the view, since a painting has no twists to record
 
 - `problem.rs`: the ends and the problem. `search.rs`: searches and tables.
   `state.rs`: the shown session, a timeline that edits like text, with undo.
-- `panels/`: `ends`, `results`, `paint`, `timeline`, `facts` (Details), `settings`,
-  `help`. `render/`: the puzzle and its gizmo.
+- `panels/`: `ends`, `results`, `paths`, `text` (typed boxes), `paint`, `timeline`, `facts`
+  (Details), `settings`, `help`. `render/`: the puzzle and its gizmo.
 - The problem and settings are saved between runs; results are not.
 - **Screenshots:** `cargo test -p hypersolve-app screens -- --ignored` clicks through
   the main tasks with `egui_kittest` (wgpu, no window) and writes `target/screens/`.

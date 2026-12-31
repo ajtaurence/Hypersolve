@@ -32,20 +32,15 @@ pub fn apply<C: Coordinate + ?Sized, K: Kernel>(coord: &C, k: K, i: u64, m: Move
 /// Checks on random states that `coord` is well defined under `moves`, and that
 /// `rank(unrank(i)) == i`. Panics with a description on failure.
 pub fn check_well_defined<C: Coordinate + ?Sized>(coord: &C, moves: &[Move], samples: usize) {
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    let mut next = || {
-        // splitmix64
-        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = seed;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    };
-    let random_index =
-        |r: u64, r2: u64| (u128::from(r) << 64 | u128::from(r2)) % hypersolve_core::N_STATES;
-    for _ in 0..samples {
-        let c = Cube::from_index(random_index(next(), next())).unwrap();
-        let i = coord.rank(&c);
+    let states: Vec<Cube> = sample_states(samples).collect();
+    check_well_defined_on(coord, moves, &states);
+}
+
+/// Checks well-definedness and the unrank round trip on given states, for coordinates
+/// defined only on a subgroup (pass states of that subgroup and its moves).
+pub fn check_well_defined_on<C: Coordinate + ?Sized>(coord: &C, moves: &[Move], states: &[Cube]) {
+    for c in states {
+        let i = coord.rank(c);
         assert!(i < coord.size(), "{}: rank {i} out of range", coord.name());
         let rep = coord.unrank(i);
         rep.validate().expect("representative is a valid state");
@@ -66,40 +61,20 @@ pub fn check_well_defined<C: Coordinate + ?Sized>(coord: &C, moves: &[Move], sam
     }
 }
 
-/// Checks well-definedness and the unrank round trip on given states, for coordinates
-/// defined only on a subgroup (pass states of that subgroup and its moves).
-pub fn check_well_defined_on<C: Coordinate + ?Sized>(coord: &C, moves: &[Move], states: &[Cube]) {
-    for c in states {
-        let i = coord.rank(c);
-        assert!(i < coord.size(), "{}: rank {i} out of range", coord.name());
-        let rep = coord.unrank(i);
-        assert_eq!(
-            coord.rank(&rep),
-            i,
-            "{}: rank(unrank({i})) differs",
-            coord.name()
-        );
-        for &m in moves {
-            assert_eq!(
-                coord.rank(&c.apply(m)),
-                coord.rank(&rep.apply(m)),
-                "{}: not well defined under {m:?}",
-                coord.name()
-            );
-        }
-    }
-}
-
-/// Splitmix-sampled random states (deterministic).
-fn sample_states(samples: usize) -> impl Iterator<Item = Cube> {
-    let mut seed = 0x2545_f491_4f6c_dd1du64;
-    let mut next = move || {
+/// Random numbers (splitmix64), the same for the same seed.
+pub(crate) fn random(mut seed: u64) -> impl FnMut() -> u64 {
+    move || {
         seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = seed;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
-    };
+    }
+}
+
+/// Random states (deterministic).
+fn sample_states(samples: usize) -> impl Iterator<Item = Cube> {
+    let mut next = random(0x2545_f491_4f6c_dd1d);
     (0..samples).map(move |_| {
         let i = (u128::from(next()) << 64 | u128::from(next())) % hypersolve_core::N_STATES;
         Cube::from_index(i).unwrap()

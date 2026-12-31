@@ -22,8 +22,8 @@ are token types created only after runtime detection; both share the same 128-bi
 kernel. Code is written generically over
 `Kernel` and entered through `kernels::dispatch`, which instantiates the AVX-512
 version inside a `#[target_feature]` function so kernel calls inline.
-`HYPERSOLVE_KERNEL=scalar|ssse3|avx512` caps the tier (`HYPERSOLVE_FORCE_SCALAR=1`
-is a shorthand for `scalar`); CI runs the tests under every tier.
+`HYPERSOLVE_KERNEL=scalar|ssse3|avx512` caps the tier; CI runs the tests under
+every tier.
 
 Generator states, inverses and orders are generated constants (`src/generated.rs`),
 checked against the oracle derivation by a test (`UPDATE_GENERATED=1` regenerates).

@@ -23,8 +23,6 @@ fn oracle_conjugate(c: &Cube, s: SignedPerm) -> (Cube, SignedPerm) {
     let x = Oracle::from_cube(c);
     let mut y = Oracle::SOLVED;
     for h in 0..16u8 {
-        let h2 = Symmetry::from_perm(s);
-        let _ = h2;
         let image = hypersolve_core::geometry::position_index(
             s.apply(hypersolve_core::geometry::position_vector(h)),
         );

@@ -60,8 +60,9 @@ impl std::error::Error for ParseTwistError {}
 impl Notation {
     /// Guesses the notation of one twist token.
     pub fn detect(s: &str) -> Notation {
-        if s.chars()
-            .all(|c| c.is_ascii_digit() || c == ',' || c == '-')
+        if !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_digit() || c == ',' || c == '-')
         {
             Notation::Mc4d
         } else {
@@ -81,6 +82,8 @@ impl Notation {
         s.split_whitespace().map(|t| self.parse_twist(t)).collect()
     }
 
+    /// Whitespace-separated tokens that make this twist: usually one, but two for a face
+    /// half turn in MC4D notation and for some whole-puzzle rotations in standard.
     pub fn format_twist(self, t: &Twist) -> String {
         match self {
             Notation::Standard => format_standard(t),
@@ -162,7 +165,8 @@ fn plane_rotations() -> Vec<(String, SignedPerm)> {
 
 /// How a whole-puzzle rotation is written: as few plane rotations as make it
 /// (one if it is in a plane), the first such in `plane_rotations` order. Any of
-/// the 192 rotations can be written; one that fixes a cell takes at most two.
+/// the 192 rotations can be written; one that fixes a cell takes at most two. Panics if
+/// `r` is a reflection.
 pub fn format_rotation(r: SignedPerm) -> String {
     static NAMES: LazyLock<HashMap<SignedPerm, String>> = LazyLock::new(|| {
         let planes = plane_rotations();
@@ -190,7 +194,7 @@ pub fn format_rotation(r: SignedPerm) -> String {
         }
         names
     });
-    NAMES.get(&r).cloned().unwrap_or_default()
+    NAMES.get(&r).expect("a rotation, not a reflection").clone()
 }
 
 /// A plane rotation token (`xy`, `zw2`, `yx'`), if `s` is one.
@@ -223,9 +227,6 @@ fn format_standard(t: &Twist) -> String {
         return format_rotation(t.rotation());
     }
     let mut s = String::new();
-    if t.layer() == Layer::Both {
-        s.push_str("{1-2}");
-    }
     s.push(t.face().symbol());
     let d = t.direction();
     s.extend(direction_faces(d.dir).map(Face::symbol));
@@ -507,5 +508,7 @@ mod tests {
     fn detects_notation() {
         assert_eq!(parse_sequence("RU 12,1,1 {2}IF").unwrap().len(), 3);
         assert_eq!(parse_sequence("4,-1,3").unwrap()[0].layer(), Layer::Both);
+        let empty = Notation::detect("").parse_twist("");
+        assert_eq!(empty, Err(ParseTwistError::Empty));
     }
 }

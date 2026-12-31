@@ -100,9 +100,6 @@ fn dispatch_runs_selected_kernel() {
     };
     assert_eq!(name, expected);
     assert!(kernels::level() <= Level::detect());
-    if std::env::var("HYPERSOLVE_FORCE_SCALAR").is_ok_and(|v| v != "0") {
-        assert_eq!(kernels::level(), Level::Scalar);
-    }
     if let Some(cap) = std::env::var("HYPERSOLVE_KERNEL")
         .ok()
         .and_then(|n| Level::from_name(&n))

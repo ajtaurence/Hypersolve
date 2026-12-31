@@ -462,132 +462,19 @@ impl KiOPermITwist {
     }
 }
 
-/// A pattern database coordinate on H1: the ordered positions of a subset of pieces
-/// and their C3 twists, `P(15, k) · 3^k` values. Its distance under the H1 moves is a
-/// lower bound on solving an H1 state with H1 moves. Defined on H1 (K4 parts zero).
-#[derive(Clone, Debug)]
-pub struct H1Pieces {
-    pieces: Box<[u8]>,
-    name: String,
-    /// `P(15, k)`.
-    arrangements: u64,
-    pow3: u64,
-}
-
-impl H1Pieces {
-    /// A coordinate over `pieces` (distinct homes in `0..15`; at most 13, so two
-    /// pieces remain to fix permutation parity).
-    pub fn new(pieces: &[u8]) -> H1Pieces {
-        assert!(pieces.len() <= 13 && pieces.iter().all(|&p| p < 15));
-        let mut sorted = pieces.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), pieces.len(), "pieces must be distinct");
-        let k = pieces.len() as u64;
-        let name = format!(
-            "h1-pieces-{}",
-            pieces.iter().map(|p| format!("{p:x}")).collect::<String>()
-        );
-        H1Pieces {
-            pieces: pieces.into(),
-            name,
-            arrangements: (15 - k + 1..=15).product(),
-            pow3: 3u64.pow(k as u32),
-        }
-    }
-
-    pub fn pieces(&self) -> &[u8] {
-        &self.pieces
-    }
-}
-
-impl Coordinate for H1Pieces {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn size(&self) -> u64 {
-        self.arrangements * self.pow3
-    }
-
-    #[inline]
-    fn rank(&self, c: &Cube) -> u64 {
-        let b = c.bytes();
-        let mut at = [0u8; 16];
-        for (p, &x) in b.iter().enumerate() {
-            at[(x & 15) as usize] = p as u8;
-        }
-        let (mut r, mut t, mut scale, mut used) = (0u64, 0u64, 1u64, 0u32);
-        for (j, &piece) in self.pieces.iter().enumerate() {
-            let p = at[piece as usize];
-            let d = u64::from(p) - u64::from((used & ((1 << p) - 1)).count_ones());
-            used |= 1 << p;
-            r = r * (15 - j as u64) + d;
-            t += u64::from(b[p as usize] >> 6) * scale;
-            scale *= 3;
-        }
-        r * self.pow3 + t
-    }
-
-    fn unrank(&self, i: u64) -> Cube {
-        let k = self.pieces.len();
-        let (mut r, mut t) = (i / self.pow3, i % self.pow3);
-        let mut digits = vec![0u64; k];
-        for j in (0..k).rev() {
-            let base = 15 - j as u64;
-            digits[j] = r % base;
-            r /= base;
-        }
-        let mut free: Vec<u8> = (0..15).collect();
-        let mut pieces = [15u8; 16];
-        let mut ori = [A4::IDENTITY; 16];
-        let mut sum = 0;
-        for (j, &d) in digits.iter().enumerate() {
-            let p = free.remove(d as usize);
-            pieces[p as usize] = self.pieces[j];
-            let c = (t % 3) as u8;
-            t /= 3;
-            sum += c;
-            ori[p as usize] = A4::from_parts(0, c);
-        }
-        let others: Vec<u8> = (0..15).filter(|x| !self.pieces.contains(x)).collect();
-        for (&p, &x) in free.iter().zip(&others) {
-            pieces[p as usize] = x;
-        }
-        // Balance the C3 total on a piece outside the subset.
-        ori[free[0] as usize] = A4::from_parts(0, (3 - sum % 3) % 3);
-        Cube::from_parts(pieces, ori).unwrap_or_else(|_| {
-            // Odd permutation: swap two pieces outside the subset (twists stay by
-            // position, so the C3 total is unchanged).
-            pieces.swap(free[0] as usize, free[1] as usize);
-            Cube::from_parts(pieces, ori).expect("valid H1 representative")
-        })
-    }
-}
-
-/// Random states of a subgroup: random words in its moves (deterministic).
-pub fn random_words(moves: &[Move], len: usize, count: usize, seed: u64) -> Vec<Cube> {
-    let mut s = seed;
-    let mut next = move || {
-        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = s;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    };
-    (0..count)
-        .map(|_| {
-            (0..len).fold(Cube::SOLVED, |c, _| {
-                c.apply(moves[(next() % moves.len() as u64) as usize])
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coord::{check_well_defined_on, is_symmetric};
+    use crate::coord::{check_well_defined_on, is_symmetric, random};
+
+    /// Random states of a subgroup: random words in its moves.
+    fn random_words(moves: &[Move], len: usize, count: usize, seed: u64) -> Vec<Cube> {
+        let mut next = random(seed);
+        let mut word = |c: Cube, _| c.apply(moves[(next() % moves.len() as u64) as usize]);
+        (0..count)
+            .map(|_| (0..len).fold(Cube::SOLVED, &mut word))
+            .collect()
+    }
 
     #[test]
     fn move_set_sizes() {
@@ -689,26 +576,6 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         if let Some(a) = hypersolve_core::kernels::Avx512::detect() {
             assert_eq!(Batch(states.clone()).run(a), want);
-        }
-    }
-
-    #[test]
-    fn h1_pieces_coordinate() {
-        let h1 = h1_moves();
-        let states = random_words(&h1, 60, 300, 12);
-        for pieces in [&[0u8, 9, 3][..], &[8, 9, 10, 11, 12, 13], &[0, 1, 2, 3, 4]] {
-            let coord = H1Pieces::new(pieces);
-            check_well_defined_on(&coord, &h1, &states);
-            assert_eq!(
-                coord.rank(&Cube::SOLVED),
-                coord.rank(&coord.unrank(coord.rank(&Cube::SOLVED)))
-            );
-            let n = coord.size();
-            for i in (0..n).step_by((n / 2000).max(1) as usize).chain([n - 1]) {
-                let c = coord.unrank(i);
-                assert_eq!(coord.rank(&c), i);
-                assert!(in_h1(&c));
-            }
         }
     }
 

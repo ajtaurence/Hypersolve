@@ -121,16 +121,7 @@ impl DescentTable {
     ) -> Result<DescentTable, FileError> {
         let m = open(path, verify)?;
         let h = &m.header;
-        let mismatch = |why: &str| Err(FileError::Mismatch(why.to_owned()));
-        if h.kind != Kind::DescentTable {
-            return mismatch("not a descent table");
-        }
-        if h.name != name {
-            return mismatch(&format!("built for `{}`, not `{name}`", h.name));
-        }
-        if h.fingerprint != fingerprint {
-            return mismatch("built from different move or coordinate definitions");
-        }
+        h.check(Kind::DescentTable, name, fingerprint)?;
         let len = h.params[0] as usize;
         if h.payload_len != len as u64 * 8 {
             return Err(FileError::CorruptHeader);
@@ -143,21 +134,6 @@ impl DescentTable {
     #[inline(always)]
     pub fn get(&self, i: u64) -> u64 {
         self.masks()[i as usize]
-    }
-
-    /// Hints the CPU to load the mask of `i`.
-    #[inline(always)]
-    pub fn prefetch(&self, i: u64) {
-        let w = &self.masks()[i as usize];
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: prefetching is a hint; any address is allowed, and this one is valid.
-        unsafe {
-            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
-                std::ptr::from_ref(w).cast(),
-            );
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = w;
     }
 
     /// Bytes of mask data.

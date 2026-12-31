@@ -284,11 +284,6 @@ impl SignedPerm {
         SignedPerm { perm, neg }
     }
 
-    /// Conjugate `self⁻¹ ∘ x ∘ self`.
-    pub const fn conjugate(self, x: SignedPerm) -> SignedPerm {
-        self.inverse().compose(x).compose(self)
-    }
-
     /// The determinant: +1 for rotations, -1 for reflections.
     pub const fn det(self) -> i8 {
         let mut inversions = 0;

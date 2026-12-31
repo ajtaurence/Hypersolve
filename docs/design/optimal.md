@@ -113,7 +113,8 @@ now needs a class key.
 | classes, r = 6 | 116.5M classes | 548 MB | 8.5 s |
 | classes, r = 7 | ≈ 7e9 classes | ≈ 33 GB | ≈ 10 min (never built) |
 
-The radius is a choice (`OptimalConfig::ball_radius`, 4 to 7). Measured costs are in
+The solver now keeps the ball of radius 5 and a filter for 6, or 4 and 5
+(`DistanceTable`). Measured costs are in
 [app.md](app.md).
 
 ## Symmetry views and redundant sequences

@@ -43,7 +43,8 @@ bijection with `0..N_STATES` (mixed radix: even-perm rank, K4 digits, 14 C3 digi
 per cell as quarter turns, edge half turns, corner turns, face half turns.
 `moves::normalize_twist` reduces any physical twist to a generator plus a frame
 change: a twist of a cell containing LDBO equals a whole-puzzle rotation followed
-by the inverse twist of the opposite cell. Any frame is at most two `{1-2}` twists.
+by the inverse twist of the opposite cell. Any frame that fixes a cell is at most two
+plane rotations.
 
 ## Verified
 - Sphere sizes 1, 92, 6150, 381216, 23379007 for depths 0–4 (depth 4 is an ignored

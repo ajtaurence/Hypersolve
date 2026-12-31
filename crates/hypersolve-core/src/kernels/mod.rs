@@ -8,8 +8,7 @@
 //! bodies in [`Kernel::enter`]. Measured cost of forgetting: 2× on the solver's
 //! phase-2 inner loop.
 //!
-//! Set `HYPERSOLVE_KERNEL=scalar|ssse3|avx512` to cap the tier used (tests run each),
-//! or `HYPERSOLVE_FORCE_SCALAR=1` as a shorthand for `scalar`.
+//! Set `HYPERSOLVE_KERNEL=scalar|ssse3|avx512` to cap the tier used (tests run each).
 
 use std::fmt;
 use std::sync::OnceLock;
@@ -134,15 +133,12 @@ impl Level {
     }
 }
 
-/// The tier in use: the fastest supported, capped by `HYPERSOLVE_KERNEL` or
-/// `HYPERSOLVE_FORCE_SCALAR` (to anything but `0`). Decided once.
+/// The tier in use: the fastest supported, capped by `HYPERSOLVE_KERNEL`. Decided
+/// once.
 pub fn level() -> Level {
     static LEVEL: OnceLock<Level> = OnceLock::new();
     *LEVEL.get_or_init(|| {
         let mut level = Level::detect();
-        if std::env::var("HYPERSOLVE_FORCE_SCALAR").is_ok_and(|v| v != "0") {
-            level = Level::Scalar;
-        }
         if let Ok(name) = std::env::var("HYPERSOLVE_KERNEL")
             && !name.is_empty()
         {

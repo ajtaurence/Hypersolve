@@ -39,11 +39,12 @@ pub struct Avx512 {
 
 impl Avx512 {
     pub fn detect() -> Option<Avx512> {
-        // BMI2 and POPCNT are present on every AVX-512 CPU; checking them lets this
-        // tier use `pext` and hardware `count_ones`.
+        // BMI and POPCNT are present on every AVX-512 CPU; checking them lets this
+        // tier use `pext` and hardware bit counts.
         let ok = is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("bmi1")
             && is_x86_feature_detected!("bmi2")
             && is_x86_feature_detected!("popcnt");
         ok.then_some(Avx512 { _private: () })

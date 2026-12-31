@@ -224,8 +224,8 @@ Each node now carries its own rank, so a child's rank is computed once.
   into the 112 MB mask table also misses the TLB. Transparent huge pages here are
   `madvise`-only, so neither the mapping nor a plain `Vec` gets them.
   `make_resident` copies a table into anonymous memory with `MADV_HUGEPAGE`.
-  `FastTables::load` does this for every table except K4, which is probed only in
-  phase 1. Load time is 80 ms with warm files.
+  `FastTables::load_with` does this for every table, but K4 only with the two-phase search:
+  the three phases probe it only in phase 1. Load time is 80 ms with warm files.
 - **Prefetching still doesn't help.** Prefetching the survivors' masks before
   recursing measured slower (285 vs 350 Mnodes/s), whether the children were stored
   or recomputed. Two hardware threads per core already hide the misses.
@@ -334,7 +334,7 @@ Run `cargo run --release -p hypersolve --example bench_fast -- <states> <seconds
 ### Piece-subset tables for H1 (rejected)
 The idea was to prune phase 2 by the *total* remaining length, which needs a lower
 bound on the H1 → solved distance. Pattern databases of ordered positions plus C3
-twists for a subset of pieces (`H1Pieces`), built under the 44 H1 moves:
+twists for a subset of pieces, built under the 44 H1 moves:
 
 | Pieces | Radius | Mean | Size | Build |
 |---|---|---|---|---|
@@ -488,7 +488,7 @@ H1 are in H1 again.
 | 7 | 22,597,932 |
 | 8 | ≈ 4.39e8 (≈ 8.4e10 states, 2.7e-8 of H1) |
 
-There is a set for each radius up to 7, of 16-bit tags in cache lines at 85% load: 53 MB
+There is a set for each radius up to 7, of 16-bit tags in cache lines at 85% load: 56 MB
 for 7. False hits (one in about 2000 lookups) are caught by following the sets inward.
 
 **One lookup for a whole cell.** For radius 8 there is a filter (1.07 GB) of

@@ -65,7 +65,7 @@ pub fn class_key(c: &Cube) -> u64 {
 }
 
 #[inline(always)]
-fn bucket_of(key: u64, buckets: usize) -> usize {
+pub(crate) fn bucket_of(key: u64, buckets: usize) -> usize {
     (((key >> 32) * buckets as u64) >> 32) as usize
 }
 
@@ -231,13 +231,6 @@ impl ClassBall {
         }
     }
 
-    /// Hints the CPU to load the bucket of `key`.
-    #[inline(always)]
-    pub fn prefetch_key(&self, key: u64) {
-        let b = bucket_of(key, self.buckets);
-        crate::table::prefetch_word(&self.slots.as_slice()[b * BUCKET / 2]);
-    }
-
     pub fn radius(&self) -> u8 {
         self.radius
     }
@@ -295,16 +288,7 @@ impl ClassBall {
     pub fn load(path: &std::path::Path, name: &str, verify: bool) -> Result<ClassBall, FileError> {
         let m = open(path, verify)?;
         let h = &m.header;
-        let mismatch = |why: &str| Err(FileError::Mismatch(why.to_owned()));
-        if h.kind != Kind::ClassBall {
-            return mismatch("not a class ball");
-        }
-        if h.name != name {
-            return mismatch(&format!("built for `{}`, not `{name}`", h.name));
-        }
-        if h.fingerprint != fingerprint() {
-            return mismatch("built from different move or symmetry definitions");
-        }
+        h.check(Kind::ClassBall, name, fingerprint())?;
         let (radius, buckets, n_layers) = (h.params[0], h.params[1] as usize, h.params[2] as usize);
         if radius > u64::from(MAX_RADIUS)
             || buckets == 0

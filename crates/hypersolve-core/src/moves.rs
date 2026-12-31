@@ -160,8 +160,9 @@ impl fmt::Display for Move {
 /// generator to apply to the normalized state, or `None` for a whole-puzzle rotation.
 pub fn normalize_twist(frame: &mut SignedPerm, t: Twist) -> Option<Move> {
     // The twist as seen in the normalized frame.
-    let n = frame.inverse().apply(t.face().vector());
-    let rot = frame.conjugate(t.rotation());
+    let back = frame.inverse();
+    let n = back.apply(t.face().vector());
+    let rot = back.compose(t.rotation()).compose(*frame);
     if t.is_rotation() {
         *frame = frame.compose(rot);
         return None;

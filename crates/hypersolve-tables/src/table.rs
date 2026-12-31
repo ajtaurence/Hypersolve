@@ -237,21 +237,6 @@ impl DepthTable {
         self.words = self.words.resident();
     }
 
-    /// Hints that entry `i` will be read soon.
-    #[inline]
-    pub fn prefetch(&self, i: u64) {
-        let w = &self.words()[(i / self.encoding.per_word()) as usize];
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: prefetching is a hint; any address is allowed, and this one is valid.
-        unsafe {
-            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
-                std::ptr::from_ref(w).cast(),
-            );
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = w;
-    }
-
     /// The stored value at `i` (see [`Encoding`]). Hot loops should take a typed
     /// view once ([`DepthTable::nibble`], [`DepthTable::mod3`]) instead: this
     /// branches on the encoding and re-derives the storage on every call.
@@ -391,16 +376,7 @@ impl DepthTable {
         use crate::file::{FileError, Kind, open};
         let m = open(path, verify)?;
         let h = &m.header;
-        let mismatch = |why: &str| Err(FileError::Mismatch(why.to_owned()));
-        if h.kind != Kind::DepthTable {
-            return mismatch("not a depth table");
-        }
-        if h.name != name {
-            return mismatch(&format!("built for `{}`, not `{name}`", h.name));
-        }
-        if h.fingerprint != fingerprint {
-            return mismatch("built from different move or coordinate definitions");
-        }
+        h.check(Kind::DepthTable, name, fingerprint)?;
         let encoding = Encoding::from_id(h.params[1]).ok_or(FileError::CorruptHeader)?;
         let size = h.params[0];
         let n_layers = h.params[2] as usize;
@@ -436,7 +412,7 @@ impl NibbleView<'_> {
     /// Hints the CPU to load entry `i`.
     #[inline(always)]
     pub fn prefetch(self, i: u64) {
-        prefetch_word(&self.words[(i >> 4) as usize]);
+        prefetch(&self.words[(i >> 4) as usize]);
     }
 }
 
@@ -455,14 +431,8 @@ impl Mod3View<'_> {
     /// Hints the CPU to load entry `i`.
     #[inline(always)]
     pub fn prefetch(self, i: u64) {
-        prefetch_word(&self.words[(i >> 5) as usize]);
+        prefetch(&self.words[(i >> 5) as usize]);
     }
-}
-
-/// Hints the CPU to load the cache line holding `w`.
-#[inline(always)]
-pub(crate) fn prefetch_word(w: &u64) {
-    prefetch(w);
 }
 
 /// Hints the CPU to load the cache line where `w` starts.

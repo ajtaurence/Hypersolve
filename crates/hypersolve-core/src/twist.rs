@@ -142,13 +142,7 @@ impl Twist {
 
     /// The preferred spelling of this twist on its cell.
     pub fn direction(&self) -> Direction {
-        self.direction_on(self.face)
-    }
-
-    /// The spelling of this twist's rotation as a twist of `face`'s cell (`face` must be
-    /// on the same axis).
-    pub(crate) fn direction_on(&self, face: Face) -> Direction {
-        cell_twists(face)
+        cell_twists(self.face)
             .iter()
             .find(|(rot, _)| *rot == self.rot)
             .expect("every cell rotation has a spelling")

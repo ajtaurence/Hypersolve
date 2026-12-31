@@ -63,7 +63,7 @@ fn kernels(c: &mut Criterion) {
         fn run_ssse3(c: &mut Criterion, k: Ssse3, s: &[Cube], m: &[Move]) {
             run(c, k, s, m)
         }
-        #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi1,bmi2,popcnt")]
         fn run_avx512(c: &mut Criterion, k: Avx512, s: &[Cube], m: &[Move]) {
             run(c, k, s, m)
         }

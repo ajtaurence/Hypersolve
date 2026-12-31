@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use hypersolve_core::Move;
 
-use crate::ball::ExactBall;
 use crate::cell_filter::CellFilter;
 use crate::class_ball::ClassBall;
 use crate::coord::Coordinate;
@@ -82,8 +81,10 @@ impl TableStore {
         let table = build();
         if let Err(e) = save(&table, &path) {
             options.report(name, TableStage::NotSaved(&e));
+            return table;
         }
-        table
+        // From here on the file does, which the system can drop from memory.
+        load(&path).unwrap_or(table)
     }
 
     /// Takes the folder's lock, which lasts until the file is dropped, calling `waiting` if
@@ -155,28 +156,6 @@ impl TableStore {
             |path| DescentTable::load(path, name, fp, self.verify),
             || DescentTable::build(coord, moves, depth, options.threads),
             |t, path| t.save(path, name, fp),
-        )
-    }
-
-    /// The exact ball of `radius` under `moves`.
-    pub fn exact_ball(
-        &self,
-        name: &str,
-        moves: &[Move],
-        radius: u8,
-        options: BuildOptions<'_>,
-    ) -> ExactBall {
-        let file = format!("{name}-r{radius}-ball");
-        self.load_or_build(
-            &file,
-            &file,
-            options,
-            |path| match ExactBall::load(path, name, moves, self.verify)? {
-                b if b.radius() == radius => Ok(b),
-                _ => Err(FileError::Mismatch("another radius".to_owned())),
-            },
-            || ExactBall::build(moves, radius),
-            |b, path| b.save(path, name, moves),
         )
     }
 
@@ -342,14 +321,20 @@ mod tests {
             std::fs::write(&path, bad).unwrap();
             // Of any table, but nothing else.
             let left = store.dir().join("old-table.tmp123-0");
-            let other = store.dir().join("notes.tmp1");
+            let empty = store.dir().join("old-table.tmp123-1");
+            let others =
+                ["notes.tmp1", "notes.tmp-new", "notes.tmp1-2"].map(|f| store.dir().join(f));
             std::fs::write(&left, &good[..good.len() / 2]).unwrap();
-            std::fs::write(&other, "someone else's").unwrap();
+            std::fs::write(&empty, "").unwrap();
+            for other in &others {
+                std::fs::write(other, "someone else's").unwrap();
+            }
             stages.lock().unwrap().clear();
             store.class_ball("stm", 2, options);
             assert_eq!(*stages.lock().unwrap(), ["Loading", "Building"]);
             assert_eq!(std::fs::read(&path).unwrap(), good);
-            assert!(!left.exists() && other.exists());
+            assert!(!left.exists() && !empty.exists());
+            assert!(others.iter().all(|f| f.exists()));
         });
     }
 }

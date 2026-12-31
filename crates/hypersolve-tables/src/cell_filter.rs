@@ -12,7 +12,7 @@ use hypersolve_core::{Cube, Move};
 
 use crate::class_ball::{exact_layers, fingerprint, parallel_chunks};
 use crate::file::{FileError, Header, Kind, N_PARAMS, open, write};
-use crate::table::{Words, prefetch_word};
+use crate::table::{Words, prefetch as prefetch_line};
 
 /// Words in a block (a cache line).
 const BLOCK: usize = 8;
@@ -26,7 +26,7 @@ fn block_of(key: u64, words: usize) -> usize {
 /// Hints the CPU to load what [`contains`] reads for this key.
 #[inline(always)]
 pub(crate) fn prefetch(words: &[u64], key: u64) {
-    prefetch_word(&words[block_of(key, words.len())]);
+    prefetch_line(&words[block_of(key, words.len())]);
 }
 
 /// Whether the filter in `words`, with `BITS` bits a key, may hold the key.

@@ -1,18 +1,12 @@
 //! An exact ball: every state within a radius of solved, with its distance.
 //!
-//! An IDA* node with `r` or fewer moves left needs no heuristic: the ball says
-//! whether it can still be solved in time. The search then stops `r` levels short of
-//! its depth, and solutions are completed by walking down the ball's distances.
+//! The solvers use smaller tables; the tests check them against this one.
 //!
-//! States are stored whole (not symmetry-reduced) in an open-addressing table of
-//! 128-bit slots. Byte 15 of a normalized state is constant (piece LDBO at home), so
-//! a slot keeps the distance there, with bit 7 marking the slot as occupied.
+//! States are stored whole in an open-addressing table of 128-bit slots. Byte 15 of a
+//! normalized state is constant (piece LDBO at home), so a slot keeps the distance there,
+//! with bit 7 marking the slot as occupied.
 
 use hypersolve_core::{Cube, Move};
-use xxhash_rust::xxh3::xxh3_64;
-
-use crate::file::{FileError, Header, Kind, N_PARAMS, open, write};
-use crate::table::Words;
 
 const LOW120: u128 = (1 << 120) - 1;
 /// Byte 15 of every normalized state.
@@ -21,9 +15,7 @@ const OCCUPIED: u128 = 0x80;
 
 /// The states within `radius` of solved under some moves, and their distances.
 pub struct ExactBall {
-    /// Two words per slot: low then high half of the tagged state.
-    slots: Words,
-    mask: usize,
+    slots: Box<[u128]>,
     radius: u8,
     layers: Box<[u64]>,
 }
@@ -132,14 +124,8 @@ impl ExactBall {
             frontier = next;
         }
         b.compact();
-        let words = b
-            .slots
-            .iter()
-            .flat_map(|&s| [s as u64, (s >> 64) as u64])
-            .collect();
         ExactBall {
-            mask: b.slots.len() - 1,
-            slots: Words::Owned(words),
+            slots: b.slots,
             radius,
             layers: layers.into(),
         }
@@ -149,25 +135,18 @@ impl ExactBall {
     #[inline]
     pub fn get(&self, c: &Cube) -> Option<u8> {
         let key = c.to_u128() & LOW120;
-        let words = self.slots.as_slice();
-        let mut i = slot_of(key, self.mask);
+        let mask = self.slots.len() - 1;
+        let mut i = slot_of(key, mask);
         loop {
-            let s = u128::from(words[2 * i]) | u128::from(words[2 * i + 1]) << 64;
+            let s = self.slots[i];
             if s == 0 {
                 return None;
             }
             if s & LOW120 == key {
                 return Some((s >> 120) as u8 & 0x7f);
             }
-            i = (i + 1) & self.mask;
+            i = (i + 1) & mask;
         }
-    }
-
-    /// Hints the CPU to load the first slot `c` would be in.
-    #[inline(always)]
-    pub fn prefetch(&self, c: &Cube) {
-        let i = slot_of(c.to_u128() & LOW120, self.mask);
-        crate::table::prefetch_word(&self.slots.as_slice()[2 * i]);
     }
 
     pub fn radius(&self) -> u8 {
@@ -177,93 +156,6 @@ impl ExactBall {
     /// Number of states at each distance.
     pub fn layers(&self) -> &[u64] {
         &self.layers
-    }
-
-    /// Number of states in the ball.
-    pub fn len(&self) -> u64 {
-        self.layers.iter().sum()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        false
-    }
-
-    /// Bytes of slot data.
-    pub fn bytes(&self) -> usize {
-        (self.mask + 1) * 16
-    }
-
-    /// Copies the slots into memory backed by transparent huge pages where available.
-    pub fn make_resident(&mut self) {
-        self.slots = self.slots.resident();
-    }
-
-    fn fingerprint(moves: &[Move]) -> u64 {
-        let mut data = Vec::new();
-        for m in moves {
-            data.push(m.index() as u8);
-            data.extend_from_slice(&m.cube().bytes());
-        }
-        xxh3_64(&data)
-    }
-
-    /// Saves to `path`, tagged with `name` and the move set.
-    pub fn save(&self, path: &std::path::Path, name: &str, moves: &[Move]) -> std::io::Result<()> {
-        assert!(
-            self.layers.len() + 3 <= N_PARAMS,
-            "radius too large to record"
-        );
-        let mut params = [0u64; N_PARAMS];
-        params[0] = u64::from(self.radius);
-        params[1] = (self.mask + 1) as u64;
-        params[2] = self.layers.len() as u64;
-        params[3..3 + self.layers.len()].copy_from_slice(&self.layers);
-        let header = Header {
-            kind: Kind::ExactBall,
-            name: name.to_owned(),
-            fingerprint: Self::fingerprint(moves),
-            params,
-            payload_len: 0,
-            payload_hash: 0,
-        };
-        self.slots
-            .with_le_bytes(|bytes| write(path, header, &[bytes]))
-    }
-
-    /// Opens a file written by [`ExactBall::save`] for the same `name` and `moves`.
-    pub fn load(
-        path: &std::path::Path,
-        name: &str,
-        moves: &[Move],
-        verify: bool,
-    ) -> Result<ExactBall, FileError> {
-        let m = open(path, verify)?;
-        let h = &m.header;
-        let mismatch = |why: &str| Err(FileError::Mismatch(why.to_owned()));
-        if h.kind != Kind::ExactBall {
-            return mismatch("not an exact ball");
-        }
-        if h.name != name {
-            return mismatch(&format!("built for `{}`, not `{name}`", h.name));
-        }
-        if h.fingerprint != Self::fingerprint(moves) {
-            return mismatch("built from different move definitions");
-        }
-        let (radius, n_slots, n_layers) = (h.params[0], h.params[1] as usize, h.params[2] as usize);
-        if !n_slots.is_power_of_two()
-            || n_layers + 3 > N_PARAMS
-            || h.payload_len != n_slots as u64 * 16
-        {
-            return Err(FileError::CorruptHeader);
-        }
-        let len = 2 * n_slots;
-        let slots = Words::from_payload(&m, len);
-        Ok(ExactBall {
-            slots,
-            mask: n_slots - 1,
-            radius: radius as u8,
-            layers: h.params[3..3 + n_layers].into(),
-        })
     }
 }
 
@@ -290,18 +182,5 @@ mod tests {
             }
             c = next;
         }
-        let path = std::env::temp_dir().join(format!("hs-ball-{}.hstab", std::process::id()));
-        ball.save(&path, "ball", &all).unwrap();
-        let mut loaded = ExactBall::load(&path, "ball", &all, true).unwrap();
-        loaded.make_resident();
-        assert_eq!(loaded.layers(), ball.layers());
-        for m in &all {
-            assert_eq!(
-                loaded.get(&m.cube().apply(all[5])),
-                ball.get(&m.cube().apply(all[5]))
-            );
-        }
-        assert!(ExactBall::load(&path, "ball", &all[1..], true).is_err());
-        std::fs::remove_file(&path).unwrap();
     }
 }

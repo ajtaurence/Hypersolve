@@ -37,13 +37,12 @@ pub const N_PARAMS: usize = 32;
 const NAME_LEN: usize = 64;
 const HASHED_LEN: usize = 360;
 
-/// What a file holds. (2 was a kind that no longer exists.)
+/// What a file holds. (2 and 4 were kinds that no longer exist.)
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Kind {
     DepthTable = 1,
     DescentTable = 3,
-    ExactBall = 4,
     ClassBall = 5,
     H1Ball = 7,
     CellFilter = 8,
@@ -58,6 +57,23 @@ pub struct Header {
     pub params: [u64; N_PARAMS],
     pub payload_len: u64,
     pub payload_hash: u64,
+}
+
+impl Header {
+    /// Checks that the file is the table `name` of this kind, built from the same
+    /// definitions.
+    pub fn check(&self, kind: Kind, name: &str, fingerprint: u64) -> Result<(), FileError> {
+        let why = if self.kind != kind {
+            format!("a {:?}, not a {kind:?}", self.kind)
+        } else if self.name != name {
+            format!("built for `{}`, not `{name}`", self.name)
+        } else if self.fingerprint != fingerprint {
+            "built from different definitions".to_owned()
+        } else {
+            return Ok(());
+        };
+        Err(FileError::Mismatch(why))
+    }
 }
 
 /// Why a file could not be used.
@@ -163,7 +179,6 @@ fn decode_header(b: &[u8]) -> Result<Header, FileError> {
     let kind = match u32::from_le_bytes(b[12..16].try_into().unwrap()) {
         1 => Kind::DepthTable,
         3 => Kind::DescentTable,
-        4 => Kind::ExactBall,
         5 => Kind::ClassBall,
         7 => Kind::H1Ball,
         8 => Kind::CellFilter,
@@ -220,10 +235,11 @@ pub fn write(path: &Path, mut header: Header, payload: &[&[u8]]) -> io::Result<(
 pub(crate) fn remove_temporary(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
+        // As `write` names them: `tmp`, the process, `-`, a count.
         let temporary = path
             .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.starts_with("tmp"));
+            .and_then(|e| e.to_str()?.strip_prefix("tmp")?.split_once('-'))
+            .is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok());
         // The folder may hold other things too.
         if temporary && is_table(&path) {
             let _ = std::fs::remove_file(path);
@@ -231,11 +247,11 @@ pub(crate) fn remove_temporary(dir: &Path) {
     }
 }
 
-/// Whether a file begins like a table.
+/// Whether a file begins like a table, as far as it goes.
 fn is_table(path: &Path) -> bool {
-    let mut magic = [0; MAGIC.len()];
-    let read = File::open(path).and_then(|mut f| f.read_exact(&mut magic));
-    read.is_ok() && magic == MAGIC
+    let mut start = Vec::new();
+    let read = File::open(path).and_then(|f| f.take(8).read_to_end(&mut start));
+    read.is_ok() && MAGIC.starts_with(&start)
 }
 
 /// A memory-mapped file with a validated header.

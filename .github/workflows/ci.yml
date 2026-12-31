@@ -33,4 +33,5 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
+      # The app doesn't depend on the tier.
+      - run: cargo test --workspace ${{ matrix.kernel && '--exclude hypersolve-app' }}
