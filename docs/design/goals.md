@@ -35,7 +35,8 @@ that the goal is about (`Goal::stand_in`), and if just one end is open, from the
 
 - **`Bound`**: the fewest moves until three positions look right, for all 192³ triples of
   bytes. Breadth-first from the triples that are right already, which takes a few tenths of a
-  second; layers over 400,000 are not expanded. The bound is the most of 8 such tables.
+  second; layers over 400,000 are not expanded. The bound is the most of 8 such tables. Those
+  with the largest distances are looked at first: another order can take twice as long.
   With 20 or 40 there were up to half as many nodes, but it took longer.
 - **`Near`**: the states within 3 or 4 moves of the start, by what matters. If the goal
   wants all stickers of a color, or whole pieces, then wiping every other sticker blank

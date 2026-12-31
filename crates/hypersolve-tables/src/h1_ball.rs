@@ -18,15 +18,15 @@
 //! and a miss is not a proof.
 
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use hypersolve_core::Cube;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::cell_filter;
-use crate::class_ball::{bucket_of, parallel_chunks};
-use crate::file::{FileError, Header, Kind, N_PARAMS, open, write};
+use crate::class_ball::bucket_of;
+use crate::file::{FileError, Kind, N_PARAMS};
+use crate::parallel::share_evenly;
 use crate::subgroup::h1_moves;
 use crate::table::{Words, prefetch};
 
@@ -194,18 +194,17 @@ impl H1Ball {
         let mut seen = std::collections::HashSet::from([Cube::SOLVED]);
         for (d, set) in sets.iter().enumerate().skip(1) {
             let last = d == RADIUS;
-            parallel_chunks(within.len(), threads, |r| {
-                for &k in &within[r] {
-                    set.insert(k);
+            share_evenly(within.len(), threads, |chunks| {
+                for i in chunks.flatten() {
+                    set.insert(within[i]);
                 }
             });
-            let found = Mutex::new(Vec::new());
             let filled = AtomicUsize::new(within.len());
-            parallel_chunks(layer.len(), threads, |r| {
+            let found = share_evenly(layer.len(), threads, |chunks| {
                 let mut out = Vec::new();
                 let mut children = Vec::with_capacity(moves.len());
                 let mut queue = Vec::with_capacity(128);
-                for c in &layer[r] {
+                for c in chunks.flat_map(|r| &layer[r]) {
                     let mut new = 0;
                     for c in [*c, c.inverse()] {
                         children.clear();
@@ -234,9 +233,9 @@ impl H1Ball {
                     );
                 }
                 cells.flush(&mut queue);
-                found.lock().unwrap().append(&mut out);
+                out
             });
-            layer = found.into_inner().unwrap();
+            layer = found.concat();
             if d <= RAW {
                 layer.retain(|c| seen.insert(*c));
             }
@@ -315,43 +314,27 @@ impl H1Ball {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let mut params = [0; N_PARAMS];
-        params[0] = RADIUS as u64;
-        params[1] = self.starts[RADIUS] as u64;
-        params[2] = CELL_WORDS as u64;
-        params[3] = CELL_BITS as u64;
-        let header = Header {
-            kind: Kind::H1Ball,
-            name: "h1-ball".to_owned(),
-            fingerprint: fingerprint(),
-            params,
-            payload_len: 0,
-            payload_hash: 0,
-        };
         self.words
-            .with_le_bytes(|bytes| write(path, header, &[bytes]))
+            .save(path, Kind::H1Ball, "h1-ball", fingerprint(), params())
     }
 
     pub fn load(path: &Path, verify: bool) -> Result<H1Ball, FileError> {
-        let m = open(path, verify)?;
-        let h = &m.header;
-        let starts = layout();
-        if h.kind != Kind::H1Ball
-            || h.fingerprint != fingerprint()
-            || h.params[..4] != [RADIUS, starts[RADIUS], CELL_WORDS, CELL_BITS].map(|x| x as u64)
-        {
-            return Err(FileError::Mismatch("not this ball of H1".to_owned()));
-        }
-        let len = total_words();
-        if h.payload_len != len as u64 * 8 {
-            return Err(FileError::CorruptHeader);
-        }
+        let len = |p: &[u64; N_PARAMS]| match p[..4] == params() {
+            true => Ok(total_words()),
+            false => Err(FileError::Mismatch("another layout".to_owned())),
+        };
+        let (words, _) = Words::load(path, Kind::H1Ball, "h1-ball", fingerprint(), verify, len)?;
         Ok(H1Ball {
-            words: Words::from_payload(&m, len),
-            starts,
-            cells: len - CELL_WORDS,
+            words,
+            starts: layout(),
+            cells: total_words() - CELL_WORDS,
         })
     }
+}
+
+/// What a file says about its layout.
+fn params() -> [u64; 4] {
+    [RADIUS, layout()[RADIUS], CELL_WORDS, CELL_BITS].map(|x| x as u64)
 }
 
 #[cfg(test)]

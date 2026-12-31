@@ -17,12 +17,12 @@
 //!   solver checks every solution it completes), and a miss is always a proof.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::thread;
 
 use hypersolve_core::{Cube, Move};
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::file::{FileError, Header, Kind, N_PARAMS, open, write};
+use crate::file::{FileError, Kind, N_PARAMS};
+use crate::parallel::share_evenly;
 use crate::table::Words;
 
 /// Slots per bucket (64 bytes).
@@ -75,26 +75,6 @@ fn tag_of(key: u64) -> u32 {
     (key as u32 >> 3).max(1)
 }
 
-/// Runs `f` on chunks of `0..n`, on `threads` threads.
-pub(crate) fn parallel_chunks(n: usize, threads: usize, f: impl Fn(std::ops::Range<usize>) + Sync) {
-    let threads = threads.max(1);
-    let chunk = n.div_ceil(threads * 64).max(256);
-    let next = AtomicUsize::new(0);
-    thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                loop {
-                    let start = next.fetch_add(chunk, Ordering::Relaxed);
-                    if start >= n {
-                        break;
-                    }
-                    f(start..(start + chunk).min(n));
-                }
-            });
-        }
-    });
-}
-
 /// The classes adjacent to `rep`'s class: neighbors of the representative and of
 /// its inverse (the neighbors of `X⁻¹` are not those of `X`).
 pub(crate) fn neighbors(rep: &Cube, moves: &[Move], mut f: impl FnMut(Cube)) {
@@ -110,16 +90,15 @@ pub(crate) fn exact_layers(n: usize, moves: &[Move], threads: usize) -> Vec<Vec<
     let mut layers: Vec<Vec<u128>> = vec![vec![Cube::SOLVED.representative().to_u128()]];
     for d in 1..n {
         let frontier = &layers[d - 1];
-        let parts = std::sync::Mutex::new(Vec::new());
-        parallel_chunks(frontier.len(), threads, |r| {
+        let parts = share_evenly(frontier.len(), threads, |chunks| {
             let mut out = Vec::new();
-            for &x in &frontier[r] {
-                let c = Cube::from_bytes(x.to_le_bytes()).unwrap();
+            for i in chunks.flatten() {
+                let c = Cube::from_bytes(frontier[i].to_le_bytes()).unwrap();
                 neighbors(&c, moves, |n| out.push(n.to_u128()));
             }
-            parts.lock().unwrap().push(out);
+            out
         });
-        let mut next: Vec<u128> = parts.into_inner().unwrap().concat();
+        let mut next: Vec<u128> = parts.concat();
         next.sort_unstable();
         next.dedup();
         let previous: &[u128] = if d > 1 { &layers[d - 2] } else { &[] };
@@ -169,13 +148,15 @@ impl ClassBall {
         let mut counts = Vec::new();
         let mut layer = |d: u8, n: usize, insert: &(dyn Fn(usize) -> usize + Sync)| {
             let before = total.load(Ordering::Relaxed);
-            parallel_chunks(n, threads, |r| {
-                let new: usize = r.map(insert).sum();
-                let len = total.fetch_add(new, Ordering::Relaxed) + new;
-                assert!(
-                    len * 20 < slots.len() * 19,
-                    "class ball full at distance {d}: the size estimate was too small"
-                );
+            share_evenly(n, threads, |chunks| {
+                for r in chunks {
+                    let new: usize = r.map(insert).sum();
+                    let len = total.fetch_add(new, Ordering::Relaxed) + new;
+                    assert!(
+                        len * 20 < slots.len() * 19,
+                        "class ball full at distance {d}: the size estimate was too small"
+                    );
+                }
             });
             counts.push((total.load(Ordering::Relaxed) - before) as u64);
         };
@@ -272,38 +253,23 @@ impl ClassBall {
         params[1] = self.buckets as u64;
         params[2] = self.layers.len() as u64;
         params[3..3 + self.layers.len()].copy_from_slice(&self.layers);
-        let header = Header {
-            kind: Kind::ClassBall,
-            name: name.to_owned(),
-            fingerprint: fingerprint(),
-            params,
-            payload_len: 0,
-            payload_hash: 0,
-        };
         self.slots
-            .with_le_bytes(|bytes| write(path, header, &[bytes]))
+            .save(path, Kind::ClassBall, name, fingerprint(), params)
     }
 
     /// Opens a file written by [`ClassBall::save`] for the same `name`.
     pub fn load(path: &std::path::Path, name: &str, verify: bool) -> Result<ClassBall, FileError> {
-        let m = open(path, verify)?;
-        let h = &m.header;
-        h.check(Kind::ClassBall, name, fingerprint())?;
-        let (radius, buckets, n_layers) = (h.params[0], h.params[1] as usize, h.params[2] as usize);
-        if radius > u64::from(MAX_RADIUS)
-            || buckets == 0
-            || n_layers + 3 > N_PARAMS
-            || h.payload_len != (buckets * BUCKET * 4) as u64
-        {
-            return Err(FileError::CorruptHeader);
-        }
-        let len = buckets * BUCKET / 2;
-        let slots = Words::from_payload(&m, len);
+        let len = |p: &[u64; N_PARAMS]| {
+            let good = p[0] <= u64::from(MAX_RADIUS) && p[1] > 0 && p[2] <= N_PARAMS as u64 - 3;
+            let words = (p[1] as usize).checked_mul(BUCKET / 2);
+            words.filter(|_| good).ok_or(FileError::CorruptHeader)
+        };
+        let (slots, p) = Words::load(path, Kind::ClassBall, name, fingerprint(), verify, len)?;
         Ok(ClassBall {
             slots,
-            buckets,
-            radius: radius as u8,
-            layers: h.params[3..3 + n_layers].into(),
+            buckets: p[1] as usize,
+            radius: p[0] as u8,
+            layers: p[3..3 + p[2] as usize].into(),
         })
     }
 }

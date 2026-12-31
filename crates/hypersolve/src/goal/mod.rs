@@ -27,23 +27,17 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hypersolve_core::goal::{Backward, Keys, Towards};
 use hypersolve_core::moves::to_moves;
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::sequence::SequenceFilter;
 use hypersolve_core::{Cube, Goal, Move, SignedPerm};
+use hypersolve_tables::parallel::{MOST_THREADS, share};
 
 use self::tables::{Bound, Near, Prepend, index, prepend, triples};
-
-/// More threads than this are of no use.
-const MOST_THREADS: usize = 1024;
-
-/// The longest sequences searched for.
-const MAX_LENGTH: usize = 64;
 
 /// Where sequences start.
 #[derive(Debug)]
@@ -110,20 +104,15 @@ impl GoalSolver {
         let prepend = prepend();
         let wanted: Vec<usize> = (0..15).filter(|&p| back.is_wanted(p)).collect();
         let triples = triples(&wanted);
-        let next = AtomicUsize::new(0);
-        let bounds = Mutex::new(Vec::new());
-        std::thread::scope(|s| {
-            for _ in 0..threads.min(triples.len()) {
-                s.spawn(|| {
-                    while let Some(&at) = triples.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let bound = Bound::new(&back, at, &prepend);
-                        bounds.lock().unwrap().push(bound);
-                    }
-                });
-            }
+        let bounds = share(triples.len(), 1, threads, |chunks| {
+            let bound = |i: usize| Bound::new(&back, triples[i], &prepend);
+            chunks.flatten().map(bound).collect::<Option<Vec<_>>>()
         });
-        let bounds: Option<Vec<Bound>> = bounds.into_inner().unwrap().into_iter().collect();
-        let bounds = bounds?;
+        let bounds: Option<Vec<_>> = bounds.into_iter().collect();
+        let mut bounds: Vec<Bound> = bounds?.into_iter().flatten().collect();
+        // First those that say most, which rule out nodes soonest.
+        let sum = |b: &Bound| b.table.iter().map(|&d| u64::from(d)).sum::<u64>();
+        bounds.sort_by_cached_key(|b| (Reverse(sum(b)), b.at));
         let near = back.keys().map(|k| Near::new(&back.starts, k, threads));
         Some(GoalSolver {
             start,

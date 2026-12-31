@@ -5,12 +5,13 @@
 //! continue through such moves. One mask lookup then replaces applying, ranking and
 //! looking up every child, of which only a few survive.
 
-use std::thread;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hypersolve_core::Move;
 
 use crate::coord::Coordinate;
-use crate::file::{FileError, Header, Kind, N_PARAMS, open, write};
+use crate::file::{FileError, Kind, N_PARAMS};
+use crate::parallel::share_evenly;
 use crate::table::{DepthTable, Encoding, Words};
 
 /// One `u64` per coordinate value; bit `j` is set if `moves[j]` lowers the distance.
@@ -42,38 +43,23 @@ impl DescentTable {
             "descent masks need exact distances"
         );
         let n = coord.size() as usize;
-        let mut masks = vec![0u64; n];
-        let threads = threads.max(1);
-        let chunk = n.div_ceil(threads * 16).max(1 << 12);
-        let chunks: Vec<_> = masks.chunks_mut(chunk).collect();
-        let chunks = std::sync::Mutex::new(chunks.into_iter().enumerate());
-        thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    loop {
-                        let Some((ci, out)) = chunks.lock().unwrap().next() else {
-                            break;
-                        };
-                        let base = ci * chunk;
-                        for (k, mask) in out.iter_mut().enumerate() {
-                            let i = (base + k) as u64;
-                            let d = depth.get(i);
-                            if d == 0 {
-                                continue;
-                            }
-                            let c = coord.unrank(i);
-                            for (j, &m) in moves.iter().enumerate() {
-                                if depth.get(coord.rank(&c.apply(m))) + 1 == d {
-                                    *mask |= 1 << j;
-                                }
-                            }
-                        }
-                    }
-                });
+        let mut masks = vec![0; n].into_boxed_slice();
+        let filling = AtomicU64::from_mut_slice(&mut masks);
+        share_evenly(n, threads, |chunks| {
+            for i in chunks.flatten() {
+                let d = depth.get(i as u64);
+                if d == 0 {
+                    continue;
+                }
+                let c = coord.unrank(i as u64);
+                let closer = |m: Move| depth.get(coord.rank(&c.apply(m))) + 1 == d;
+                let moves = moves.iter().enumerate();
+                let mask = moves.fold(0, |a, (j, &m)| a | u64::from(closer(m)) << j);
+                filling[i].store(mask, Ordering::Relaxed);
             }
         });
         DescentTable {
-            masks: Words::Owned(masks.into()),
+            masks: Words::Owned(masks),
             len: n,
         }
     }
@@ -98,18 +84,9 @@ impl DescentTable {
         name: &str,
         fingerprint: u64,
     ) -> std::io::Result<()> {
-        let mut params = [0u64; N_PARAMS];
-        params[0] = self.len as u64;
-        let header = Header {
-            kind: Kind::DescentTable,
-            name: name.to_owned(),
-            fingerprint,
-            params,
-            payload_len: 0,
-            payload_hash: 0,
-        };
+        let params = [self.len as u64];
         self.masks
-            .with_le_bytes(|bytes| write(path, header, &[bytes]))
+            .save(path, Kind::DescentTable, name, fingerprint, params)
     }
 
     /// Opens a file written by [`DescentTable::save`], memory-mapped.
@@ -119,14 +96,9 @@ impl DescentTable {
         fingerprint: u64,
         verify: bool,
     ) -> Result<DescentTable, FileError> {
-        let m = open(path, verify)?;
-        let h = &m.header;
-        h.check(Kind::DescentTable, name, fingerprint)?;
-        let len = h.params[0] as usize;
-        if h.payload_len != len as u64 * 8 {
-            return Err(FileError::CorruptHeader);
-        }
-        let masks = Words::from_payload(&m, len);
+        let len = |p: &[u64; N_PARAMS]| Ok(p[0] as usize);
+        let (masks, p) = Words::load(path, Kind::DescentTable, name, fingerprint, verify, len)?;
+        let len = p[0] as usize;
         Ok(DescentTable { masks, len })
     }
 

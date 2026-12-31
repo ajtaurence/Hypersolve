@@ -20,7 +20,7 @@ use hypersolve_core::{Cube, Move, N_MOVES, SignedPerm};
 use hypersolve_tables::coord::{Coordinate, K4Orientation};
 use hypersolve_tables::h1_ball::{H1Ball, RADIUS};
 use hypersolve_tables::subgroup::h1_moves;
-use hypersolve_tables::table::DepthTable;
+use hypersolve_tables::table::{DepthTable, Mod3View};
 
 use crate::fast::{Shared, distinct_images};
 
@@ -400,7 +400,7 @@ struct Root {
 /// The search of one state, shared by its workers.
 pub(crate) struct TwoPhase<'a> {
     tables: &'a PhaseOne,
-    k4: &'a DepthTable,
+    k4: Mod3View<'a>,
     ball: &'a H1Ball,
     shared: &'a Shared<'a>,
     original: Cube,
@@ -496,7 +496,7 @@ impl<'a> TwoPhase<'a> {
             .collect();
         TwoPhase {
             tables,
-            k4,
+            k4: k4.mod3().expect("K4 is a Mod3 table"),
             ball,
             shared,
             original,
@@ -562,8 +562,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
         }
         let state = root.state.apply(t.all[m]);
         let rank = K4Orientation.rank(&state);
-        let k4 = self.s.k4.mod3().expect("K4 is a Mod3 table");
-        let distance = DepthTable::decode_neighbor(root.distance, k4.get(rank));
+        let distance = DepthTable::decode_neighbor(root.distance, self.s.k4.get(rank));
         if usize::from(distance) >= self.a {
             return;
         }
@@ -610,7 +609,6 @@ impl<K: Kernel> Worker<'_, '_, K> {
             return;
         }
         let k4 = self.s.k4;
-        let view = k4.mod3().expect("K4 is a Mod3 table");
         let ranks = t.step(rank);
         if left == TAIL + 2 {
             moves &= t.near_moves(&ranks);
@@ -619,7 +617,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
             // at most 1: at `left` it must go down, and at `left - 1` not up.
             let closer = usize::from(distance) == left;
             let value = (distance + if closer { 2 } else { 1 }) % 3;
-            moves &= self.children(k4.words(), &ranks, value, closer);
+            moves &= self.children(k4.words, &ranks, value, closer);
         }
         while moves != 0 {
             let i = moves.trailing_zeros() as usize;
@@ -631,7 +629,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
                     continue;
                 }
             } else {
-                child = DepthTable::decode_neighbor(distance, view.get(u64::from(rank)));
+                child = DepthTable::decode_neighbor(distance, k4.get(u64::from(rank)));
             }
             let y = self.k.then(x, &Move::cubes()[i]);
             self.descend(&y, i, rank, child, f, left);

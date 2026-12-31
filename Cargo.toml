@@ -11,7 +11,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 # What egui needs, for the app.
-rust-version = "1.95"
+rust-version = "1.98"
 license-file = "LICENSE"
 repository = "https://github.com/ajtaurence/Hypersolve"
 

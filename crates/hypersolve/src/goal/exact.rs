@@ -1,16 +1,16 @@
 //! One length after another, for the shortest sequences and lower bounds.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::Arc;
 
 use hypersolve_core::moves::to_moves;
 use hypersolve_core::{Cube, Move, SignedPerm};
+use hypersolve_tables::parallel::share;
 
 use super::tables::{bits, index, put_before};
-use super::{GoalSolver, MAX_LENGTH, MOST_THREADS, Start};
+use super::{GoalSolver, Start};
+use crate::deepen::{Found, MAX_LENGTH, deepen};
 use crate::optimal::{DistanceTable, OptimalOptions, OptimalResult, OptimalSolver};
-use crate::stop::{Halt, Stop, StopOnPanic};
+use crate::stop::StopOnPanic;
 
 /// With more ways to fill in what is open, they aren't searched one by one.
 pub(super) const MOST_WAYS: usize = 1 << 16;
@@ -23,34 +23,6 @@ const GROWTH: f64 = 45.0;
 
 /// How many nodes the optimal solver searches in the time this one searches one.
 const OPTIMAL_SPEED: f64 = 4.0;
-
-/// What the threads of a search share.
-pub(super) struct Shared<'a> {
-    pub(super) halt: Halt<'a>,
-    pub(super) wanted: usize,
-    pub(super) found: Mutex<Vec<Vec<Move>>>,
-    #[allow(clippy::type_complexity)]
-    pub(super) on_solution: Mutex<&'a mut (dyn FnMut(&[Move]) + Send)>,
-}
-
-impl Shared<'_> {
-    /// Records sequences to the goal, of the length being searched.
-    fn add(&self, paths: Vec<Vec<Move>>) {
-        let mut all = self.found.lock().unwrap();
-        for path in paths {
-            if self.halt.check() {
-                return;
-            }
-            if !all.contains(&path) {
-                (self.on_solution.lock().unwrap())(&path);
-                all.push(path);
-                if all.len() == self.wanted {
-                    self.halt.stop();
-                }
-            }
-        }
-    }
-}
 
 /// Part of a sequence, from the end.
 #[derive(Clone)]
@@ -65,7 +37,7 @@ struct Node {
 
 struct Worker<'a, 's> {
     solver: &'a GoalSolver,
-    shared: &'a Shared<'s>,
+    found: &'a Found<'s>,
     path: Vec<Move>,
     nodes: u64,
     next_check: u64,
@@ -76,7 +48,7 @@ impl Worker<'_, '_> {
     fn should_stop(&mut self) -> bool {
         if !self.stopped && self.nodes >= self.next_check {
             self.next_check = self.nodes + 4096;
-            self.stopped = self.shared.halt.check();
+            self.stopped = self.found.halt.check();
         }
         self.stopped
     }
@@ -134,12 +106,10 @@ impl Worker<'_, '_> {
             // Checking it can take as long as thousands of nodes.
             self.next_check = 0;
         }
-        let found = self.solver.solutions(y, &self.path);
-        if found.is_empty() {
-            return;
+        for path in self.solver.solutions(y, &self.path) {
+            self.found.add(&path);
         }
-        self.shared.add(found);
-        self.stopped = self.shared.halt.stop.load(Ordering::Relaxed);
+        self.stopped = self.found.halt.is_stopped();
     }
 }
 
@@ -166,73 +136,45 @@ impl GoalSolver {
         on_solution: &mut (dyn FnMut(&[Move]) + Send),
         on_depth: &mut dyn FnMut(usize),
     ) -> OptimalResult {
-        let start = Instant::now();
-        let shared = Shared {
-            halt: Halt::new(
-                options.time_limit.and_then(|d| start.checked_add(d)),
-                [options.stop.as_ref().map(Stop::flag), None],
-            ),
-            wanted: options.max_solutions.max(1),
-            found: Mutex::new(Vec::new()),
-            on_solution: Mutex::new(on_solution),
-        };
-        let max_length = options.max_length.unwrap_or(MAX_LENGTH).min(MAX_LENGTH);
         let first = usize::from(self.bound(&Cube::SOLVED));
-        let mut lower = first;
-        let mut nodes = 0;
-        let threads = options.threads.clamp(1, MOST_THREADS);
+        // If any one move does it, every longer sequence was there on the way.
+        let last = match Move::all().all(|m| self.is_met_after(&[m])) {
+            true => 1,
+            false => MAX_LENGTH,
+        };
         let mut each = Each {
             optimal,
             solver: None,
             ways: None,
             nodes: 0.0,
         };
-        for d in first..=max_length {
-            if shared.halt.check() {
-                break;
-            }
-            let none = shared.found.lock().unwrap().is_empty();
-            if none {
-                lower = d;
-                on_depth(d);
-            }
-            nodes += match each.quicker(self, d) {
-                Some((solver, ways)) => {
-                    let nodes = self.each(solver, ways, d, threads, &shared);
+        let on_lower = &mut |d| {
+            on_depth(d);
+            false
+        };
+        let threads = options.threads;
+        deepen(
+            first..=last,
+            options,
+            None,
+            on_solution,
+            on_lower,
+            |d, found| {
+                if let Some((solver, ways)) = each.quicker(self, d) {
+                    let nodes = self.each(solver, ways, d, threads, found);
                     // Had it been searched the other way.
                     each.nodes *= GROWTH;
-                    nodes
+                    return nodes;
                 }
-                None => {
-                    let nodes = self.iteration(d, threads, &shared);
-                    each.nodes = nodes as f64 * GROWTH;
-                    nodes
-                }
-            };
-            if shared.halt.stop.load(Ordering::Relaxed) {
-                break;
-            }
-            // If any one move does it, every longer sequence was there on the way.
-            let all = d == 1 && Move::all().all(|m| self.is_met_after(&[m]));
-            if all {
-                break;
-            }
-            if none && shared.found.lock().unwrap().is_empty() {
-                lower = d + 1;
-            }
-        }
-        let solutions = shared.found.into_inner().unwrap();
-        OptimalResult {
-            lower_bound: solutions.first().map_or(lower, Vec::len),
-            finished: solutions.len() >= shared.wanted || !shared.halt.was_cut_short(),
-            solutions,
-            nodes,
-            elapsed: start.elapsed(),
-        }
+                let nodes = self.iteration(d, threads, found);
+                each.nodes = nodes as f64 * GROWTH;
+                nodes
+            },
+        )
     }
 
     /// Every sequence of exactly `d` moves, split over threads by the last moves.
-    pub(super) fn iteration(&self, d: usize, threads: usize, shared: &Shared<'_>) -> u64 {
+    pub(super) fn iteration(&self, d: usize, threads: usize, found: &Found<'_>) -> u64 {
         let depth = d.min(2);
         let left = (d - depth) as u8;
         let mut roots = vec![Node {
@@ -260,32 +202,26 @@ impl GoalSolver {
             }
             roots = next;
         }
-        let next = AtomicUsize::new(0);
-        let nodes = AtomicU64::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..threads.min(roots.len()) {
-                s.spawn(|| {
-                    let _guard = StopOnPanic(&shared.halt.stop);
-                    let mut w = Worker {
-                        solver: self,
-                        shared,
-                        path: Vec::new(),
-                        nodes: 0,
-                        next_check: 0,
-                        stopped: false,
-                    };
-                    while let Some(n) = roots.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        w.path.clone_from(&n.path);
-                        w.search(&n.y, left, n.state);
-                        if w.stopped {
-                            break;
-                        }
-                    }
-                    nodes.fetch_add(w.nodes, Ordering::Relaxed);
-                });
+        let nodes = share(roots.len(), 1, threads, |chunks| {
+            let _guard = StopOnPanic(&found.halt.stop);
+            let mut w = Worker {
+                solver: self,
+                found,
+                path: Vec::new(),
+                nodes: 0,
+                next_check: 0,
+                stopped: false,
+            };
+            for n in chunks.flat_map(|r| &roots[r]) {
+                w.path.clone_from(&n.path);
+                w.search(&n.y, left, n.state);
+                if w.stopped {
+                    break;
+                }
             }
+            w.nodes
         });
-        nodes.into_inner()
+        nodes.into_iter().sum()
     }
 
     /// Every sequence of exactly `d` moves, by those that solve each of `ways`.
@@ -295,21 +231,21 @@ impl GoalSolver {
         ways: &[(Cube, SignedPerm)],
         d: usize,
         threads: usize,
-        shared: &Shared<'_>,
+        found: &Found<'_>,
     ) -> u64 {
         let mut nodes = 0;
         for (rest, held) in ways {
-            if shared.halt.check() {
+            if found.halt.check() {
                 break;
             }
-            nodes += solver.of_length(rest, d, threads, &shared.halt, &mut |path| {
+            nodes += solver.of_length(rest, d, threads, &found.halt, &mut |path| {
                 let (path, _) = to_moves(path.iter().map(|m| m.twist().conjugated(*held)));
                 if !(1..path.len()).any(|n| self.is_met_after(&path[..n])) {
                     assert!(
                         self.is_met_after(&path),
                         "goal solver produced a wrong solution"
                     );
-                    shared.add(vec![path]);
+                    found.add(&path);
                 }
             });
         }

@@ -1,6 +1,7 @@
-use super::exact::{MOST_WAYS, Shared};
+use super::exact::MOST_WAYS;
 use super::*;
-use crate::fast::FastSolver;
+use crate::deepen::Found;
+use crate::fast::{FastOptions, FastSolver};
 use crate::optimal::{OptimalOptions, OptimalResult, OptimalSolver, OptimalTables};
 use crate::stop::{Halt, Stop};
 use hypersolve_core::stickers::Painting;
@@ -14,6 +15,16 @@ use std::time::Duration;
 
 fn scramble(rng: &mut StdRng, c: Cube, n: usize) -> Cube {
     c.apply_all((0..n).map(|_| Move::new(rng.random_range(0..92)).unwrap()))
+}
+
+/// For a search that `stop` ends, or the time.
+fn until(stop: &Stop, time_limit: Option<Duration>) -> FastOptions {
+    FastOptions {
+        threads: 8,
+        time_limit,
+        stop: Some(stop.clone()),
+        ..FastOptions::default()
+    }
 }
 
 /// Some of the stickers of `cube`, held some way: by themselves, whole pieces or whole
@@ -95,7 +106,7 @@ fn finds_the_closest_states() {
         // The other search is only sure to end up somewhere right.
         let stop = Stop::new();
         let mut last = usize::MAX;
-        solver.improve(None, 8, None, None, Some(&stop), &mut |p| {
+        solver.improve(None, &until(&stop, None), &mut |p| {
             assert!(p.len() < last && p.len() >= d);
             let end = Oracle::from_cube(&end(&start, p));
             assert!(goal.is_met(&end));
@@ -253,7 +264,7 @@ fn finds_the_closest_between_goals() {
         assert_eq!(ends(&r.solutions), ends(&expected));
         let stop = Stop::new();
         let mut found = false;
-        solver.improve(None, 8, None, None, Some(&stop), &mut |p| {
+        solver.improve(None, &until(&stop, None), &mut |p| {
             assert!(leads(p));
             found = true;
             stop.stop();
@@ -295,17 +306,12 @@ fn each_way_by_itself_finds_the_same() {
         for d in 1..=4 {
             let search = |each: bool| -> HashSet<Cube> {
                 let mut ignore = |_: &[Move]| {};
-                let shared = Shared {
-                    halt: Halt::new(None, [None, None]),
-                    wanted: usize::MAX,
-                    found: Mutex::new(Vec::new()),
-                    on_solution: Mutex::new(&mut ignore),
-                };
+                let found = Found::new(Halt::new(None, None, None), usize::MAX, &mut ignore);
                 match each {
-                    true => solver.each(&optimal, &ways, d, 8, &shared),
-                    false => solver.iteration(d, 8, &shared),
+                    true => solver.each(&optimal, &ways, d, 8, &found),
+                    false => solver.iteration(d, 8, &found),
                 };
-                let paths = shared.found.into_inner().unwrap();
+                let paths = found.into_list();
                 assert!(paths.iter().all(|p| p.len() == d));
                 paths.iter().map(|p| end(&Cube::SOLVED, p)).collect()
             };
@@ -398,7 +404,7 @@ fn fills_in_what_is_open() {
         let stop = Stop::new();
         let mut last = usize::MAX;
         let limit = Some(Duration::from_secs(20));
-        solver.improve(Some(&fast), 8, None, limit, Some(&stop), &mut |p| {
+        solver.improve(Some(&fast), &until(&stop, limit), &mut |p| {
             let mut moved = Oracle::SOLVED;
             for m in p {
                 moved.twist(m.twist());

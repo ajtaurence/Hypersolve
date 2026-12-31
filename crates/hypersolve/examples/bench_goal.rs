@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use hypersolve::goal::GoalSolver;
-use hypersolve::{BuildOptions, FastSolver, FastTables, OptimalOptions, TableStore};
+use hypersolve::{BuildOptions, FastOptions, FastSolver, FastTables, OptimalOptions, TableStore};
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::stickers::{place, sticker_side};
 use hypersolve_core::{Cube, Face, Goal};
@@ -78,7 +78,12 @@ fn main() {
             let setup = start.elapsed();
             let start = Instant::now();
             let mut quick = String::new();
-            solver.improve(Some(&fast), threads, None, Some(limit), None, &mut |s| {
+            let options = FastOptions {
+                threads,
+                time_limit: Some(limit),
+                ..FastOptions::default()
+            };
+            solver.improve(Some(&fast), &options, &mut |s| {
                 quick += &format!("{} in {:.2}, ", s.len(), start.elapsed().as_secs_f64());
             });
             let r = solver.solve(&OptimalOptions {

@@ -23,12 +23,6 @@ pub trait Coordinate: Sync {
     fn unrank(&self, i: u64) -> Cube;
 }
 
-/// The coordinate reached from coordinate `i` by move `m`.
-#[inline]
-pub fn apply<C: Coordinate + ?Sized, K: Kernel>(coord: &C, k: K, i: u64, m: Move) -> u64 {
-    coord.rank(&k.apply(&coord.unrank(i), m))
-}
-
 /// Checks on random states that `coord` is well defined under `moves`, and that
 /// `rank(unrank(i)) == i`. Panics with a description on failure.
 pub fn check_well_defined<C: Coordinate + ?Sized>(coord: &C, moves: &[Move], samples: usize) {

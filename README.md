@@ -28,7 +28,7 @@ rotating the whole puzzle is free.
 
 ## Running the app
 
-You need [Rust](https://www.rust-lang.org/tools/install) 1.95 or later.
+You need [Rust](https://www.rust-lang.org/tools/install) 1.98 or later.
 
 ```sh
 git clone --branch rewrite https://github.com/ajtaurence/Hypersolve.git

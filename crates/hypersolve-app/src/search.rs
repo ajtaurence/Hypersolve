@@ -430,32 +430,22 @@ fn run_fast(
     let goal_solver = task.goal_solver(&shared.fast)?;
     if !shared.fast.is_stopped() {
         shared.enter(&shared.fast, fast, Phase::Running);
-        let threads = settings.fast_threads.unwrap_or_else(cpus);
+        let options = FastOptions {
+            threads: settings.fast_threads.unwrap_or_else(cpus),
+            time_limit: time_limit(limits),
+            max_length: limits.length,
+            stop: Some(shared.fast.clone()),
+            ..FastOptions::default()
+        };
         let mut found = |m: &[Move]| {
             shared.update(|s| s.add(m));
             settle(shared, limits);
         };
         if let Query::Solve(cube) = &task.query {
-            let options = FastOptions {
-                threads,
-                images: None,
-                time_limit: time_limit(limits),
-                max_length: limits.length,
-                stop: Some(shared.fast.clone()),
-                ..FastOptions::default()
-            };
             let r = solver.solve_with(cube, &options, &mut found);
             shared.update(|s| s.exhausted = r.exhausted);
         } else if let Some(goal) = goal_solver {
-            let (time, stop) = (time_limit(limits), Some(&shared.fast));
-            let done = goal.improve(
-                Some(&solver),
-                threads,
-                limits.length,
-                time,
-                stop,
-                &mut found,
-            );
+            let done = goal.improve(Some(&solver), &options, &mut found);
             shared.update(|s| s.exhausted = done);
         }
     }

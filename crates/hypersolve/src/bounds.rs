@@ -17,7 +17,6 @@
 //! after 30 s); for states up to about 12 moves they do.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hypersolve_core::{Cube, Move};
@@ -26,7 +25,7 @@ use hypersolve_tables::table::BuildOptions;
 
 use crate::fast::{FastOptions, FastSolver};
 use crate::optimal::{OptimalOptions, OptimalSolver, OptimalTables};
-use crate::stop::{Stop, StopOnPanic};
+use crate::stop::{Halt, Stop, StopOnPanic};
 use crate::tables::FastTables;
 
 /// How to run a bounds search.
@@ -104,42 +103,45 @@ pub struct BoundsSolver {
 /// What both sides share.
 struct Control<'a> {
     start: Instant,
-    stop: AtomicBool,
-    /// Lower bound and best solution.
-    state: Mutex<(usize, Option<Vec<Move>>)>,
-    #[allow(clippy::type_complexity)]
-    on_progress: Mutex<&'a mut (dyn FnMut(&Progress<'_>) + Send)>,
+    halt: Halt<'a>,
+    state: Mutex<State<'a>>,
+}
+
+struct State<'a> {
+    lower: usize,
+    best: Option<Vec<Move>>,
+    on_progress: &'a mut (dyn FnMut(&Progress<'_>) + Send),
 }
 
 impl Control<'_> {
-    fn report(&self, lower: usize, best: &Option<Vec<Move>>) {
+    fn report(&self, state: &mut State<'_>) {
         let p = Progress {
-            lower,
-            witness: best.as_deref(),
+            lower: state.lower,
+            witness: state.best.as_deref(),
             elapsed: self.start.elapsed(),
         };
-        (self.on_progress.lock().unwrap())(&p);
-        if p.upper().is_some_and(|u| u <= lower) {
-            self.stop.store(true, Ordering::SeqCst);
+        (state.on_progress)(&p);
+        if p.upper().is_some_and(|u| u <= p.lower) {
+            self.halt.stop();
         }
     }
 
     fn offer_solution(&self, solution: &[Move]) {
         let mut state = self.state.lock().unwrap();
-        if state.1.as_ref().is_none_or(|b| solution.len() < b.len()) {
-            state.1 = Some(solution.to_vec());
-            self.report(state.0, &state.1);
+        if state.best.as_ref().is_none_or(|b| solution.len() < b.len()) {
+            state.best = Some(solution.to_vec());
+            self.report(&mut state);
         }
     }
 
     /// Records that no solution is shorter than `d`; returns whether to stop.
     fn raise_lower(&self, d: usize) -> bool {
         let mut state = self.state.lock().unwrap();
-        if d > state.0 {
-            state.0 = d;
-            self.report(state.0, &state.1);
+        if d > state.lower {
+            state.lower = d;
+            self.report(&mut state);
         }
-        self.stop.load(Ordering::SeqCst)
+        self.halt.is_stopped()
     }
 }
 
@@ -180,49 +182,46 @@ impl BoundsSolver {
     ) -> BoundsResult {
         let control = Control {
             start: Instant::now(),
-            stop: AtomicBool::new(false),
-            state: Mutex::new((0, None)),
-            on_progress: Mutex::new(on_progress),
+            halt: Halt::new(options.time_limit, options.stop.as_ref(), None),
+            state: Mutex::new(State {
+                lower: 0,
+                best: None,
+                on_progress,
+            }),
         };
         let fast = FastOptions {
-            threads: options.fast_threads.max(1),
-            images: None,
-            time_limit: options.time_limit,
-            target_length: None,
-            max_length: None,
-            stop: options.stop.clone(),
+            threads: options.fast_threads,
+            time_limit: None,
+            ..FastOptions::default()
         };
         let optimal = OptimalOptions {
-            threads: options.optimal_threads.max(1),
-            max_solutions: 1,
-            max_length: None,
-            time_limit: options.time_limit,
-            stop: options.stop.clone(),
+            threads: options.optimal_threads,
+            ..OptimalOptions::default()
         };
         std::thread::scope(|s| {
             let c = &control;
             // Whichever side panics, the other has to stop.
-            let _guard = StopOnPanic(&c.stop);
+            let _guard = StopOnPanic(&c.halt.stop);
             s.spawn(move || {
-                let _guard = StopOnPanic(&c.stop);
-                self.fast
-                    .solve_until(cube, &fast, &mut |sol| c.offer_solution(sol), &c.stop)
+                let _guard = StopOnPanic(&c.halt.stop);
+                let offer = &mut |sol: &[Move]| c.offer_solution(sol);
+                self.fast.solve_within(cube, &fast, offer, Some(&c.halt))
             });
             self.optimal.run(
                 cube,
                 &optimal,
                 &mut |sol| c.offer_solution(sol),
                 &mut |d| c.raise_lower(d),
-                Some(&c.stop),
+                Some(&c.halt),
             );
             // Converged, out of time, or (rarely) every length up to the cap ruled
             // out: the fast side has nothing more to add.
-            c.stop.store(true, Ordering::SeqCst);
+            c.halt.stop();
         });
-        let (lower, solution) = control.state.into_inner().unwrap();
+        let state = control.state.into_inner().unwrap();
         BoundsResult {
-            lower,
-            solution,
+            lower: state.lower,
+            solution: state.best,
             elapsed: control.start.elapsed(),
         }
     }

@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hypersolve_core::{Cube, Move};
 
-use crate::class_ball::{exact_layers, fingerprint, parallel_chunks};
-use crate::file::{FileError, Header, Kind, N_PARAMS, open, write};
+use crate::class_ball::{exact_layers, fingerprint};
+use crate::file::{FileError, Kind, N_PARAMS};
+use crate::parallel::share_evenly;
 use crate::table::{Words, prefetch as prefetch_line};
 
 /// Words in a block (a cache line).
@@ -44,14 +45,7 @@ pub(crate) struct Filling<'a, const BITS: usize>(&'a [AtomicU64]);
 
 impl<const BITS: usize> Filling<'_, BITS> {
     pub(crate) fn new(words: &mut [u64]) -> Filling<'_, BITS> {
-        // SAFETY: the slice is borrowed mutably, so nothing else reads it meanwhile, and
-        // AtomicU64 has u64's layout (and alignment, where it exists on 64-bit targets).
-        Filling(unsafe {
-            std::slice::from_raw_parts(
-                words.as_mut_ptr().cast::<AtomicU64>().cast_const(),
-                words.len(),
-            )
-        })
+        Filling(AtomicU64::from_mut_slice(words))
     }
 
     fn insert(&self, key: u64) {
@@ -121,10 +115,10 @@ impl CellFilter {
         let filling = Filling::<BITS>::new(&mut words);
         for (d, layer) in layers.iter().enumerate() {
             let last = d + 1 == usize::from(radius);
-            parallel_chunks(layer.len(), threads, |r| {
+            share_evenly(layer.len(), threads, |chunks| {
                 let mut queue = Vec::with_capacity(128);
-                for &x in &layer[r] {
-                    let c = Cube::from_bytes(x.to_le_bytes()).expect("a state");
+                for i in chunks.flatten() {
+                    let c = Cube::from_bytes(layer[i].to_le_bytes()).expect("a state");
                     filling.queue(&c, None, &mut queue);
                     if last {
                         // Every child, even if its class was seen: telling that by a
@@ -173,19 +167,9 @@ impl CellFilter {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let mut params = [0; N_PARAMS];
-        params[0] = self.radius.into();
-        params[1] = BITS as u64;
-        let header = Header {
-            kind: Kind::CellFilter,
-            name: "cells".to_owned(),
-            fingerprint: fingerprint(),
-            params,
-            payload_len: 0,
-            payload_hash: 0,
-        };
+        let params = [self.radius.into(), BITS as u64];
         self.words
-            .with_le_bytes(|bytes| write(path, header, &[bytes]))
+            .save(path, Kind::CellFilter, "cells", fingerprint(), params)
     }
 
     pub fn load(
@@ -194,23 +178,13 @@ impl CellFilter {
         bytes: usize,
         verify: bool,
     ) -> Result<CellFilter, FileError> {
-        let m = open(path, verify)?;
-        let h = &m.header;
-        if h.kind != Kind::CellFilter
-            || h.fingerprint != fingerprint()
-            || h.params[..2] != [radius.into(), BITS as u64]
-        {
-            return Err(FileError::Mismatch("not this cell filter".to_owned()));
-        }
-        if h.payload_len != bytes as u64 {
-            return Err(FileError::Mismatch(
-                "a cell filter of another size".to_owned(),
-            ));
-        }
-        Ok(CellFilter {
-            words: Words::from_payload(&m, bytes / 8),
-            radius,
-        })
+        let want = [radius.into(), BITS as u64];
+        let len = |p: &[u64; N_PARAMS]| match p[..2] == want {
+            true => Ok(bytes / 8),
+            false => Err(FileError::Mismatch("another radius".to_owned())),
+        };
+        let (words, _) = Words::load(path, Kind::CellFilter, "cells", fingerprint(), verify, len)?;
+        Ok(CellFilter { words, radius })
     }
 }
 

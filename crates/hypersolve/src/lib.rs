@@ -13,6 +13,7 @@
 //! is no need to depend on them too.
 
 pub mod bounds;
+mod deepen;
 pub mod fast;
 pub mod goal;
 pub mod optimal;

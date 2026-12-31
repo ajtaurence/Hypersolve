@@ -12,6 +12,7 @@
 //! neighbor is in the current layer), which needs no frontier list and no atomics on
 //! writes. Pull relies on the move set being closed under inverses.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -19,6 +20,8 @@ use hypersolve_core::kernels::{self, Kernel, WithKernel};
 use hypersolve_core::{Cube, Move, N_MOVES};
 
 use crate::coord::{Coordinate, is_symmetric};
+use crate::file::{FileError, Header, Kind, N_PARAMS, open, write};
+use crate::parallel::share;
 
 /// How distances are packed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -109,7 +112,7 @@ impl Words {
     }
 
     /// The `len` words of a file's payload, mapped if the byte order allows.
-    pub(crate) fn from_payload(m: &crate::file::Mapped, len: usize) -> Words {
+    fn from_payload(m: &crate::file::Mapped, len: usize) -> Words {
         if cfg!(target_endian = "little") {
             Words::Mapped {
                 map: m.map.clone(),
@@ -122,8 +125,49 @@ impl Words {
         }
     }
 
+    /// Writes a table file with these words. `params` say what the table is like.
+    pub(crate) fn save<const N: usize>(
+        &self,
+        path: &Path,
+        kind: Kind,
+        name: &str,
+        fingerprint: u64,
+        params: [u64; N],
+    ) -> std::io::Result<()> {
+        const { assert!(N <= N_PARAMS) };
+        let header = Header {
+            kind,
+            name: name.to_owned(),
+            fingerprint,
+            params: std::array::from_fn(|i| params.get(i).copied().unwrap_or(0)),
+            payload_len: 0,
+            payload_hash: 0,
+        };
+        self.with_le_bytes(|bytes| write(path, header, &[bytes]))
+    }
+
+    /// Opens a table file, mapped into memory. `len` checks its parameters and gives the
+    /// number of words there should be.
+    pub(crate) fn load(
+        path: &Path,
+        kind: Kind,
+        name: &str,
+        fingerprint: u64,
+        verify: bool,
+        len: impl FnOnce(&[u64; N_PARAMS]) -> Result<usize, FileError>,
+    ) -> Result<(Words, [u64; N_PARAMS]), FileError> {
+        let m = open(path, verify)?;
+        m.header.check(kind, name, fingerprint)?;
+        let params = m.header.params;
+        let len = len(&params)?;
+        if len.checked_mul(8) != Some(m.header.payload_len as usize) {
+            return Err(FileError::CorruptHeader);
+        }
+        Ok((Words::from_payload(&m, len), params))
+    }
+
     /// Calls `f` with the words' little-endian bytes, as files store them.
-    pub(crate) fn with_le_bytes<T>(&self, f: impl FnOnce(&[u8]) -> T) -> T {
+    fn with_le_bytes<T>(&self, f: impl FnOnce(&[u8]) -> T) -> T {
         let words = self.as_slice();
         if cfg!(target_endian = "little") {
             // SAFETY: u64 slices are valid byte slices of 8× the length.
@@ -336,13 +380,7 @@ impl DepthTable {
 impl DepthTable {
     /// Writes the table to `path` for coordinate `name` with the given fingerprint
     /// (see [`crate::file::fingerprint`]).
-    pub fn save(
-        &self,
-        path: &std::path::Path,
-        name: &str,
-        fingerprint: u64,
-    ) -> std::io::Result<()> {
-        use crate::file::{Header, Kind, N_PARAMS, write};
+    pub fn save(&self, path: &Path, name: &str, fingerprint: u64) -> std::io::Result<()> {
         assert!(
             self.layers.len() + 4 <= N_PARAMS,
             "too many layers to record"
@@ -353,45 +391,33 @@ impl DepthTable {
         params[2] = self.layers.len() as u64;
         params[3] = self.beyond;
         params[4..4 + self.layers.len()].copy_from_slice(&self.layers);
-        let header = Header {
-            kind: Kind::DepthTable,
-            name: name.to_owned(),
-            fingerprint,
-            params,
-            payload_len: 0,
-            payload_hash: 0,
-        };
         self.words
-            .with_le_bytes(|bytes| write(path, header, &[bytes]))
+            .save(path, Kind::DepthTable, name, fingerprint, params)
     }
 
     /// Opens a table file, checking it was built for `name` with `fingerprint`. The
     /// data is memory-mapped, not copied.
     pub fn load(
-        path: &std::path::Path,
+        path: &Path,
         name: &str,
         fingerprint: u64,
         verify: bool,
-    ) -> Result<DepthTable, crate::file::FileError> {
-        use crate::file::{FileError, Kind, open};
-        let m = open(path, verify)?;
-        let h = &m.header;
-        h.check(Kind::DepthTable, name, fingerprint)?;
-        let encoding = Encoding::from_id(h.params[1]).ok_or(FileError::CorruptHeader)?;
-        let size = h.params[0];
-        let n_layers = h.params[2] as usize;
-        if n_layers == 0 || n_layers + 4 > h.params.len() {
-            return Err(FileError::CorruptHeader);
-        }
-        let beyond = h.params[3];
-        let layers = h.params[4..4 + n_layers].to_vec();
-        let len = size.div_ceil(encoding.per_word()) as usize;
-        if h.payload_len != len as u64 * 8 {
-            return Err(FileError::CorruptHeader);
-        }
-        let words = Words::from_payload(&m, len);
+    ) -> Result<DepthTable, FileError> {
+        let encoding =
+            |p: &[u64; N_PARAMS]| Encoding::from_id(p[1]).ok_or(FileError::CorruptHeader);
+        let check = |p: &[u64; N_PARAMS]| {
+            let good = (1..=N_PARAMS as u64 - 4).contains(&p[2]);
+            let words = p[0].div_ceil(encoding(p)?.per_word()) as usize;
+            good.then_some(words).ok_or(FileError::CorruptHeader)
+        };
+        let (words, p) = Words::load(path, Kind::DepthTable, name, fingerprint, verify, check)?;
+        let layers = p[4..4 + p[2] as usize].to_vec();
         Ok(DepthTable::from_parts(
-            encoding, size, words, layers, beyond,
+            encoding(&p)?,
+            p[0],
+            words,
+            layers,
+            p[3],
         ))
     }
 }
@@ -408,30 +434,18 @@ impl NibbleView<'_> {
     pub fn get(self, i: u64) -> u8 {
         ((self.words[(i >> 4) as usize] >> ((i & 15) * 4)) & 15) as u8
     }
-
-    /// Hints the CPU to load entry `i`.
-    #[inline(always)]
-    pub fn prefetch(self, i: u64) {
-        prefetch(&self.words[(i >> 4) as usize]);
-    }
 }
 
 /// A [`Encoding::Mod3`] table's entries; see [`NibbleView`].
 #[derive(Copy, Clone, Debug)]
 pub struct Mod3View<'a> {
-    words: &'a [u64],
+    pub words: &'a [u64],
 }
 
 impl Mod3View<'_> {
     #[inline]
     pub fn get(self, i: u64) -> u8 {
         ((self.words[(i >> 5) as usize] >> ((i & 31) * 2)) & 3) as u8
-    }
-
-    /// Hints the CPU to load entry `i`.
-    #[inline(always)]
-    pub fn prefetch(self, i: u64) {
-        prefetch(&self.words[(i >> 5) as usize]);
     }
 }
 
@@ -581,9 +595,9 @@ fn build_with<C: Coordinate, K: Kernel>(
     let size = coord.size();
     let per = encoding.per_word();
     let n_words = size.div_ceil(per) as usize;
-    let words: Vec<AtomicU64> = (0..n_words).map(|_| AtomicU64::new(u64::MAX)).collect();
+    let mut words = vec![u64::MAX; n_words].into_boxed_slice();
     let cells = Cells {
-        words: &words,
+        words: AtomicU64::from_mut_slice(&mut words),
         encoding,
     };
     let threads = options.threads.max(1);
@@ -639,9 +653,8 @@ fn build_with<C: Coordinate, K: Kernel>(
         }
     }
 
-    let words: Vec<u64> = words.into_iter().map(AtomicU64::into_inner).collect();
     let beyond = size - reached;
-    DepthTable::from_parts(encoding, size, Words::Owned(words.into()), layers, beyond)
+    DepthTable::from_parts(encoding, size, Words::Owned(words), layers, beyond)
 }
 
 /// Where push finds the current layer.
@@ -674,55 +687,40 @@ fn push_layer<C: Coordinate, K: Kernel>(
         Source::List(list) => (list.len(), 1024),
         Source::Scan { .. } => (cells.words.len(), 256),
     };
-    let cursor = AtomicUsize::new(0);
     let collected = AtomicUsize::new(0);
-    let results: Vec<(u64, Vec<u64>)> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut count = 0u64;
-                    let mut found = Vec::new();
-                    let mut collecting = true;
-                    let mut children = [Cube::SOLVED; N_MOVES];
-                    let mut expand = |x: u64| {
-                        k.expand(&coord.unrank(x), &mut children);
-                        for (child, _) in children.iter().zip(allowed).filter(|(_, a)| **a) {
-                            let y = coord.rank(child);
-                            if cells.try_set(y, next) {
-                                count += 1;
-                                if collecting {
-                                    found.push(y);
-                                    if collected.fetch_add(1, Ordering::Relaxed)
-                                        >= FRONTIER_LIST_CAP
-                                    {
-                                        collecting = false;
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    loop {
-                        let start = cursor.fetch_add(chunk, Ordering::Relaxed);
-                        if start >= n_items {
-                            break;
-                        }
-                        let end = (start + chunk).min(n_items);
-                        match source {
-                            Source::List(list) => list[start..end].iter().for_each(|&x| expand(x)),
-                            Source::Scan { current, size } => {
-                                for i in start as u64 * per..(end as u64 * per).min(size) {
-                                    if cells.get(i) == current {
-                                        expand(i);
-                                    }
-                                }
-                            }
+    let results = share(n_items, chunk, threads, |chunks| {
+        let mut count = 0u64;
+        let mut found = Vec::new();
+        let mut collecting = true;
+        let mut children = [Cube::SOLVED; N_MOVES];
+        let mut expand = |x: u64| {
+            k.expand(&coord.unrank(x), &mut children);
+            for (child, _) in children.iter().zip(allowed).filter(|(_, a)| **a) {
+                let y = coord.rank(child);
+                if cells.try_set(y, next) {
+                    count += 1;
+                    if collecting {
+                        found.push(y);
+                        if collected.fetch_add(1, Ordering::Relaxed) >= FRONTIER_LIST_CAP {
+                            collecting = false;
                         }
                     }
-                    (count, found)
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                }
+            }
+        };
+        for r in chunks {
+            match source {
+                Source::List(list) => list[r].iter().for_each(|&x| expand(x)),
+                Source::Scan { current, size } => {
+                    for i in r.start as u64 * per..(r.end as u64 * per).min(size) {
+                        if cells.get(i) == current {
+                            expand(i);
+                        }
+                    }
+                }
+            }
+        }
+        (count, found)
     });
     let count = results.iter().map(|r| r.0).sum();
     let frontier = (collected.load(Ordering::Relaxed) <= FRONTIER_LIST_CAP)
@@ -746,53 +744,40 @@ fn pull_layer<C: Coordinate, K: Kernel>(
     let per = encoding.per_word();
     let bits = encoding.bits();
     let mask = u64::from(encoding.unreached());
-    let cursor = AtomicUsize::new(0);
-    let n_words = cells.words.len();
-    std::thread::scope(|s| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut count = 0u64;
-                    let mut children = [Cube::SOLVED; N_MOVES];
-                    loop {
-                        let start = cursor.fetch_add(CHUNK, Ordering::Relaxed);
-                        if start >= n_words {
-                            break;
-                        }
-                        for w in start..(start + CHUNK).min(n_words) {
-                            let old = cells.words[w].load(Ordering::Relaxed);
-                            let mut new = old;
-                            for slot in 0..per {
-                                let i = w as u64 * per + slot;
-                                if i >= size {
-                                    break;
-                                }
-                                let shift = slot as u32 * bits;
-                                if (old >> shift) & mask != mask {
-                                    continue;
-                                }
-                                k.expand(&coord.unrank(i), &mut children);
-                                let hit = children.iter().zip(allowed).any(|(child, a)| {
-                                    *a && cells.get(coord.rank(child)) == current
-                                });
-                                if hit {
-                                    new &= !((mask ^ u64::from(next)) << shift);
-                                    count += 1;
-                                }
-                            }
-                            if new != old {
-                                // This thread owns word `w`; others only read it, and
-                                // never mistake `next` for `current`.
-                                cells.words[w].store(new, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    count
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).sum()
-    })
+    let counts = share(cells.words.len(), CHUNK, threads, |chunks| {
+        let mut count = 0u64;
+        let mut children = [Cube::SOLVED; N_MOVES];
+        for w in chunks.flatten() {
+            let old = cells.words[w].load(Ordering::Relaxed);
+            let mut new = old;
+            for slot in 0..per {
+                let i = w as u64 * per + slot;
+                if i >= size {
+                    break;
+                }
+                let shift = slot as u32 * bits;
+                if (old >> shift) & mask != mask {
+                    continue;
+                }
+                k.expand(&coord.unrank(i), &mut children);
+                let hit = children
+                    .iter()
+                    .zip(allowed)
+                    .any(|(child, a)| *a && cells.get(coord.rank(child)) == current);
+                if hit {
+                    new &= !((mask ^ u64::from(next)) << shift);
+                    count += 1;
+                }
+            }
+            if new != old {
+                // This thread owns word `w`; others only read it, and never mistake `next`
+                // for `current`.
+                cells.words[w].store(new, Ordering::Relaxed);
+            }
+        }
+        count
+    });
+    counts.into_iter().sum()
 }
 
 #[cfg(test)]

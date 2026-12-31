@@ -12,7 +12,7 @@
 
 use std::ops::Range;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use hypersolve_core::kernels::{self, Kernel, WithKernel};
@@ -21,11 +21,13 @@ use hypersolve_core::sequence::SequenceFilter;
 use hypersolve_core::symmetry::{invert_sequence, unmap_twists};
 use hypersolve_core::{Cube, Move, N_MOVES, SignedPerm, Symmetry};
 use hypersolve_tables::coord::{Coordinate, K4Orientation};
+use hypersolve_tables::parallel::MOST_THREADS;
 use hypersolve_tables::subgroup::{
     HiKiQuotient, KiIPieces, KiOPermITwist, KiPermutation, N_H1_MOVES, h1_moves, ki_moves,
 };
 use hypersolve_tables::table::{DepthTable, Mod3View, NibbleView};
 
+use crate::deepen::OnSolution;
 use crate::stop::{Halt, Stop, StopOnPanic};
 use crate::tables::FastTables;
 use crate::two_phase::{PhaseOne, ROUNDS, TwoPhase};
@@ -86,12 +88,25 @@ pub(crate) struct Shared<'a> {
     best: AtomicU8,
     halt: Halt<'a>,
     target: u8,
-    found: Mutex<Option<Vec<Move>>>,
-    #[allow(clippy::type_complexity)]
-    on_solution: Mutex<&'a mut (dyn FnMut(&[Move]) + Send)>,
+    /// The shortest solution, and what to call with a shorter one.
+    found: Mutex<(Option<Vec<Move>>, OnSolution<'a>)>,
 }
 
-impl Shared<'_> {
+impl<'a> Shared<'a> {
+    /// For solutions of at most `max_length` moves, until there is one of `target`.
+    fn new(max_length: Option<usize>, target: usize, halt: Halt<'a>, f: OnSolution<'a>) -> Self {
+        Shared {
+            best: AtomicU8::new(max_length.map_or(u8::MAX, |m| m.min(253) as u8 + 1)),
+            halt,
+            target: target.min(254) as u8,
+            found: Mutex::new((None, f)),
+        }
+    }
+
+    fn take_solution(&self) -> Option<Vec<Move>> {
+        self.found.lock().unwrap().0.take()
+    }
+
     /// The length to beat; `u8::MAX` means none yet.
     #[inline(always)]
     pub(crate) fn best(&self) -> u8 {
@@ -113,8 +128,8 @@ impl Shared<'_> {
         let mut found = self.found.lock().unwrap();
         if len < usize::from(self.best()) {
             self.best.store(len as u8, Ordering::Relaxed);
-            (self.on_solution.lock().unwrap())(&solution);
-            *found = Some(solution);
+            (found.1)(&solution);
+            found.0 = Some(solution);
             if len <= usize::from(self.target) {
                 self.halt.stop();
             }
@@ -185,9 +200,6 @@ pub struct Task {
     pub parts: u32,
 }
 
-/// More threads than this are of no use.
-const MOST_THREADS: usize = 1024;
-
 /// Spreads `threads` workers over the first `images` distinct images, partitioning an
 /// image's search when it has several workers.
 pub fn plan(threads: usize, images: usize) -> Vec<Task> {
@@ -243,9 +255,12 @@ impl<'a> Views<'a> {
 }
 
 #[derive(Debug)]
-/// Phase-2 moves allowed after a move on each axis (4 = none),
-/// with their state permutations contiguous for batched application.
 struct MoveLists {
+    /// The moves of phase 1, and those of phase 3.
+    all: Box<[Move]>,
+    ki: Box<[Move]>,
+    /// Phase-2 moves allowed after a move on each axis (4 = none), with their state
+    /// permutations contiguous for batched application.
     h1: [Box<[Move]>; 5],
     h1_cubes: [Box<[Cube]>; 5],
     /// All of `h1_moves()`, in the bit order of the descent masks.
@@ -279,6 +294,8 @@ impl MoveLists {
             h1_pos[m.index()] = j as u8;
         }
         MoveLists {
+            all: Move::all().collect(),
+            ki: ki_moves().into(),
             h1: lists,
             h1_cubes: cubes,
             all_filter: SequenceFilter::all(),
@@ -300,8 +317,6 @@ struct Worker<'a, K> {
     v: Views<'a>,
     lists: &'a MoveLists,
     shared: &'a Shared<'a>,
-    all: Box<[Move]>,
-    ki: Box<[Move]>,
     path: Vec<Move>,
     original: Cube,
     frame: SignedPerm,
@@ -373,7 +388,7 @@ impl<K: Kernel> Worker<'_, K> {
         let d1 = self
             .t
             .k4
-            .exact_depth(&K4Orientation, &self.all, r)
+            .exact_depth(&K4Orientation, &self.lists.all, r)
             .expect("K4 is connected");
         for round in 0..MAX_LEN as u8 {
             // Phase 2 and 3 take at least one move each unless already solved.
@@ -422,8 +437,7 @@ impl<K: Kernel> Worker<'_, K> {
             return;
         }
         let allowed = self.phase1_allowed();
-        for i in 0..self.all.len() {
-            let m = self.all[i];
+        for &m in &self.lists.all {
             if allowed >> m.index() & 1 == 0 {
                 continue;
             }
@@ -686,8 +700,7 @@ impl<K: Kernel> Worker<'_, K> {
             return false;
         }
         let last = self.last_axis();
-        for i in 0..self.ki.len() {
-            let m = self.ki[i];
+        for &m in &self.lists.ki {
             if m.axis() == last {
                 continue;
             }
@@ -747,8 +760,6 @@ impl WithKernel for Job<'_> {
             v: Views::new(self.tables),
             lists: self.lists,
             shared: self.shared,
-            all: Move::all().collect(),
-            ki: ki_moves().into(),
             path: Vec::with_capacity(MAX_LEN),
             original: self.original,
             frame,
@@ -817,6 +828,17 @@ impl FastSolver {
         options: &FastOptions,
         on_solution: &mut (dyn FnMut(&[Move]) + Send),
     ) -> FastResult {
+        self.solve_within(cube, options, on_solution, None)
+    }
+
+    /// [`FastSolver::solve_with`], also stopping with `outer`.
+    pub(crate) fn solve_within(
+        &self,
+        cube: &Cube,
+        options: &FastOptions,
+        on_solution: OnSolution<'_>,
+        outer: Option<&Halt<'_>>,
+    ) -> FastResult {
         let start = Instant::now();
         if cube.is_solved() {
             on_solution(&[]);
@@ -830,7 +852,8 @@ impl FastSolver {
             };
         }
         let images = options.images.unwrap_or(options.threads);
-        self.solve_tasks(cube, &plan(options.threads, images), options, on_solution)
+        let tasks = plan(options.threads, images);
+        self.run(cube, &tasks, options, on_solution, outer)
     }
 
     /// Like [`FastSolver::solve_with`] with an explicit work assignment (for
@@ -846,48 +869,23 @@ impl FastSolver {
         self.run(cube, tasks, options, on_solution, None)
     }
 
-    /// [`FastSolver::solve_with`], also stopping when `stop` is set.
-    pub(crate) fn solve_until(
-        &self,
-        cube: &Cube,
-        options: &FastOptions,
-        on_solution: &mut (dyn FnMut(&[Move]) + Send),
-        stop: &AtomicBool,
-    ) -> FastResult {
-        if cube.is_solved() {
-            return self.solve_with(cube, options, on_solution);
-        }
-        let images = options.images.unwrap_or(options.threads);
-        let tasks = plan(options.threads, images);
-        self.run(cube, &tasks, options, on_solution, Some(stop))
-    }
-
     fn run(
         &self,
         cube: &Cube,
         tasks: &[Task],
         options: &FastOptions,
         on_solution: &mut (dyn FnMut(&[Move]) + Send),
-        external_stop: Option<&AtomicBool>,
+        outer: Option<&Halt<'_>>,
     ) -> FastResult {
         let start = Instant::now();
-        let shared = Shared {
-            // `best` is the length to beat; u8::MAX means none yet.
-            best: AtomicU8::new(options.max_length.map_or(u8::MAX, |m| m.min(253) as u8 + 1)),
-            halt: Halt::new(
-                options.time_limit.and_then(|d| start.checked_add(d)),
-                [external_stop, options.stop.as_ref().map(Stop::flag)],
-            ),
-            target: options.target_length.map_or(0, |t| t.min(254) as u8),
-            found: Mutex::new(None),
-            on_solution: Mutex::new(on_solution),
-        };
+        let halt = Halt::new(options.time_limit, options.stop.as_ref(), outer);
+        let target = options.target_length.unwrap_or(0);
+        let shared = Shared::new(options.max_length, target, halt, on_solution);
         let two_phase = self.phase_one.as_ref().map(|t| {
             let ball = self.tables.h1_ball.as_ref().expect("loaded with it");
             let lead = Duration::from_secs_f64(LEAD / tasks.len().max(1) as f64);
-            let lead = options
-                .time_limit
-                .map_or(lead, |t| lead.min(t.mul_f64(LEAD_SHARE)));
+            let left = shared.halt.left();
+            let lead = left.map_or(lead, |t| lead.min(t.mul_f64(LEAD_SHARE)));
             let search = TwoPhase::new(t, &self.tables.k4, ball, &shared, *cube, 0..ROUNDS.len());
             (search, start + lead)
         });
@@ -923,7 +921,7 @@ impl FastSolver {
             })
         });
         FastResult {
-            solution: shared.found.lock().unwrap().take(),
+            solution: shared.take_solution(),
             exhausted: all_exhausted,
             nodes: phase_nodes.iter().sum(),
             phase_nodes,
@@ -932,29 +930,23 @@ impl FastSolver {
         }
     }
 
-    /// The best solution shorter than `best` that some rounds of the two-phase search give, on
-    /// this thread. For trying many states a little each. `None` without the table for it.
+    /// The best solution of at most `max_length` moves that some rounds of the two-phase
+    /// search give, on this thread. For trying many states a little each. `None` without the
+    /// table for it.
     pub(crate) fn solve_rounds(
         &self,
         cube: &Cube,
-        best: usize,
+        max_length: usize,
         rounds: Range<usize>,
-        deadline: Option<Instant>,
-        stop: Option<&Stop>,
+        halt: &Halt<'_>,
     ) -> Option<Vec<Move>> {
         let phase_one = self.phase_one.as_ref()?;
         let ball = self.tables.h1_ball.as_ref()?;
         let mut ignore = |_: &[Move]| {};
-        let shared = Shared {
-            best: AtomicU8::new(best.min(254) as u8),
-            halt: Halt::new(deadline, [None, stop.map(Stop::flag)]),
-            target: 0,
-            found: Mutex::new(None),
-            on_solution: Mutex::new(&mut ignore),
-        };
+        let shared = Shared::new(Some(max_length), 0, halt.within(None), &mut ignore);
         let search = TwoPhase::new(phase_one, &self.tables.k4, ball, &shared, *cube, rounds);
         kernels::dispatch(Rounds(&search));
-        shared.found.lock().unwrap().take()
+        shared.take_solution()
     }
 
     /// Whether [`FastSolver::solve_rounds`] can find anything.

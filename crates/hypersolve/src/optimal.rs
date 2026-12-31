@@ -15,9 +15,7 @@
 //!
 //! Reach on this hardware: see docs/design/optimal.md.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hypersolve_core::kernels::{self, Kernel, WithKernel};
 use hypersolve_core::moves::TWISTS_PER_FACE;
@@ -25,9 +23,11 @@ use hypersolve_core::sequence::SequenceFilter;
 use hypersolve_core::{Cube, Move, N_MOVES};
 use hypersolve_tables::cell_filter::CellFilter;
 use hypersolve_tables::class_ball::ClassBall;
+use hypersolve_tables::parallel::{Chunks, share};
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::BuildOptions;
 
+use crate::deepen::{Found, MAX_LENGTH, OnSolution, deepen};
 use crate::stop::{Halt, Stop, StopOnPanic};
 
 /// How far from solved the search looks states up, and the memory for it.
@@ -178,16 +178,18 @@ pub struct OptimalResult {
 #[derive(Debug)]
 pub struct OptimalSolver {
     tables: OptimalTables,
-    all: Box<[Move]>,
     lists: MoveLists,
-    /// Over `all`, whose positions are the move indices.
+    /// Over all moves, whose positions are the move indices.
     filter: &'static SequenceFilter,
 }
 
-/// The moves allowed after a move on each axis (4 = none), with
-/// their state permutations contiguous for batched application.
 #[derive(Debug)]
 struct MoveLists {
+    all: Box<[Move]>,
+    /// The moves (bits by index) on each axis.
+    axes: [u128; 4],
+    /// The moves allowed after a move on each axis (4 = none), with their state
+    /// permutations contiguous for batched application.
     moves: [Box<[Move]>; 5],
     cubes: [Box<[Cube]>; 5],
 }
@@ -197,22 +199,17 @@ impl MoveLists {
         let moves: [Box<[Move]>; 5] =
             std::array::from_fn(|last| Move::all().filter(|m| m.axis() != last).collect());
         let cubes = std::array::from_fn(|i| moves[i].iter().map(|m| *m.cube()).collect());
-        MoveLists { moves, cubes }
+        let mut axes = [0; 4];
+        for m in Move::all() {
+            axes[m.axis()] |= 1 << m.index();
+        }
+        MoveLists {
+            all: Move::all().collect(),
+            axes,
+            moves,
+            cubes,
+        }
     }
-}
-
-#[derive(Clone, Copy)]
-struct Views<'a> {
-    ball: &'a ClassBall,
-    cells: &'a CellFilter,
-}
-
-struct Shared<'a> {
-    halt: Halt<'a>,
-    wanted: usize,
-    found: Mutex<Vec<Vec<Move>>>,
-    #[allow(clippy::type_complexity)]
-    on_solution: Mutex<&'a mut (dyn FnMut(&[Move]) + Send)>,
 }
 
 /// A subtree root of an iteration, and the moves to it.
@@ -222,24 +219,13 @@ struct Prefix {
     path: Vec<Move>,
 }
 
-/// The moves (bits by index) on each axis.
-fn moves_by_axis() -> [u128; 4] {
-    let mut axes = [0; 4];
-    for m in Move::all() {
-        axes[m.axis()] |= 1 << m.index();
-    }
-    axes
-}
-
 struct Worker<'a, 's, K> {
     k: K,
-    v: Views<'a>,
-    all: &'a [Move],
+    ball: &'a ClassBall,
+    cells: &'a CellFilter,
     lists: &'a MoveLists,
     filter: &'a SequenceFilter,
-    /// The moves (bits by index) on each axis.
-    axes: [u128; 4],
-    shared: &'a Shared<'s>,
+    found: &'a Found<'s>,
     original: Cube,
     path: Vec<Move>,
     nodes: u64,
@@ -255,7 +241,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
         }
         if self.nodes >= self.next_check {
             self.next_check = self.nodes + 4096;
-            self.stopped = self.shared.halt.check();
+            self.stopped = self.found.halt.check();
         }
         self.stopped
     }
@@ -280,17 +266,17 @@ impl<K: Kernel> Worker<'_, '_, K> {
         if self.should_stop() {
             return;
         }
-        if left <= self.v.ball.radius() {
-            if self.v.ball.get(c).is_some_and(|d| d <= left) {
+        if left <= self.ball.radius() {
+            if self.ball.get(c).is_some_and(|d| d <= left) {
                 self.tails(c, left);
             }
             return;
         }
-        let radius = self.v.cells.radius();
+        let radius = self.cells.radius();
         if left == radius + 1 {
             let last = self.path.last().map(|m| m.axis());
             for (axis, key) in c.cell_hashes([0, 1, 2, 3]).into_iter().enumerate() {
-                if Some(axis) != last && self.v.cells.contains(key) && !self.stopped {
+                if Some(axis) != last && self.cells.contains(key) && !self.stopped {
                     self.cell(c, axis, left - 1);
                 }
             }
@@ -311,7 +297,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
             kept += (allowed >> m.index() & 1) as usize;
         }
         if left == radius + 2 {
-            self.cells(moves, &children, &keep[..kept], left - 1);
+            self.probe_cells(moves, &children, &keep[..kept], left - 1);
             return;
         }
         for &i in &keep[..kept] {
@@ -329,8 +315,8 @@ impl<K: Kernel> Worker<'_, '_, K> {
     /// each cell that can be twisted next tells whether any of its twists may lead within
     /// it.
     #[inline(always)]
-    fn cells(&mut self, moves: &[Move], children: &[Cube; N_MOVES], keep: &[u8], left: u8) {
-        let cells = self.v.cells;
+    fn probe_cells(&mut self, moves: &[Move], children: &[Cube; N_MOVES], keep: &[u8], left: u8) {
+        let cells = self.cells;
         let mut keys = [[0u64; 3]; N_MOVES];
         let axes = |i: u8| OTHER_AXES[moves[usize::from(i)].axis()];
         for (&i, keys) in keep.iter().zip(&mut keys) {
@@ -360,8 +346,8 @@ impl<K: Kernel> Worker<'_, '_, K> {
     #[inline(always)]
     fn cell(&mut self, c: &Cube, axis: usize, left: u8) {
         let k = self.k;
-        let cells = self.v.cells;
-        let mut moves = self.allowed() & self.axes[axis];
+        let cells = self.cells;
+        let mut moves = self.allowed() & self.lists.axes[axis];
         let [first, others @ ..] = OTHER_AXES[axis];
         let mut twisted = [(0u8, Cube::SOLVED, 0u64); TWISTS_PER_FACE];
         let mut n = 0;
@@ -381,7 +367,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
                 && y.cell_hashes(others).iter().all(holds)
                 && y.inverse().cell_hashes([0, 1, 2, 3]).iter().all(holds)
             {
-                self.path.push(self.all[usize::from(*i)]);
+                self.path.push(self.lists.all[usize::from(*i)]);
                 self.tails(y, left);
                 self.path.pop();
                 if self.stopped {
@@ -407,13 +393,12 @@ impl<K: Kernel> Worker<'_, '_, K> {
             return;
         }
         let allowed = self.allowed();
-        for i in 0..self.all.len() {
-            let m = self.all[i];
+        for &m in &self.lists.all {
             if allowed >> m.index() & 1 == 0 {
                 continue;
             }
             let child = self.k.apply(c, m);
-            if self.v.ball.get(&child).is_some_and(|d| d < left) {
+            if self.ball.get(&child).is_some_and(|d| d < left) {
                 self.path.push(m);
                 self.tails(&child, left - 1);
                 self.path.pop();
@@ -431,28 +416,17 @@ impl<K: Kernel> Worker<'_, '_, K> {
                 .is_solved(),
             "optimal solver produced a wrong solution"
         );
-        let s = self.shared;
-        let mut found = s.found.lock().unwrap();
-        if found.len() < s.wanted {
-            found.push(self.path.clone());
-            (s.on_solution.lock().unwrap())(&self.path);
-        }
-        if found.len() >= s.wanted {
-            s.halt.stop();
-            self.stopped = true;
-        }
+        self.found.add(&self.path);
+        self.stopped = self.found.halt.is_stopped();
     }
 }
 
 struct Job<'a, 's> {
-    v: Views<'a>,
-    all: &'a [Move],
-    lists: &'a MoveLists,
-    filter: &'a SequenceFilter,
-    shared: &'a Shared<'s>,
+    solver: &'a OptimalSolver,
+    found: &'a Found<'s>,
     original: Cube,
     prefixes: &'a [Prefix],
-    next: &'a AtomicUsize,
+    chunks: Chunks<'a>,
     left: u8,
 }
 
@@ -462,19 +436,18 @@ impl WithKernel for Job<'_, '_> {
     fn run<K: Kernel>(self, k: K) -> u64 {
         let mut w = Worker {
             k,
-            v: self.v,
-            all: self.all,
-            lists: self.lists,
-            filter: self.filter,
-            axes: moves_by_axis(),
-            shared: self.shared,
+            ball: &self.solver.tables.ball,
+            cells: &self.solver.tables.cells,
+            lists: &self.solver.lists,
+            filter: self.solver.filter,
+            found: self.found,
             original: self.original,
             path: Vec::with_capacity(64),
             nodes: 0,
             next_check: 0,
             stopped: false,
         };
-        while let Some(p) = self.prefixes.get(self.next.fetch_add(1, Ordering::Relaxed)) {
+        for p in self.chunks.flat_map(|r| &self.prefixes[r]) {
             w.path.clear();
             w.path.extend_from_slice(&p.path);
             w.search(&p.state, self.left);
@@ -495,7 +468,6 @@ impl OptimalSolver {
         );
         OptimalSolver {
             tables,
-            all: Move::all().collect(),
             lists: MoveLists::new(),
             filter: SequenceFilter::all(),
         }
@@ -503,13 +475,6 @@ impl OptimalSolver {
 
     pub fn tables(&self) -> &OptimalTables {
         &self.tables
-    }
-
-    fn views(&self) -> Views<'_> {
-        Views {
-            ball: &self.tables.ball,
-            cells: &self.tables.cells,
-        }
     }
 
     /// A lower bound on the distance from one lookup: exact near solved.
@@ -555,58 +520,26 @@ impl OptimalSolver {
         )
     }
 
-    /// [`OptimalSolver::solve_with`], also stopping when `stop` is set or when
-    /// `on_lower` returns true. `on_lower(d)` is called before searching depth `d`:
-    /// `d` is then a proven lower bound.
+    /// [`OptimalSolver::solve_with`], also stopping with `outer` or when `on_lower` returns
+    /// true. `on_lower(d)` is called before searching depth `d`: `d` is then a proven lower
+    /// bound.
     pub(crate) fn run(
         &self,
         cube: &Cube,
         options: &OptimalOptions,
-        on_solution: &mut (dyn FnMut(&[Move]) + Send),
+        on_solution: OnSolution<'_>,
         on_lower: &mut dyn FnMut(usize) -> bool,
-        external_stop: Option<&AtomicBool>,
+        outer: Option<&Halt<'_>>,
     ) -> OptimalResult {
-        let start = Instant::now();
-        let shared = Shared {
-            halt: Halt::new(
-                options.time_limit.and_then(|d| start.checked_add(d)),
-                [external_stop, options.stop.as_ref().map(Stop::flag)],
-            ),
-            wanted: options.max_solutions.max(1),
-            found: Mutex::new(Vec::new()),
-            on_solution: Mutex::new(on_solution),
-        };
-        let v = self.views();
-        let max_length = options.max_length.unwrap_or(64).min(64) as u8;
-        let mut lower = self.lower_bound(cube) as u8;
-        let mut nodes = 0;
-        let mut d = lower;
-        while d <= max_length {
-            // With no solution yet, every shorter length has been ruled out.
-            if shared.found.lock().unwrap().is_empty() && on_lower(usize::from(d)) {
-                shared.halt.cut_short();
-                break;
-            }
-            let before = shared.found.lock().unwrap().len();
-            nodes += self.iteration(cube, d, options.threads.max(1), v, &shared);
-            let found = shared.found.lock().unwrap().len();
-            if shared.halt.was_cut_short() || found >= shared.wanted {
-                break;
-            }
-            if found == before && found == 0 {
-                lower = d + 1;
-            }
-            d += 1;
-        }
-        let solutions = shared.found.into_inner().unwrap();
-        let finished = solutions.len() >= shared.wanted || !shared.halt.was_cut_short();
-        OptimalResult {
-            lower_bound: solutions.first().map_or(usize::from(lower), Vec::len),
-            solutions,
-            finished,
-            nodes,
-            elapsed: start.elapsed(),
-        }
+        let lengths = self.lower_bound(cube)..=MAX_LENGTH;
+        deepen(
+            lengths,
+            options,
+            outer,
+            on_solution,
+            on_lower,
+            |d, found| self.iteration(cube, d, options.threads, found),
+        )
     }
 
     /// About how many nodes it takes to search length `d` of one state with a filter of this
@@ -626,36 +559,20 @@ impl OptimalSolver {
         d: usize,
         threads: usize,
         halt: &Halt<'_>,
-        on_solution: &mut (dyn FnMut(&[Move]) + Send),
+        on_solution: OnSolution<'_>,
     ) -> u64 {
         if self.lower_bound(cube) > d {
             return 0;
         }
-        let shared = Shared {
-            halt: Halt::new(halt.deadline, [Some(&halt.stop), halt.others[0]]),
-            wanted: usize::MAX,
-            found: Mutex::new(Vec::new()),
-            on_solution: Mutex::new(on_solution),
-        };
-        let nodes = self.iteration(cube, d as u8, threads, self.views(), &shared);
-        if shared.halt.was_cut_short() {
-            // For the same reason, which the caller's may not have noticed yet.
-            halt.check();
-        }
-        nodes
+        let found = Found::new(halt.within(None), usize::MAX, on_solution);
+        self.iteration(cube, d, threads, &found)
     }
 
     /// One IDA* iteration: every solution of exactly `d` moves, split over threads by
     /// the first moves.
-    fn iteration(
-        &self,
-        cube: &Cube,
-        d: u8,
-        threads: usize,
-        v: Views<'_>,
-        shared: &Shared<'_>,
-    ) -> u64 {
-        let r = v.cells.radius();
+    fn iteration(&self, cube: &Cube, d: usize, threads: usize, found: &Found<'_>) -> u64 {
+        let d = d as u8;
+        let r = self.tables.cells.radius();
         // Subtree roots two moves deep (about 6,000), or fewer near the ball.
         let depth = d.saturating_sub(r).min(2);
         let mut prefixes = vec![Prefix {
@@ -666,7 +583,7 @@ impl OptimalSolver {
             let mut next = Vec::new();
             for p in &prefixes {
                 let allowed = self.filter.after_path(&p.path);
-                for &m in &self.all {
+                for &m in &self.lists.all {
                     if allowed >> m.index() & 1 == 0 {
                         continue;
                     }
@@ -678,32 +595,17 @@ impl OptimalSolver {
             }
             prefixes = next;
         }
-        let next = AtomicUsize::new(0);
-        let threads = threads.min(prefixes.len()).max(1);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..threads)
-                .map(|_| {
-                    let job = Job {
-                        v,
-                        all: &self.all,
-                        lists: &self.lists,
-                        filter: self.filter,
-                        shared,
-                        original: *cube,
-                        prefixes: &prefixes,
-                        next: &next,
-                        left: d - depth,
-                    };
-                    scope.spawn(move || {
-                        let _guard = StopOnPanic(&shared.halt.stop);
-                        kernels::dispatch(job)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("optimal worker panicked"))
-                .sum()
-        })
+        let nodes = share(prefixes.len(), 1, threads, |chunks| {
+            let _guard = StopOnPanic(&found.halt.stop);
+            kernels::dispatch(Job {
+                solver: self,
+                found,
+                original: *cube,
+                prefixes: &prefixes,
+                chunks,
+                left: d - depth,
+            })
+        });
+        nodes.into_iter().sum()
     }
 }

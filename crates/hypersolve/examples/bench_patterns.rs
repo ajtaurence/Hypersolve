@@ -140,21 +140,22 @@ fn main() {
             let setup = start.elapsed();
             let start = Instant::now();
             let (mut quick, mut best) = (String::new(), None);
-            solver.improve(Some(&fast), threads, None, Some(limit), None, &mut |s| {
+            let options = FastOptions {
+                threads,
+                time_limit: Some(limit),
+                ..FastOptions::default()
+            };
+            solver.improve(Some(&fast), &options, &mut |s| {
                 quick += &format!("{} in {:.1}, ", s.len(), start.elapsed().as_secs_f64());
                 best = Some(s.len());
             });
-            let options = OptimalOptions {
+            let exact = OptimalOptions {
                 time_limit: Some(limit),
                 ..OptimalOptions::default()
             };
             let optimal = || Some(optimal.clone());
             let proven =
-                solver.solve_with_progress(&options, Some(&optimal), &mut |_| {}, &mut |_| {});
-            let options = FastOptions {
-                time_limit: Some(limit),
-                ..FastOptions::default()
-            };
+                solver.solve_with_progress(&exact, Some(&optimal), &mut |_| {}, &mut |_| {});
             let rest = b.to_cube().inverse().then(&a.to_cube());
             let one = fast.solve(&rest, &options).solution.map(|s| s.len());
             for (sum, found) in sums.iter_mut().zip([best, one]) {

@@ -6,6 +6,7 @@ use hypersolve_core::{Cube, Move, N_MOVES};
 
 use super::tables::{index, put_before};
 use super::{GoalSolver, Start};
+use crate::stop::Halt;
 
 /// Scores this and above are for nodes that can't help.
 const HOPELESS: u16 = 1023;
@@ -18,28 +19,28 @@ impl GoalSolver {
         width: usize,
         threads: usize,
         best: usize,
-        stopped: &(dyn Fn() -> bool + Sync),
+        halt: &Halt<'_>,
     ) -> Option<Vec<Move>> {
         let mut level = vec![Cube::SOLVED];
         // For each length, which node of the one before each comes from, and the index of the
         // move put before that.
         let mut levels: Vec<Vec<(u32, u8)>> = Vec::new();
         for g in 1..best {
-            if stopped() {
+            if halt.check() {
                 return None;
             }
             let part = level.len().div_ceil(threads);
             let scored: Vec<Scored> = std::thread::scope(|s| {
                 let handles: Vec<_> = level
                     .chunks(part)
-                    .map(|nodes| s.spawn(move || self.score(nodes, g, best, stopped)))
+                    .map(|nodes| s.spawn(move || self.score(nodes, g, best, halt)))
                     .collect();
                 handles
                     .into_iter()
                     .map(|h| h.join().expect("goal worker panicked"))
                     .collect()
             });
-            if stopped() {
+            if halt.check() {
                 return None;
             }
             let mut ends: Vec<(u8, usize)> = scored
@@ -54,7 +55,7 @@ impl GoalSolver {
             ends.sort_unstable();
             for (n, (d, i)) in ends.into_iter().enumerate() {
                 let slow = matches!(self.start, Start::Open(..));
-                if (slow || n % 4096 == 4095) && stopped() {
+                if (slow || n % 4096 == 4095) && halt.check() {
                     return None;
                 }
                 // From the first move so far to the last one.
@@ -93,14 +94,14 @@ impl GoalSolver {
                     }
                 }
             }
-            if stopped() {
+            if halt.check() {
                 return None;
             }
             order.sort_unstable();
             let mut seen = HashSet::new();
             let (mut next, mut from) = (Vec::new(), Vec::new());
             for (n, (_, i)) in order.into_iter().enumerate() {
-                if n % 4096 == 4095 && stopped() {
+                if n % 4096 == 4095 && halt.check() {
                     return None;
                 }
                 let (parent, i) = (i as usize / N_MOVES, i as usize % N_MOVES);
@@ -136,13 +137,7 @@ impl GoalSolver {
 
     /// Scores the children of `nodes`, sequences of `g` moves: the lower the closer to the
     /// goal they seem.
-    fn score(
-        &self,
-        nodes: &[Cube],
-        g: usize,
-        best: usize,
-        stopped: &(dyn Fn() -> bool + Sync),
-    ) -> Scored {
+    fn score(&self, nodes: &[Cube], g: usize, best: usize, halt: &Halt<'_>) -> Scored {
         let mut out = Scored {
             scores: Vec::with_capacity(nodes.len() * N_MOVES),
             counts: vec![0; usize::from(HOPELESS) + 1],
@@ -150,7 +145,7 @@ impl GoalSolver {
         };
         let near = self.near_keys();
         for (n, y) in nodes.iter().enumerate() {
-            if n % 4096 == 4095 && stopped() {
+            if n % 4096 == 4095 && halt.check() {
                 break;
             }
             let at = y.bytes();
