@@ -13,7 +13,6 @@ use hypersolve_core::stickers::{Deduction, N_STICKERS, Painting, deduce, place};
 use hypersolve_core::{Cube, Goal, Move, SignedPerm, Twist};
 use serde::{Deserialize, Serialize};
 
-use crate::panels::ends::End;
 use crate::render::geometry::Look;
 
 /// What an end's twists are applied to.
@@ -224,6 +223,45 @@ fn difference(from: &Oracle, mut to: Oracle) -> Oracle {
 pub struct Problem {
     pub from: Endpoint,
     pub to: Endpoint,
+}
+
+/// One of the problem's ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    From,
+    To,
+}
+
+impl End {
+    pub const ALL: [End; 2] = [End::From, End::To];
+
+    pub fn other(self) -> End {
+        match self {
+            End::From => End::To,
+            End::To => End::From,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            End::From => "From",
+            End::To => "To",
+        }
+    }
+
+    pub fn of(self, p: &Problem) -> &Endpoint {
+        match self {
+            End::From => &p.from,
+            End::To => &p.to,
+        }
+    }
+
+    pub fn of_mut(self, p: &mut Problem) -> &mut Endpoint {
+        match self {
+            End::From => &mut p.from,
+            End::To => &mut p.to,
+        }
+    }
 }
 
 impl Problem {
@@ -465,12 +503,13 @@ mod twists_text {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use hypersolve_core::moves::to_moves;
     use hypersolve_core::notation::parse_sequence;
 
-    fn end(text: &str) -> Endpoint {
+    /// Solved, then some twists.
+    pub fn end(text: &str) -> Endpoint {
         Endpoint {
             twists: parse_sequence(text).unwrap(),
             ..Endpoint::default()

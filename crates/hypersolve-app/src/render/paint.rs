@@ -6,16 +6,14 @@
 //! the middle, as in the twisting view. That only changes what is drawn where, not
 //! the painting.
 
-use eframe::egui::{self, Color32, CursorIcon, PointerButton, Sense, Shape, Stroke};
-use hypersolve_core::geometry::{Face, SignedPerm, position_index, position_vector};
+use eframe::egui::{self, Color32, CursorIcon, PointerButton, Sense, Stroke};
+use hypersolve_core::Face;
 use hypersolve_core::oracle::Oracle;
-use hypersolve_core::stickers::{N_STICKERS, Painting, sticker, sticker_side};
+use hypersolve_core::stickers::{N_STICKERS, Painting, sticker_side};
 
-use super::geometry::{
-    BLANK, Camera, Projection, Quad, StickerId, Style, pale, pick, project_with,
-};
+use super::geometry::{Camera, Look, Projector, Quad, pick, project, sticker_cell};
 use super::gizmo;
-use super::widget::{Controls, shapes, steer};
+use super::widget::{View, outline, shapes, steer};
 
 /// What a click on the paint view does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,26 +55,22 @@ impl Area {
 
 #[derive(Debug)]
 pub struct PaintView {
-    /// The whole-puzzle rotation the view is drawn in.
-    frame: SignedPerm,
+    /// The painted puzzle, turned as a whole.
+    held: Oracle,
     quads: Vec<Quad>,
 }
 
 impl Default for PaintView {
     fn default() -> Self {
         PaintView {
-            frame: SignedPerm::IDENTITY,
+            held: Oracle::SOLVED,
             quads: Vec::new(),
         }
     }
 }
 
-/// What the paint view shows and edits.
-pub struct PaintSettings<'a> {
-    pub camera: &'a mut Camera,
-    pub projection: &'a Projection,
-    pub style: &'a Style,
-    pub controls: &'a Controls,
+/// What a click paints, and what to show besides the painting.
+pub struct PaintOptions<'a> {
     pub brush: Brush,
     pub area: Area,
     /// Colors filled in because they are forced, drawn paler than painted ones.
@@ -86,42 +80,45 @@ pub struct PaintSettings<'a> {
 }
 
 impl PaintView {
-    /// The physical sticker drawn as `id` in the view's frame.
-    fn sticker_of(&self, id: StickerId) -> usize {
-        let p = position_index(self.frame.apply(position_vector(id.piece)));
-        let dir = self.frame.apply(id.home.vector());
-        sticker(p, dir.iter().position(|&x| x != 0).expect("a face"))
-    }
-
-    /// Turns the view by the whole-puzzle rotation `r` (of the cells as drawn): the
-    /// sticker drawn on screen cell `c` is drawn on `r(c)` afterwards.
-    fn turn(&mut self, r: SignedPerm) {
-        self.frame = self.frame.compose(r.inverse());
-    }
-
     /// The cell that isn't drawn.
     pub fn hidden(&self) -> Face {
-        Face::from_vector(self.frame.apply(Face::O.vector())).expect("a cell")
+        let mut stickers = 0..N_STICKERS;
+        let i = stickers.find(|&i| sticker_cell(&self.held, i) == Face::O);
+        sticker_side(i.expect("something is there"))
     }
 
     /// Brings the hidden cell to the middle.
     pub fn show_hidden(&mut self) {
-        let t = gizmo::recenter(Face::O).expect("it isn't in the middle");
-        self.turn(t.rotation());
+        self.bring_to_middle(Face::O);
+    }
+
+    /// Turns the view so that what is drawn on `cell` is in the middle.
+    fn bring_to_middle(&mut self, cell: Face) {
+        if let Some(t) = gizmo::recenter(cell) {
+            self.held.twist(t);
+        }
     }
 
     /// Draws `painting` and paints it where clicked.
-    pub fn ui(&mut self, ui: &mut egui::Ui, painting: &mut Painting, view: PaintSettings<'_>) {
-        let PaintSettings {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        painting: &mut Painting,
+        view: View<'_>,
+        options: PaintOptions<'_>,
+    ) {
+        let View {
             camera,
             projection,
             style,
             controls,
+        } = view;
+        let PaintOptions {
             brush,
             area,
             forced,
             problems,
-        } = view;
+        } = options;
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         steer(camera, ui, &response, controls);
         if response.dragged() {
@@ -131,14 +128,11 @@ impl PaintView {
         let pointer = response.hover_pos().filter(|_| !response.dragged());
         let mods = ui.input(|i| i.modifiers);
         let hovered = pointer.and_then(|p| pick(&self.quads, p));
-        if let Some(id) = hovered {
+        if let Some(i) = hovered {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-            let i = self.sticker_of(id);
             if response.clicked_by(PointerButton::Primary) && mods.command {
                 // Turn the whole view so this sticker's cell is in the middle.
-                if let Some(t) = gizmo::recenter(id.home) {
-                    self.turn(t.rotation());
-                }
+                self.bring_to_middle(sticker_cell(&self.held, i));
             } else if response.clicked_by(PointerButton::Primary) {
                 paint(painting, brush, area, i);
             } else if response.clicked_by(PointerButton::Secondary) {
@@ -147,43 +141,31 @@ impl PaintView {
         }
         if response.double_clicked() && hovered.is_none() {
             *camera = Camera::default();
-            self.frame = SignedPerm::IDENTITY;
+            self.held = Oracle::SOLVED;
         }
 
-        let color = |id: StickerId| {
-            let i = self.sticker_of(id);
-            match (painting[i], forced[i]) {
-                (Some(f), _) => style.colors[f as usize],
-                (None, Some(f)) => pale(style.colors[f as usize]),
-                (None, None) => BLANK,
-            }
+        let look = Look {
+            painting: std::array::from_fn(|i| painting[i].or(forced[i])),
+            pale: painting.map(|c| c.is_none()),
         };
-        self.quads = project_with(
-            &Oracle::SOLVED,
-            None,
-            camera,
-            projection,
-            style,
-            rect,
-            &color,
-        );
+        let projector = Projector::new(camera, projection, rect);
+        self.quads = project(&self.held, None, &projector, style, Some(&look));
 
         let painter = ui.painter_at(rect);
         painter.extend(shapes(&self.quads, style));
         // Wrong pieces in red, and what a click would paint.
         let bad = Stroke::new(2.5, Color32::from_rgb(230, 60, 60));
         for q in &self.quads {
-            let p = (self.sticker_of(q.sticker) / 4) as u8;
-            if problems.contains(&p) {
-                outline(&painter, q, bad);
+            if problems.contains(&((q.sticker / 4) as u8)) {
+                painter.extend(outline(&q.points, bad));
             }
         }
-        if let Some(id) = hovered {
+        if let Some(i) = hovered {
             let hover = Stroke::new(2.0, ui.visuals().strong_text_color());
-            let on = area.around(self.sticker_of(id)).collect::<Vec<_>>();
+            let on = area.around(i).collect::<Vec<_>>();
             for q in &self.quads {
-                if on.contains(&self.sticker_of(q.sticker)) {
-                    outline(&painter, q, hover);
+                if on.contains(&q.sticker) {
+                    painter.extend(outline(&q.points, hover));
                 }
             }
         }
@@ -200,50 +182,11 @@ fn paint(painting: &mut Painting, brush: Brush, area: Area, at: usize) {
     }
 }
 
-fn outline(painter: &egui::Painter, q: &Quad, stroke: Stroke) {
-    for i in 0..4 {
-        painter.add(Shape::line_segment(
-            [q.points[i], q.points[(i + 1) % 4]],
-            stroke,
-        ));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every physical sticker is drawn exactly once, in any frame: so every one can
-    /// be painted, given a turn to bring the O cell into view.
-    #[test]
-    fn every_frame_maps_stickers_one_to_one() {
-        for &frame in SignedPerm::rotations() {
-            let view = PaintView {
-                frame,
-                ..PaintView::default()
-            };
-            let mut seen = [false; N_STICKERS];
-            for piece in 0..16u8 {
-                let v = position_vector(piece);
-                for a in 0..4 {
-                    let mut n = [0; 4];
-                    n[a] = v[a];
-                    let id = StickerId {
-                        piece,
-                        home: Face::from_vector(n).unwrap(),
-                    };
-                    let i = view.sticker_of(id);
-                    assert!(!seen[i]);
-                    seen[i] = true;
-                    // The sticker drawn is on the cell the frame turned it to.
-                    assert_eq!(
-                        sticker_side(i),
-                        Face::from_vector(frame.apply(id.home.vector())).unwrap()
-                    );
-                }
-            }
-        }
-    }
+    use crate::render::geometry::{Projection, Style};
+    use crate::render::widget::Controls;
 
     #[test]
     fn a_click_paints_a_sticker_a_piece_or_a_cell() {
@@ -296,11 +239,13 @@ mod tests {
                 view.ui(
                     ui,
                     painting,
-                    PaintSettings {
+                    View {
                         camera: &mut camera,
                         projection: &proj,
                         style: &style,
                         controls: &controls,
+                    },
+                    PaintOptions {
                         brush: Brush::Color(Face::B),
                         area: Area::Sticker,
                         forced: &forced,
@@ -314,7 +259,7 @@ mod tests {
         frame(Vec::new(), none, &mut painting, &mut view);
         // The middle of the frontmost face of some sticker.
         let q = view.quads.last().expect("something is drawn").clone();
-        let target = view.sticker_of(q.sticker);
+        let target = q.sticker;
         let pos = q
             .points
             .iter()
@@ -364,14 +309,14 @@ mod tests {
             .quads
             .iter()
             .rev()
-            .find(|q| q.sticker.home != Face::I)
+            .find(|q| sticker_cell(&view.held, q.sticker) != Face::I)
             .unwrap()
             .clone();
         let at = side
             .points
             .iter()
             .fold(Pos2::ZERO, |a, p| a + p.to_vec2() / 4.0);
-        let clicked = view.sticker_of(side.sticker);
+        let clicked = side.sticker;
         frame(
             click(at, PointerButton::Primary, ctrl),
             ctrl,
@@ -381,8 +326,8 @@ mod tests {
         let now = view
             .quads
             .iter()
-            .find(|q| view.sticker_of(q.sticker) == clicked)
-            .map(|q| q.sticker.home);
+            .find(|q| q.sticker == clicked)
+            .map(|q| sticker_cell(&view.held, q.sticker));
         assert_eq!(now, Some(Face::I));
         assert!(painting.iter().all(Option::is_none));
 
@@ -390,10 +335,10 @@ mod tests {
         let hidden = view.hidden();
         let drawn = |view: &PaintView, side: Face| {
             let mut on = view.quads.iter().filter(|q| {
-                let i = view.sticker_of(q.sticker);
+                let i = q.sticker;
                 sticker_side(i) == side
             });
-            on.next().map(|q| q.sticker.home)
+            on.next().map(|q| sticker_cell(&view.held, q.sticker))
         };
         assert_eq!(drawn(&view, hidden), None);
         view.show_hidden();

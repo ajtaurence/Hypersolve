@@ -109,7 +109,8 @@ Ctrl-click there only changes the view, since a painting has no twists to record
 ## Implementation
 
 - `problem.rs`: the ends and the problem. `search.rs`: searches and tables.
-  `state.rs`: the shown session, a timeline that edits like text, with undo.
+  `state.rs`: a session, which is a timeline that edits like text, with undo. Each end has one,
+  and so does the shown path.
 - `panels/`: `ends`, `results`, `paths`, `text` (typed boxes), `paint`, `timeline`, `facts`
   (Details), `settings`, `help`. `render/`: the puzzle and its gizmo.
 - The problem and settings are saved between runs; results are not.

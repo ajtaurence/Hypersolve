@@ -15,15 +15,15 @@
 //! 4. the faces of each sticker facing the camera are sorted far to near.
 
 use eframe::egui::{Color32, Pos2, Rect, Vec2, pos2};
-use hypersolve_core::geometry::{N_POSITIONS, position_vector};
+use hypersolve_core::geometry::position_vector;
 use hypersolve_core::oracle::Oracle;
-use hypersolve_core::stickers::{N_STICKERS, Painting, sticker};
+use hypersolve_core::stickers::{N_STICKERS, Painting, place, sticker_side};
+use hypersolve_core::twist::Direction;
 use hypersolve_core::{Face, SignedPerm, Twist};
 use serde::{Deserialize, Serialize};
 
 pub type V3 = [f32; 3];
 pub type V4 = [f32; 4];
-pub type M4 = [[f32; 4]; 4];
 
 /// Default cell colors, by [`Face`] (Hyperspeedcube's scheme).
 pub const COLORS: [Color32; 8] = [
@@ -221,13 +221,6 @@ impl Style {
     }
 }
 
-/// A sticker: the piece it is on (by home position) and its home cell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StickerId {
-    pub piece: u8,
-    pub home: Face,
-}
-
 /// One face of a sticker, ready to fill.
 #[derive(Clone, Debug)]
 pub struct Quad {
@@ -236,60 +229,23 @@ pub struct Quad {
     /// The face's plane in camera space, as (outward normal, point).
     #[cfg_attr(not(test), allow(dead_code, reason = "used by the depth-buffer test"))]
     pub plane: (V3, V3),
-    pub sticker: StickerId,
+    /// The sticker, by where it is on the solved puzzle.
+    pub sticker: usize,
 }
 
-/// The matrix of a signed permutation (column `i` is the image of `e_i`).
-pub fn matrix(s: SignedPerm) -> M4 {
-    std::array::from_fn(|r| {
-        std::array::from_fn(|c| match s.image(c) {
-            (i, sign) if i == r => f32::from(sign),
-            _ => 0.0,
-        })
-    })
-}
-
-pub fn mul(a: &M4, b: &M4) -> M4 {
-    std::array::from_fn(|r| std::array::from_fn(|c| (0..4).map(|k| a[r][k] * b[k][c]).sum()))
-}
-
-pub fn apply(m: &M4, v: V4) -> V4 {
-    std::array::from_fn(|r| (0..4).map(|k| m[r][k] * v[k]).sum())
-}
-
-pub const IDENTITY: M4 = [
-    [1.0, 0.0, 0.0, 0.0],
-    [0.0, 1.0, 0.0, 0.0],
-    [0.0, 0.0, 1.0, 0.0],
-    [0.0, 0.0, 0.0, 1.0],
-];
-
-/// The rotation a fraction `t` of the way along `rot`, which must fix axis `fixed`:
-/// it turns about one axis of the other three, so it is interpolated by angle.
-pub fn partial_rotation(rot: SignedPerm, fixed: usize, t: f32) -> M4 {
-    rotation_power(&matrix(rot), fixed, t)
-}
-
-/// The rotation `m` (fixing axis `fixed`) scaled to `t` times its angle, about the
-/// same axis.
-pub fn rotation_power(m: &M4, fixed: usize, t: f32) -> M4 {
-    let axes = other_axes(fixed);
-    let r: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| m[axes[i]][axes[j]]));
-    let trace = r[0][0] + r[1][1] + r[2][2];
-    let angle = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
-    if angle < 1e-4 {
-        return IDENTITY;
+fn apply(s: SignedPerm, v: V4) -> V4 {
+    let mut out = [0.0; 4];
+    for (i, x) in v.into_iter().enumerate() {
+        let (axis, sign) = s.image(i);
+        out[axis] = f32::from(sign) * x;
     }
-    let skew = [r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]];
-    let axis: V3 = if dot(skew, skew) < 1e-6 {
-        // Half turn: the axis is the column of (R + I)/2 with the largest diagonal.
-        let k = (0..3).max_by(|&a, &b| r[a][a].total_cmp(&r[b][b])).unwrap();
-        let col: V3 = std::array::from_fn(|i| (r[i][k] + if i == k { 1.0 } else { 0.0 }) / 2.0);
-        normalize(col)
-    } else {
-        normalize(skew)
-    };
-    axis_rotation(fixed, axis, angle * t)
+    out
+}
+
+/// `v` turned by the rotation that takes the axes to `columns`.
+fn turned(columns: &[V3; 3], v: V3) -> V3 {
+    let [a, b, c] = columns;
+    std::array::from_fn(|i| v[0] * a[i] + v[1] * b[i] + v[2] * c[i])
 }
 
 /// The three axes other than `fixed`, in order.
@@ -305,25 +261,7 @@ pub fn other_axes(fixed: usize) -> [usize; 3] {
     out
 }
 
-/// The rotation by `angle` about the unit `axis` of the 3-space orthogonal to axis
-/// `fixed` (components in the order of [`other_axes`]), by Rodrigues' formula.
-pub fn axis_rotation(fixed: usize, axis: V3, angle: f32) -> M4 {
-    let axes = other_axes(fixed);
-    let (s, c) = angle.sin_cos();
-    let [x, y, z] = axis;
-    let k = [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]];
-    let mut out = IDENTITY;
-    for i in 0..3 {
-        for j in 0..3 {
-            let k2: f32 = (0..3).map(|m| k[i][m] * k[m][j]).sum();
-            let id = if i == j { 1.0 } else { 0.0 };
-            out[axes[i]][axes[j]] = id + s * k[i][j] + (1.0 - c) * k2;
-        }
-    }
-    out
-}
-
-pub fn normalize(v: V3) -> V3 {
+fn normalize(v: V3) -> V3 {
     let n = dot(v, v).sqrt();
     v.map(|x| x / n)
 }
@@ -332,7 +270,7 @@ pub fn dot(a: V3, b: V3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn sub(a: V3, b: V3) -> V3 {
+pub fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
@@ -344,18 +282,17 @@ pub fn cross(a: V3, b: V3) -> V3 {
     ]
 }
 
-/// The 8 corners of a sticker on the solved puzzle: piece at home position `piece`,
-/// on the cell of `axis`. Corner `i` has bit `k` set on the high side of the `k`th
-/// other axis.
-pub fn solved_sticker(piece: u8, axis: usize, proj: &Projection) -> [V4; 8] {
-    let p = position_vector(piece).map(f32::from);
+/// The 8 corners of sticker `i` of the solved puzzle. Corner `n` has bit `k` set on the high
+/// side of the `k`th other axis.
+fn solved_sticker(i: usize, proj: &Projection) -> [V4; 8] {
+    let (p, axis) = (position_vector((i / 4) as u8).map(f32::from), i % 4);
     let others = other_axes(axis);
     let half = 0.5 * proj.sticker_scale;
-    std::array::from_fn(|i| {
+    std::array::from_fn(|n| {
         let mut v = [0.0; 4];
         v[axis] = p[axis];
         for (k, b) in others.into_iter().enumerate() {
-            let side = if i >> k & 1 == 1 { half } else { -half };
+            let side = if n >> k & 1 == 1 { half } else { -half };
             // The slot spans 0..p[b]; the cell is shrunk towards its center.
             v[b] = proj.cell_scale * (0.5 * p[b] + side);
         }
@@ -389,56 +326,60 @@ const EDGES: [(usize, usize); 12] = [
     (3, 7),
 ];
 
-/// A layer turning: the pieces that `twist` moves are drawn turned by `rotation`, on top of
-/// their rotations.
+/// A layer turning: the pieces that `twist` moves are drawn turned, on top of their rotations.
 #[derive(Clone, Copy, Debug)]
 pub struct Motion {
     twist: Twist,
-    rotation: M4,
+    /// The axes that change, and where they are taken.
+    axes: [usize; 3],
+    columns: [V3; 3],
 }
 
 impl Motion {
     /// `twist`, `progress` of the way through (0..1).
     pub fn of_twist(twist: Twist, progress: f32) -> Motion {
+        let Direction { dir, double } = twist.direction();
+        let fixed = twist.face().axis().index();
+        let axes = other_axes(fixed);
+        let turns = match dir.iter().filter(|&&x| x != 0).count() {
+            1 if !double => 1.0 / 4.0,
+            1 | 2 => 1.0 / 2.0,
+            _ => 1.0 / 3.0,
+        };
+        // Clockwise as seen in the cell, whose axes are only right-handed in this order on
+        // every other cell.
+        let order = if fixed == 1 || fixed == 3 { 1.0 } else { -1.0 };
+        let sign = f32::from(twist.face().sign()) * order;
+        let axis = normalize(axes.map(|a| f32::from(dir[a])));
         Motion {
             twist,
-            rotation: partial_rotation(twist.rotation(), twist.face().axis().index(), progress),
+            axes,
+            columns: Quat::turn(axis, sign * turns * progress * std::f32::consts::TAU).columns(),
         }
     }
-}
 
-/// Whether a sticker with outward normal `normal` (in 4-space) is drawn: stickers
-/// on, or mostly turned towards, the O cell are hidden.
-fn visible(normal: V4) -> bool {
-    normal[3] < 0.7
+    fn apply(&self, mut v: V4) -> V4 {
+        let to = turned(&self.columns, self.axes.map(|a| v[a]));
+        for (a, x) in self.axes.into_iter().zip(to) {
+            v[a] = x;
+        }
+        v
+    }
 }
 
 /// The radius of the smallest sphere about the center holding the 4D projection of
 /// every drawn sticker slot. Slots don't depend on the state, so this fits the view
 /// for any state and camera angle.
 fn fit_radius(proj: &Projection) -> f32 {
-    let mut r: f32 = 0.0;
-    for piece in 0..N_POSITIONS as u8 {
-        let home = position_vector(piece);
-        for axis in 0..4 {
-            if !visible(std::array::from_fn(|i| {
-                if i == axis { f32::from(home[i]) } else { 0.0 }
-            })) {
-                continue;
-            }
-            for v in solved_sticker(piece, axis, proj) {
-                if let Some(p) = proj.project_4d(v) {
-                    r = r.max(dot(p, p).sqrt());
-                }
-            }
-        }
-    }
-    r.max(1e-3)
+    // The farthest corners are those of the side cells next to O, where the 4D camera is.
+    let m = proj.cell_scale * (0.5 + 0.5 * proj.sticker_scale);
+    let corner = proj.project_4d([1.0, m, m, m]);
+    corner.map_or(1.0, |p| dot(p, p).sqrt())
 }
 
 /// A sticker in camera space (the eye on +z), with its faces towards the eye.
 struct Solid {
-    id: StickerId,
+    sticker: usize,
     corners: [V3; 8],
     center: V3,
     /// Outward face planes as (normal, point on the face).
@@ -595,9 +536,8 @@ impl Projector {
 
     /// A point of 4-space in camera space (scaled so the puzzle fits a unit sphere).
     pub fn camera_space(&self, v: V4) -> Option<V3> {
-        let [x, y, z] = self.proj.project_4d(v)?.map(|c| c / self.radius);
-        let [a, b, c] = self.orbit;
-        Some(std::array::from_fn(|i| x * a[i] + y * b[i] + z * c[i]))
+        let p = self.proj.project_4d(v)?.map(|x| x / self.radius);
+        Some(turned(&self.orbit, p))
     }
 
     /// A camera-space point on the screen.
@@ -651,141 +591,111 @@ pub fn pale(c: Color32) -> Color32 {
 pub const BLANK: Color32 = Color32::from_gray(70);
 
 /// Every visible sticker face of `oracle` (with `motion` applied), in the order to
-/// paint them, in `rect`. A solved puzzle has the colors of `look`, if there is one.
+/// paint them. A solved puzzle has the colors of `look`, if there is one.
 pub fn project(
     oracle: &Oracle,
     motion: Option<Motion>,
-    camera: &Camera,
-    proj: &Projection,
+    projector: &Projector,
     style: &Style,
-    rect: Rect,
     look: Option<&Look>,
 ) -> Vec<Quad> {
-    let color = |id: StickerId| {
+    let color = |i: usize| {
         let Some(look) = look else {
-            return style.colors[id.home as usize];
+            return style.colors[sticker_side(i) as usize];
         };
-        let i = sticker(id.piece, id.home.axis() as usize);
         match look.painting[i].map(|c| style.colors[c as usize]) {
             Some(c) if look.pale[i] => pale(c),
             Some(c) => c,
             None => BLANK,
         }
     };
-    project_with(oracle, motion, camera, proj, style, rect, &color)
-}
-
-/// [`project`], with each sticker's color (before shading) given by `color`.
-pub fn project_with(
-    oracle: &Oracle,
-    motion: Option<Motion>,
-    camera: &Camera,
-    proj: &Projection,
-    style: &Style,
-    rect: Rect,
-    color: &dyn Fn(StickerId) -> Color32,
-) -> Vec<Quad> {
-    let projector = Projector::new(camera, proj, rect);
     let eye = projector.eye;
     let light = style.light();
 
     let mut solids: Vec<Solid> = Vec::with_capacity(64);
-    for piece in 0..N_POSITIONS as u8 {
-        let mut m = matrix(oracle.pieces[piece as usize]);
-        if let Some(motion) = motion
-            && motion.twist.affects(oracle.position_of(piece))
-        {
-            m = mul(&motion.rotation, &m);
+    for i in 0..N_STICKERS {
+        let piece = (i / 4) as u8;
+        let motion = motion.filter(|m| m.twist.affects(oracle.position_of(piece)));
+        let turn = |v: V4| {
+            let v = apply(oracle.pieces[i / 4], v);
+            motion.map_or(v, |m| m.apply(v))
+        };
+        // Those on O, or mostly turned towards it, are hidden.
+        if turn(sticker_side(i).vector().map(f32::from))[3] > 0.7 {
+            continue;
         }
-        let home = position_vector(piece);
-        for axis in 0..4 {
-            let home_normal: V4 =
-                std::array::from_fn(|i| if i == axis { f32::from(home[i]) } else { 0.0 });
-            if !visible(apply(&m, home_normal)) {
-                continue;
+        let Some(corners) = solved_sticker(i, &projector.proj)
+            .iter()
+            .map(|&v| projector.camera_space(turn(v)))
+            .collect::<Option<Vec<V3>>>()
+        else {
+            continue;
+        };
+        let corners: [V3; 8] = corners.try_into().unwrap();
+        let Some(screen) = corners
+            .iter()
+            .map(|&c| projector.screen(c))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let center = corners
+            .iter()
+            .fold([0.0; 3], |a, c| [a[0] + c[0], a[1] + c[1], a[2] + c[2]])
+            .map(|x| x / 8.0);
+        let base = color(i);
+        let mut planes = [([0.0; 3], [0.0; 3]); 6];
+        let mut quads = Vec::new();
+        for (plane, face) in planes.iter_mut().zip(FACES) {
+            let v = face.map(|i| corners[i]);
+            let mut n = cross(sub(v[2], v[0]), sub(v[3], v[1]));
+            if dot(n, sub(v[0], center)) < 0.0 {
+                n = n.map(|x| -x);
             }
-            let Some(corners) = solved_sticker(piece, axis, proj)
-                .iter()
-                .map(|&v| projector.camera_space(apply(&m, v)))
-                .collect::<Option<Vec<V3>>>()
-            else {
-                continue;
+            let size = dot(n, n).sqrt();
+            // A face can shrink to a line, which separates nothing.
+            n = if size > 1e-6 {
+                n.map(|x| x / size)
+            } else {
+                [0.0; 3]
             };
-            let corners: [V3; 8] = corners.try_into().unwrap();
-            let Some(screen) = corners
-                .iter()
-                .map(|&c| projector.screen(c))
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            let center = corners
+            *plane = (n, v[0]);
+            let fc = v
                 .iter()
                 .fold([0.0; 3], |a, c| [a[0] + c[0], a[1] + c[1], a[2] + c[2]])
-                .map(|x| x / 8.0);
-            let home_face =
-                Face::from_vector(std::array::from_fn(|i| if i == axis { home[i] } else { 0 }))
-                    .unwrap();
-            let base = color(StickerId {
-                piece,
-                home: home_face,
-            });
-            let mut planes = [([0.0; 3], [0.0; 3]); 6];
-            let mut quads = Vec::new();
-            for (plane, face) in planes.iter_mut().zip(FACES) {
-                let v = face.map(|i| corners[i]);
-                let mut n = cross(sub(v[2], v[0]), sub(v[3], v[1]));
-                if dot(n, sub(v[0], center)) < 0.0 {
-                    n = n.map(|x| -x);
-                }
-                let size = dot(n, n).sqrt();
-                // A face can shrink to a line, which separates nothing.
-                n = if size > 1e-6 {
-                    n.map(|x| x / size)
-                } else {
-                    [0.0; 3]
-                };
-                *plane = (n, v[0]);
-                let fc = v
-                    .iter()
-                    .fold([0.0; 3], |a, c| [a[0] + c[0], a[1] + c[1], a[2] + c[2]])
-                    .map(|x| x / 4.0);
-                if dot(n, sub(eye, fc)) <= 0.0 {
-                    continue; // faces away
-                }
-                let mut points = face.map(|i| screen[i]);
-                let area = signed_area(&points);
-                // Edge-on faces would be slivers, which anti-aliasing turns into spikes.
-                if area.abs() < 1.0 {
-                    continue;
-                }
-                if area < 0.0 {
-                    points.reverse();
-                }
-                let lit = dot(n, light).max(0.0);
-                let shade = style.ambient + (1.0 - style.ambient) * lit;
-                quads.push((points, shaded(base, shade), (n, v[0])));
+                .map(|x| x / 4.0);
+            if dot(n, sub(eye, fc)) <= 0.0 {
+                continue; // faces away
             }
-            if quads.is_empty() {
+            let mut points = face.map(|i| screen[i]);
+            let area = signed_area(&points);
+            // Edge-on faces would be slivers, which anti-aliasing turns into spikes.
+            if area.abs() < 1.0 {
                 continue;
             }
-            let (min, max) = screen.iter().fold(
-                (pos2(f32::MAX, f32::MAX), pos2(f32::MIN, f32::MIN)),
-                |(lo, hi), p| (lo.min(*p), hi.max(*p)),
-            );
-            solids.push(Solid {
-                id: StickerId {
-                    piece,
-                    home: home_face,
-                },
-                corners,
-                center,
-                planes,
-                quads,
-                min,
-                max,
-            });
+            if area < 0.0 {
+                points.reverse();
+            }
+            let lit = dot(n, light).max(0.0);
+            let shade = style.ambient + (1.0 - style.ambient) * lit;
+            quads.push((points, shaded(base, shade), (n, v[0])));
         }
+        if quads.is_empty() {
+            continue;
+        }
+        let (min, max) = screen.iter().fold(
+            (pos2(f32::MAX, f32::MAX), pos2(f32::MIN, f32::MIN)),
+            |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+        );
+        solids.push(Solid {
+            sticker: i,
+            corners,
+            center,
+            planes,
+            quads,
+            min,
+            max,
+        });
     }
 
     // Paint order: a topological sort of "is hidden by" over stickers that overlap
@@ -839,57 +749,37 @@ pub fn project_with(
                 points,
                 fill,
                 plane,
-                sticker: s.id,
+                sticker: s.sticker,
             });
         }
     }
     out
 }
 
-/// The sticker drawn at screen point `p`, if any (the last painted face holding it).
-pub fn pick(quads: &[Quad], p: Pos2) -> Option<StickerId> {
-    quads
-        .iter()
-        .rev()
-        .find(|q| {
-            (0..4).all(|i| {
-                let (a, b) = (q.points[i], q.points[(i + 1) % 4]);
-                (b - a).x * (p - a).y - (b - a).y * (p - a).x >= 0.0
-            })
-        })
-        .map(|q| q.sticker)
+/// Whether a convex polygon holds `p`.
+pub fn contains(polygon: &[Pos2], p: Pos2) -> bool {
+    let n = polygon.len();
+    let side = |i: usize| {
+        let (a, b) = (polygon[i], polygon[(i + 1) % n]);
+        (b - a).x * (p - a).y - (b - a).y * (p - a).x
+    };
+    (0..n).all(|i| side(i) >= 0.0) || (0..n).all(|i| side(i) <= 0.0)
 }
 
-/// The cell sticker `id` of `oracle` is on now.
-pub fn sticker_cell(oracle: &Oracle, id: StickerId) -> Face {
-    let g = oracle.pieces[id.piece as usize];
-    Face::from_vector(g.apply(id.home.vector())).unwrap()
+/// The sticker drawn at screen point `p`, if any (the last painted face holding it).
+pub fn pick(quads: &[Quad], p: Pos2) -> Option<usize> {
+    let mut quads = quads.iter().rev();
+    quads.find(|q| contains(&q.points, p)).map(|q| q.sticker)
+}
+
+/// The cell sticker `i` of the solved puzzle is on in `oracle`.
+pub fn sticker_cell(oracle: &Oracle, i: usize) -> Face {
+    sticker_side(place(oracle, i))
 }
 
 fn shaded(c: Color32, k: f32) -> Color32 {
     let f = |x: u8| (f32::from(x) * k).round().clamp(0.0, 255.0) as u8;
     Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
-}
-
-/// The cell each visible sticker of `oracle` is on now, with its home cell.
-#[cfg(test)]
-pub fn sticker_cells(oracle: &Oracle) -> Vec<(u8, Face, Face)> {
-    let mut out = Vec::new();
-    for piece in 0..N_POSITIONS as u8 {
-        let g = oracle.pieces[piece as usize];
-        let home = position_vector(piece);
-        for axis in 0..4 {
-            let mut n = [0; 4];
-            n[axis] = home[axis];
-            let now = Face::from_vector(g.apply(n)).unwrap();
-            out.push((
-                oracle.position_of(piece),
-                now,
-                Face::from_vector(n).unwrap(),
-            ));
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -898,40 +788,56 @@ pub mod tests {
     use hypersolve_core::Layer;
     use hypersolve_core::twist::cell_twists;
 
-    fn close(a: &M4, b: &M4) -> bool {
-        (0..4).all(|r| (0..4).all(|c| (a[r][c] - b[r][c]).abs() < 1e-4))
-    }
-
     #[test]
-    fn partial_rotations_end_at_the_twist() {
+    fn motions_end_at_the_twist() {
         for f in Face::ALL {
             for &(rot, _) in cell_twists(f) {
-                let a = f.axis().index();
-                assert!(close(&partial_rotation(rot, a, 0.0), &IDENTITY));
-                assert!(
-                    close(&partial_rotation(rot, a, 1.0), &matrix(rot)),
-                    "{f:?} {rot:?}"
-                );
-                // Halfway twice is the whole way.
-                let h = partial_rotation(rot, a, 0.5);
-                assert!(close(&mul(&h, &h), &matrix(rot)));
+                let twist = Twist::new(f, rot, Layer::This).unwrap();
+                let at = |progress| Motion::of_twist(twist, progress);
+                for i in 0..4 {
+                    let e: V4 = std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 });
+                    let close = |a: V4, b: V4| (0..4).all(|r| (a[r] - b[r]).abs() < 1e-4);
+                    assert!(close(at(0.0).apply(e), e));
+                    assert!(close(at(1.0).apply(e), apply(rot, e)), "{twist:?}");
+                    // Halfway twice is the whole way.
+                    assert!(close(at(0.5).apply(at(0.5).apply(e)), apply(rot, e)));
+                }
+            }
+        }
+    }
+
+    /// The puzzle just fits a unit sphere, however it is shaped.
+    #[test]
+    fn everything_fits() {
+        for fov_4d in [1.0, 60.0, 170.0] {
+            for cell_scale in [0.3, 1.0] {
+                for sticker_scale in [0.3, 1.0] {
+                    let proj = Projection {
+                        fov_4d,
+                        cell_scale,
+                        sticker_scale,
+                        ..Projection::default()
+                    };
+                    let projector = Projector::new(&Camera::default(), &proj, Rect::ZERO);
+                    let drawn = (0..N_STICKERS).filter(|&i| sticker_side(i) != Face::O);
+                    let r = drawn
+                        .flat_map(|i| solved_sticker(i, &proj))
+                        .map(|v| projector.camera_space(v).unwrap())
+                        .fold(0.0, |r: f32, p| r.max(dot(p, p).sqrt()));
+                    assert!((r - 1.0).abs() < 1e-4, "{proj:?}: {r}");
+                }
             }
         }
     }
 
     #[test]
     fn solved_has_one_color_per_cell() {
-        for (_, now, home) in sticker_cells(&Oracle::SOLVED) {
-            assert_eq!(now, home);
-        }
         let rect = Rect::from_min_size(Pos2::ZERO, eframe::egui::vec2(400.0, 400.0));
         let quads = project(
             &Oracle::SOLVED,
             None,
-            &Camera::default(),
-            &Projection::default(),
+            &Projector::new(&Camera::default(), &Projection::default(), rect),
             &Style::default(),
-            rect,
             None,
         );
         // 56 stickers are shown (O's 8 hidden), each with 1 to 3 faces towards us.
@@ -941,38 +847,12 @@ pub mod tests {
             "{}",
             stickers.len()
         );
-        assert!(stickers.iter().all(|s| s.home != Face::O));
+        assert!(stickers.iter().all(|&i| sticker_side(i) != Face::O));
         assert!(
             quads
                 .iter()
                 .all(|q| q.points.iter().all(|p| rect.contains(*p)))
         );
-    }
-
-    #[test]
-    fn twists_move_stickers_as_the_oracle_does() {
-        // A twist of R moves exactly the stickers on R's eight pieces, and turns
-        // them as its rotation does.
-        let rot = cell_twists(Face::R)[0].0;
-        let t = Twist::new(Face::R, rot, Layer::This).unwrap();
-        let mut o = Oracle::SOLVED;
-        o.twist(t);
-        for ((p0, c0, h0), (p1, c1, h1)) in sticker_cells(&Oracle::SOLVED)
-            .into_iter()
-            .zip(sticker_cells(&o))
-        {
-            assert_eq!(h0, h1);
-            if t.affects(p0) {
-                let n = rot.apply(c0.vector());
-                assert_eq!(c1.vector(), n);
-                assert_eq!(
-                    p1,
-                    hypersolve_core::geometry::position_index(rot.apply(position_vector(p0)))
-                );
-            } else {
-                assert_eq!((p0, c0), (p1, c1));
-            }
-        }
     }
 
     #[test]
@@ -983,10 +863,8 @@ pub mod tests {
         let quads = project(
             &Oracle::SOLVED,
             None,
-            &camera,
-            &Projection::default(),
+            &Projector::new(&camera, &Projection::default(), rect),
             &Style::default(),
-            rect,
             None,
         );
         let key = |p: Pos2| ((p.x * 10.0).round() as i32, (p.y * 10.0).round() as i32);
@@ -1082,7 +960,8 @@ pub mod tests {
     fn faces_are_convex_with_area_and_on_screen() {
         let rect = Rect::from_center_size(Pos2::ZERO, eframe::egui::vec2(500.0, 500.0));
         for (o, m, camera, proj) in views() {
-            for q in project(&o, m, &camera, &proj, &Style::default(), rect, None) {
+            let projector = Projector::new(&camera, &proj, rect);
+            for q in project(&o, m, &projector, &Style::default(), None) {
                 let p = q.points;
                 assert!(signed_area(&p) >= 1.0, "{camera:?} {proj:?}");
                 for i in 0..4 {
@@ -1101,31 +980,24 @@ pub mod tests {
     fn paint_order_matches_a_depth_buffer() {
         let size = 300.0;
         let rect = Rect::from_center_size(Pos2::ZERO, eframe::egui::vec2(size, size));
-        let inside = |p: &[Pos2; 4], x: Pos2| {
-            (0..4).all(|i| {
-                let (a, b) = (p[i], p[(i + 1) % 4]);
-                (b - a).x * (x - a).y - (b - a).y * (x - a).x >= 0.0
-            })
-        };
         let (mut wrong, mut covered) = (0, 0);
         // At a tiny 4D field of view with full-size stickers, the side cells flatten
         // onto I and stickers intersect: no paint order is right, so skip it.
         for (o, m, camera, proj) in views().into_iter().filter(|v| v.3.fov_4d > 10.0) {
             let (w0, c0) = (wrong, covered);
-            let quads = project(&o, m, &camera, &proj, &Style::default(), rect, None);
-            let (eye, _) = Projector::new(&camera, &proj, rect).ray(Pos2::ZERO);
-            let ray = |p| Projector::new(&camera, &proj, rect).ray(p).1;
+            let projector = Projector::new(&camera, &proj, rect);
+            let quads = project(&o, m, &projector, &Style::default(), None);
             for i in 0..60 {
                 for j in 0..60 {
                     let px = pos2(
                         -size / 2.0 + (i as f32 + 0.5) * size / 60.0,
                         -size / 2.0 + (j as f32 + 0.5) * size / 60.0,
                     );
-                    let dir = ray(px);
+                    let (eye, dir) = projector.ray(px);
                     let hits: Vec<(usize, f32)> = quads
                         .iter()
                         .enumerate()
-                        .filter(|(_, q)| inside(&q.points, px))
+                        .filter(|(_, q)| contains(&q.points, px))
                         .map(|(k, q)| {
                             let (n, c) = q.plane;
                             (k, dot(n, sub(c, eye)) / dot(n, dir))

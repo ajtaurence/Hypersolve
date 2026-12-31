@@ -735,6 +735,7 @@ fn optimal_solver_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::problem::tests::end;
     use crate::problem::{Base, Endpoint, Problem, after};
     use hypersolve_core::notation::parse_sequence;
 
@@ -746,13 +747,6 @@ mod tests {
                 return s;
             }
             std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn end(text: &str) -> Endpoint {
-        Endpoint {
-            twists: parse_sequence(text).unwrap(),
-            ..Endpoint::default()
         }
     }
 
@@ -797,7 +791,7 @@ mod tests {
             from: end("RU RU UF UB RU RU"),
             ..Problem::default()
         };
-        p.shorten(crate::panels::ends::End::From);
+        p.shorten(crate::problem::End::From);
         let s = finish(
             &p,
             &on,

@@ -10,7 +10,7 @@ use hypersolve_core::oracle::Oracle;
 use hypersolve_core::twist::cell_twists;
 use hypersolve_core::{Face, Twist};
 
-use super::geometry::{Camera, Motion, Projection, Style, project};
+use super::geometry::{Camera, Motion, Projection, Projector, Style, project};
 
 /// The view as an SVG document.
 pub fn svg(
@@ -25,7 +25,8 @@ pub fn svg(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\">\
          <rect width=\"100%\" height=\"100%\" fill=\"#1b1b1b\"/>"
     );
-    for q in project(oracle, motion, camera, proj, &Style::default(), rect, None) {
+    let projector = Projector::new(camera, proj, rect);
+    for q in project(oracle, motion, &projector, &Style::default(), None) {
         let points: Vec<String> = q
             .points
             .iter()
@@ -48,7 +49,7 @@ pub fn svg(
 fn svg_with_gizmo(cell: Face, hovered: usize, size: f32) -> String {
     let (camera, proj) = (Camera::default(), Projection::default());
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(size, size));
-    let projector = super::geometry::Projector::new(&camera, &proj, rect);
+    let projector = Projector::new(&camera, &proj, rect);
     let mut out = svg(&Oracle::SOLVED, None, &camera, &proj, size);
     out.truncate(out.len() - "</svg>".len());
     for (i, e) in super::gizmo::elements(cell, &projector, proj.cell_scale, 0.85)

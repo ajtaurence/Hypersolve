@@ -5,39 +5,9 @@ use hypersolve::scramble::Seed;
 use hypersolve_core::{Notation, Twist};
 
 use crate::panels::text::TextEditor;
-use crate::problem::{Base, Endpoint, Problem};
+use crate::problem::{Base, End, Endpoint, Problem};
 use crate::state::format_twists;
 use crate::tools;
-
-/// One of the problem's ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum End {
-    From,
-    To,
-}
-
-impl End {
-    pub fn name(self) -> &'static str {
-        match self {
-            End::From => "From",
-            End::To => "To",
-        }
-    }
-
-    pub fn of(self, p: &Problem) -> &Endpoint {
-        match self {
-            End::From => &p.from,
-            End::To => &p.to,
-        }
-    }
-
-    pub fn of_mut(self, p: &mut Problem) -> &mut Endpoint {
-        match self {
-            End::From => &mut p.from,
-            End::To => &mut p.to,
-        }
-    }
-}
 
 /// What the user asked for, beyond edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +36,7 @@ const MIRRORS: [&str; 4] = ["R ↔ L", "U ↔ D", "F ↔ B", "O ↔ I"];
 impl Ends {
     /// What can't be read of what is typed at either end, if anything.
     pub fn unreadable(&self, problem: &Problem) -> Option<String> {
-        [End::From, End::To].into_iter().find_map(|end| {
+        End::ALL.into_iter().find_map(|end| {
             // The box may have gone since it was last drawn.
             let random = end.of(problem).base == Base::Random;
             let what = if self.twists[end as usize].is_unreadable() {
@@ -94,7 +64,7 @@ impl Ends {
         let gap = ui.spacing().item_spacing.x;
         let width = ((ui.available_width() - swap) / 2.0 - gap).max(200.0);
         ui.horizontal_top(|ui| {
-            for end in [End::From, End::To] {
+            for end in End::ALL {
                 let on = shown == Some(end);
                 ui.allocate_ui(vec2(width, 0.0), |ui| {
                     let v = ui.visuals();

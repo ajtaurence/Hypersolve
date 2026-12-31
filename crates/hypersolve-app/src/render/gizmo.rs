@@ -11,7 +11,7 @@ use eframe::egui::Pos2;
 use hypersolve_core::geometry::{Vec4, cell_rotation};
 use hypersolve_core::{Face, Layer, SignedPerm, Twist};
 
-use super::geometry::{Projector, V3, V4, cross, dot, other_axes};
+use super::geometry::{Projector, V3, V4, contains, cross, dot, other_axes, sub};
 
 /// The inset of the flattened edges and corners: square faces span `-A..A`.
 const A: f32 = 0.42;
@@ -104,7 +104,6 @@ pub fn elements(face: Face, projector: &Projector, cell_scale: f32, size: f32) -
         else {
             continue;
         };
-        let sub = |a: V3, b: V3| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let mut n = cross(sub(corners[1], corners[0]), sub(corners[2], corners[0]));
         if dot(n, sub(corners[0], center)) < 0.0 {
             n = n.map(|x| -x);
@@ -126,17 +125,8 @@ pub fn elements(face: Face, projector: &Projector, cell_scale: f32, size: f32) -
 
 /// The element under screen point `p`, if any.
 pub fn pick(elements: &[Element], p: Pos2) -> Option<Vec4> {
-    elements
-        .iter()
-        .find(|e| {
-            let n = e.points.len();
-            let side = |i: usize| {
-                let (a, b) = (e.points[i], e.points[(i + 1) % n]);
-                (b - a).x * (p - a).y - (b - a).y * (p - a).x
-            };
-            (0..n).all(|i| side(i) >= 0.0) || (0..n).all(|i| side(i) <= 0.0)
-        })
-        .map(|e| e.dir)
+    let mut elements = elements.iter();
+    elements.find(|e| contains(&e.points, p)).map(|e| e.dir)
 }
 
 /// The twist of `layer` of `face` about `dir`: clockwise as seen from that side,

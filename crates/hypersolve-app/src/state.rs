@@ -25,13 +25,67 @@ pub struct Session {
     current: Oracle,
     /// Twists applied to `current` since the view last took them, to animate.
     animation: Vec<Twist>,
-    /// Timelines (with their carets) before each edit, to undo; and after, to redo.
-    undo: Vec<(Vec<Twist>, usize)>,
-    redo: Vec<(Vec<Twist>, usize)>,
+    /// Of the timeline, with its caret.
+    edits: Edits<(Vec<Twist>, usize)>,
 }
 
-/// How many edits can be undone.
-const UNDO_LIMIT: usize = 1000;
+/// What something was before each edit, to undo, and after, to redo.
+#[derive(Clone, Debug)]
+pub struct Edits<T> {
+    before: Vec<T>,
+    after: Vec<T>,
+}
+
+impl<T> Default for Edits<T> {
+    fn default() -> Self {
+        Edits {
+            before: Vec::new(),
+            after: Vec::new(),
+        }
+    }
+}
+
+impl<T> Edits<T> {
+    /// More than anyone goes back.
+    const MOST: usize = 1000;
+
+    /// Notes what it was before an edit.
+    pub fn record(&mut self, before: T) {
+        if self.before.len() == Self::MOST {
+            self.before.remove(0);
+        }
+        self.before.push(before);
+        self.after.clear();
+    }
+
+    /// Makes a change part of the last edit, which is gone if it is `back` to what it was.
+    fn amend(&mut self, back: impl FnOnce(&T) -> bool) {
+        self.after.clear();
+        self.before.pop_if(|before| back(before));
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.before.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.after.is_empty()
+    }
+
+    /// Undoes the last edit, given what it is `now`.
+    pub fn undo(&mut self, now: T) -> Option<T> {
+        let before = self.before.pop()?;
+        self.after.push(now);
+        Some(before)
+    }
+
+    /// Redoes the last undone edit.
+    pub fn redo(&mut self, now: T) -> Option<T> {
+        let after = self.after.pop()?;
+        self.before.push(now);
+        Some(after)
+    }
+}
 
 impl Default for Session {
     fn default() -> Self {
@@ -49,8 +103,7 @@ impl Session {
             cursor: 0,
             current: start,
             animation: Vec::new(),
-            undo: Vec::new(),
-            redo: Vec::new(),
+            edits: Edits::default(),
         }
     }
 
@@ -74,16 +127,6 @@ impl Session {
         }
         if start != self.start {
             self.start = start;
-            self.recompute();
-        }
-    }
-
-    /// Replaces the history (if it differs) with `twists`, all in effect, jumping to
-    /// the new state.
-    pub fn set_timeline(&mut self, twists: &[Twist]) {
-        if self.history != twists {
-            self.history = twists.to_vec();
-            self.cursor = twists.len();
             self.recompute();
         }
     }
@@ -114,11 +157,7 @@ impl Session {
 
     /// Remembers the timeline before an edit, for undo.
     fn record(&mut self) {
-        if self.undo.len() == UNDO_LIMIT {
-            self.undo.remove(0);
-        }
-        self.undo.push((self.history.clone(), self.cursor));
-        self.redo.clear();
+        self.edits.record((self.history.clone(), self.cursor));
     }
 
     /// Inserts a twist at the caret, applying it.
@@ -164,11 +203,8 @@ impl Session {
             self.current.twist(t);
             self.animation.push(t);
         }
-        self.redo.clear();
-        // Nothing is left of the edit.
-        if self.undo.last() == Some(&(self.history.clone(), self.cursor)) {
-            self.undo.pop();
-        }
+        self.edits
+            .amend(|(twists, cursor)| *twists == self.history && *cursor == self.cursor);
     }
 
     /// Deletes the twist before the caret (undoing it on the puzzle), like
@@ -224,30 +260,26 @@ impl Session {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.edits.can_undo()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        self.edits.can_redo()
     }
 
     /// Undoes the last edit, jumping to where its caret was.
     pub fn undo(&mut self) {
-        if let Some((history, cursor)) = self.undo.pop() {
-            let now = std::mem::replace(&mut self.history, history);
-            self.redo.push((now, self.cursor));
-            self.cursor = cursor;
-            self.recompute();
+        let now = (self.history.clone(), self.cursor);
+        if let Some((history, cursor)) = self.edits.undo(now) {
+            self.set_history(&history, cursor);
         }
     }
 
     /// Redoes the last undone edit.
     pub fn redo(&mut self) {
-        if let Some((history, cursor)) = self.redo.pop() {
-            let now = std::mem::replace(&mut self.history, history);
-            self.undo.push((now, self.cursor));
-            self.cursor = cursor;
-            self.recompute();
+        let now = (self.history.clone(), self.cursor);
+        if let Some((history, cursor)) = self.edits.redo(now) {
+            self.set_history(&history, cursor);
         }
     }
 
@@ -410,10 +442,10 @@ mod tests {
         s.push(all[1]);
         assert!(!s.can_redo());
         // Moving the caret is not an edit.
-        let edits = s.undo.len();
+        let edits = s.edits.before.len();
         s.jump(0);
         s.step_forward();
-        assert_eq!(s.undo.len(), edits);
+        assert_eq!(s.edits.before.len(), edits);
         // Replacing the whole timeline is an edit too.
         s.edit_to(&before);
         assert_eq!((s.timeline(), s.cursor()), (before.as_slice(), 6));
@@ -451,11 +483,11 @@ mod tests {
     fn views_follow_a_changing_start_and_timeline() {
         let a = scrambled(8);
         let mut s = Session::default();
-        s.set_timeline(a.timeline());
+        s.edit_to(a.timeline());
         assert_eq!(s.oracle(), a.oracle());
         // Scrubbing survives an unchanged timeline.
         s.jump(3);
-        s.set_timeline(a.timeline());
+        s.edit_to(a.timeline());
         assert_eq!(s.cursor(), 3);
         // A new start keeps the history and cursor.
         let start = *scrambled(5).oracle();

@@ -2,19 +2,19 @@
 //! in the middle, and the search on the right.
 
 use eframe::egui;
-use hypersolve_core::{Move, Twist};
+use hypersolve_core::Move;
 use serde::{Deserialize, Serialize};
 
-use crate::panels::ends::{self, End, Ends};
+use crate::panels::ends::{self, Ends};
 use crate::panels::facts::Details;
-use crate::panels::paint::{PaintPanel, ViewParts};
+use crate::panels::paint::PaintPanel;
 use crate::panels::paths::PathList;
-use crate::panels::{results, settings, timeline::Timeline};
-use crate::problem::{Base, Problem, Query, after};
+use crate::panels::{results, settings, timeline::Timeline, undo_redo_keys};
+use crate::problem::{Base, End, Problem, Query, after};
 use crate::render::geometry::{Camera, Look, Projection, Style};
-use crate::render::widget::{Controls, PuzzleView, ViewSettings};
+use crate::render::widget::{Controls, PuzzleView, View};
 use crate::search::{self, Limits, Search, SolverSettings};
-use crate::state::{Session, count_twists as twists};
+use crate::state::{Session, count_twists as twists, format_twists};
 
 /// Settings kept between runs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -28,6 +28,17 @@ pub struct Settings {
     pub limits: Limits,
 }
 
+impl Settings {
+    fn view(&mut self) -> View<'_> {
+        View {
+            camera: &mut self.camera,
+            projection: &self.projection,
+            style: &self.style,
+            controls: &self.controls,
+        }
+    }
+}
+
 const PROBLEM_KEY: &str = "problem";
 
 /// What the puzzle in the middle shows.
@@ -39,18 +50,24 @@ enum Shown {
     Path,
 }
 
+impl Shown {
+    /// Which of [`App::sessions`] it is.
+    fn index(self) -> usize {
+        match self {
+            Shown::End(end) => end as usize,
+            Shown::Path => End::ALL.len(),
+        }
+    }
+}
+
 pub struct App {
     settings: Settings,
     problem: Problem,
     shown: Shown,
     /// Painting the shown end's start, rather than twisting it.
     painting: bool,
-    /// The shown twists, and the end's twists as last copied between it and the
-    /// session, to tell which side changed.
-    session: Session,
-    synced: Vec<Twist>,
-    /// The sessions of the ends that aren't shown, for their undo histories.
-    kept: [Option<Session>; 2],
+    /// The twists of each end, with what can be undone, and those of the path.
+    sessions: [Session; 3],
     search: Option<Search>,
     /// The path in the session, when one is shown.
     loaded: Option<Vec<Move>>,
@@ -91,9 +108,7 @@ impl App {
                 .unwrap_or_default(),
             shown: Shown::End(End::From),
             painting: false,
-            session: Session::default(),
-            synced: Vec::new(),
-            kept: [None, None],
+            sessions: Default::default(),
             search: None,
             loaded: None,
             loaded_for: Problem::default(),
@@ -113,58 +128,55 @@ impl App {
         if app.settings.solver.preload {
             search::preload(&app.settings.solver);
         }
-        // Nothing is shown yet, so there is no session to keep.
-        app.load();
+        for end in End::ALL {
+            let twists = &end.of(&app.problem).twists;
+            app.sessions[end as usize].set_history(twists, twists.len());
+        }
+        app.show(app.shown);
         app
+    }
+
+    fn session(&self) -> &Session {
+        &self.sessions[self.shown.index()]
+    }
+
+    fn session_mut(&mut self) -> &mut Session {
+        &mut self.sessions[self.shown.index()]
     }
 
     /// Shows an end or the path, with the caret at the end of an end's twists, and at
     /// the start of a path.
     fn show(&mut self, what: Shown) {
-        self.keep();
         self.shown = what;
-        self.load();
-    }
-
-    /// Puts the shown end's session away, for when it is shown again.
-    fn keep(&mut self) {
-        if let Shown::End(end) = self.shown {
-            self.kept[end as usize] = Some(std::mem::take(&mut self.session));
-        }
-    }
-
-    /// Fills the session with what is shown.
-    fn load(&mut self) {
         self.timeline = Timeline::default();
-        self.synced.clear();
-        match self.shown {
+        match what {
             Shown::End(end) => {
                 let e = end.of(&self.problem);
                 // Paint first.
-                self.painting =
-                    e.base == Base::Painted && (e.twists.is_empty() || e.shown_start().is_err());
-                let kept = self.kept[end as usize].take();
-                let fresh = kept.is_none();
-                self.session = kept.unwrap_or_default();
-                if let Ok(start) = e.shown_start() {
-                    self.session.set_start(start, e.base.name());
-                }
-                if fresh {
-                    self.session.set_timeline(&e.twists);
-                } else {
-                    // They may have changed since, which can be undone.
-                    self.session.edit_to(&e.twists);
-                    self.session.jump(e.twists.len());
-                }
-                self.synced.clone_from(&e.twists);
+                self.painting = e.base == Base::Painted && e.twists.is_empty();
+                self.follow(end);
+                let s = self.session_mut();
+                s.jump(s.timeline().len());
                 self.view.settle(&self.settings.camera);
             }
             Shown::Path => {
                 self.painting = false;
+                self.view.finish_all();
                 self.load_path();
             }
         }
-        self.session.take_animation();
+    }
+
+    /// Brings an end's session in line with the problem, by an edit that can be undone. If
+    /// there is no state to twist, it has to be painted.
+    fn follow(&mut self, end: End) {
+        let e = end.of(&self.problem);
+        let s = &mut self.sessions[end as usize];
+        match e.shown_start() {
+            Ok(start) => s.set_start(start, e.base.name()),
+            Err(_) => self.painting = true,
+        }
+        s.edit_to(&e.twists);
     }
 
     /// Puts the path to show in the session, at its start: From alone until there is
@@ -177,14 +189,14 @@ impl App {
             return;
         };
         self.look = from.open_start().map(Look::painted);
-        self.session = Session::starting_at(after(start, &from.twists), "From");
+        let mut session = Session::starting_at(after(start, &from.twists), "From");
         let route = self.loaded.as_ref().map(|m| self.problem.route(m));
         if let Some(Ok((start, path))) = route {
             self.look = self.problem.filled_in(&start);
-            self.session.set_start(start, "From");
-            self.session.set_history(&path, 0);
+            session.set_start(start, "From");
+            session.set_history(&path, 0);
         }
-        self.session.take_animation();
+        *self.session_mut() = session;
     }
 
     /// The path chosen, or the shortest found.
@@ -240,7 +252,7 @@ impl App {
     /// Whether what is shown is a solved puzzle, rather than one with blanks.
     fn is_solved(&self) -> bool {
         let blank = self.look().is_some_and(|l| l.painting.contains(&None));
-        !self.painting && !blank && self.session.is_solved()
+        !self.painting && !blank && self.session().is_solved()
     }
 
     /// Brings the session in line with the problem and search, which may have changed
@@ -258,25 +270,15 @@ impl App {
         }
         match self.shown {
             Shown::End(end) => {
-                let e = end.of(&self.problem);
-                if let Ok(start) = e.shown_start() {
-                    self.session.set_start(start, e.base.name());
-                    if e.twists != self.synced {
-                        // Changed outside the view: an edit that can be undone.
-                        self.session.edit_to(&e.twists);
-                        self.synced.clone_from(&e.twists);
-                    }
-                } else {
-                    self.painting = true;
-                }
-                self.painting &= e.base == Base::Painted;
+                self.painting &= end.of(&self.problem).base == Base::Painted;
+                self.follow(end);
             }
             Shown::Path => {
                 if self.problem != self.loaded_for {
                     self.load_path();
                 } else if self.path() != self.loaded {
                     // A shorter path arrived. It can wait if this one is being played.
-                    if self.session.cursor() > 0 || self.timeline.playing {
+                    if self.session().cursor() > 0 || self.timeline.playing {
                         self.picked.clone_from(&self.loaded);
                     } else {
                         self.load_path();
@@ -290,18 +292,15 @@ impl App {
     fn write_back(&mut self) {
         if let Shown::End(end) = self.shown
             && self.editable()
-            && self.session.timeline() != self.synced
         {
-            self.synced = self.session.timeline().to_vec();
-            end.of_mut(&mut self.problem)
-                .twists
-                .clone_from(&self.synced);
+            let twists = self.sessions[end as usize].timeline();
+            twists.clone_into(&mut end.of_mut(&mut self.problem).twists);
         }
     }
 
     /// Continues from the path's current step: it becomes From.
     fn use_step_as_from(&mut self) {
-        let done = self.session.twists().to_vec();
+        let done = self.session().twists().to_vec();
         self.problem.from.twists.extend(done);
         self.show(Shown::End(End::From));
     }
@@ -328,11 +327,13 @@ impl App {
 
     /// The line above the puzzle: what it shows, and what can be done with it.
     fn caption(&mut self, ui: &mut egui::Ui) {
+        let session = self.session();
+        let done = twists(session.twists());
+        let all = twists(session.timeline());
+        let at_end = !session.can_step_forward();
         ui.horizontal(|ui| {
             match self.shown {
                 Shown::End(end) => {
-                    let done = twists(self.session.twists());
-                    let all = twists(self.session.timeline());
                     let name = end.name();
                     let after = &end.of(&self.problem).twists;
                     ui.strong(if self.painting && !after.is_empty() {
@@ -342,7 +343,7 @@ impl App {
                             1 => format!("{name} before its 1 twist"),
                             n => format!("{name} before its {n} twists"),
                         }
-                    } else if self.painting || !self.session.can_step_forward() {
+                    } else if self.painting || at_end {
                         name.to_owned()
                     } else if done < all {
                         format!("{name} after {done} of its {all} twists")
@@ -365,11 +366,10 @@ impl App {
                     ui.strong("From");
                 }
                 Shown::Path => {
-                    let n = twists(self.session.timeline());
-                    ui.strong(format!("Path, {n} twist{}", if n == 1 { "" } else { "s" }));
+                    let s = if all == 1 { "" } else { "s" };
+                    ui.strong(format!("Path, {all} twist{s}"));
                     if ui.button("Copy").clicked() {
-                        ui.ctx()
-                            .copy_text(crate::state::format_twists(self.session.timeline()));
+                        ui.ctx().copy_text(format_twists(self.session().timeline()));
                     }
                     if ui
                         .button("Continue from here")
@@ -400,9 +400,10 @@ impl App {
             return;
         }
         let editable = self.editable();
-        let s = &mut self.session;
+        let s = &mut self.sessions[self.shown.index()];
         let t = &mut self.timeline;
-        ui.input_mut(|i| {
+        let edited = ui.input_mut(|i| {
+            let mut edited = false;
             let forward = i.consume_key(M::NONE, Key::ArrowRight);
             let back = i.consume_key(M::NONE, Key::ArrowLeft);
             if forward || back {
@@ -415,12 +416,11 @@ impl App {
                 s.step_forward();
             }
             if editable {
-                let redo = i.consume_key(M::COMMAND | M::SHIFT, Key::Z)
-                    || i.consume_key(M::COMMAND, Key::Y);
-                let undo = i.consume_key(M::COMMAND, Key::Z);
+                let (undo, redo) = undo_redo_keys(i);
                 let backspace = i.consume_key(M::NONE, Key::Backspace);
                 let delete = i.consume_key(M::NONE, Key::Delete);
-                if undo || redo || backspace || delete {
+                edited = undo || redo || backspace || delete;
+                if edited {
                     t.playing = false;
                 }
                 if undo {
@@ -448,10 +448,15 @@ impl App {
             if i.consume_key(M::NONE, Key::Space) {
                 t.toggle_play(s);
             }
+            edited
         });
         let copy = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
         if copy && let Some(text) = t.selection_text(s) {
             ui.ctx().copy_text(text);
+        }
+        if edited {
+            // Before the ends are drawn, and may be typed in.
+            self.write_back();
         }
     }
 }
@@ -460,8 +465,6 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.shortcuts(ui);
-        // Edits made by keys count before the ends are drawn (and may be typed in).
-        self.write_back();
 
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         let shown = match self.shown {
@@ -479,12 +482,10 @@ impl eframe::App for App {
         match action {
             Some(ends::Action::Show(end)) => self.show(Shown::End(end)),
             Some(ends::Action::Swap) => {
-                self.keep();
                 self.problem.swap();
-                self.kept.swap(0, 1);
+                self.sessions.swap(0, 1);
                 self.paint.swap();
-                self.shown = Shown::End(End::From);
-                self.load();
+                self.show(Shown::End(End::From));
             }
             Some(ends::Action::Shorten(end)) => {
                 self.problem.shorten(end);
@@ -533,20 +534,18 @@ impl eframe::App for App {
 
         let editable = self.editable();
         self.timeline.editable = editable;
-        if !self.painting && (editable || !self.session.timeline().is_empty()) {
+        if !self.painting && (editable || !self.session().timeline().is_empty()) {
             egui::Panel::bottom("timeline")
                 .resizable(false)
-                .show(ui, |ui| self.timeline.ui(ui, &mut self.session));
+                .show(ui, |ui| {
+                    self.timeline.ui(ui, &mut self.sessions[self.shown.index()])
+                });
         }
         let look = self.look();
         egui::CentralPanel::default().show(ui, |ui| {
             self.caption(ui);
-            let s = &mut self.settings;
             if let (Shown::End(end), true) = (self.shown, self.painting) {
-                let other = match end {
-                    End::From => End::To,
-                    End::To => End::From,
-                };
+                let other = end.other();
                 let other = (other.name(), other.of(&self.problem).look());
                 let e = end.of_mut(&mut self.problem);
                 self.paint.ui(
@@ -555,30 +554,21 @@ impl eframe::App for App {
                     other,
                     &mut e.painting,
                     &mut e.live_fill,
-                    ViewParts {
-                        camera: &mut s.camera,
-                        projection: &s.projection,
-                        style: &s.style,
-                        controls: &s.controls,
-                    },
+                    self.settings.view(),
                 );
                 return;
             }
-            let view = ViewSettings {
-                camera: &mut s.camera,
-                projection: &s.projection,
-                style: &s.style,
-                controls: &s.controls,
-                editable,
-                look: look.as_ref(),
-            };
-            self.view.ui(ui, &mut self.session, view);
+            let (view, session) = (self.settings.view(), &mut self.sessions[self.shown.index()]);
+            self.view.ui(ui, session, view, editable, look.as_ref());
         });
         if self.painting {
             self.timeline.playing = false;
         }
-        self.timeline
-            .tick(&ctx, &mut self.session, self.view.is_idle());
+        self.timeline.tick(
+            &ctx,
+            &mut self.sessions[self.shown.index()],
+            self.view.is_idle(),
+        );
         self.write_back();
         self.windows(&ctx);
     }
@@ -624,7 +614,7 @@ impl App {
     }
 
     pub fn shown_state(&self) -> hypersolve_core::oracle::Oracle {
-        *self.session.oracle()
+        *self.session().oracle()
     }
 
     pub fn searching(&self) -> bool {
@@ -641,7 +631,7 @@ impl App {
     /// The stickers of the shown puzzle, with those that are pale left out.
     pub fn shown_colors(&self) -> hypersolve_core::stickers::Painting {
         let look = self.look();
-        let colors = self.session.oracle();
+        let colors = self.session().oracle();
         let pale = |i| look.as_ref().is_some_and(|l| l.pale[i]);
         let mut out = [None; 64];
         for (i, color) in hypersolve_core::oracle::Oracle::SOLVED

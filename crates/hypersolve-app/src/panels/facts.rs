@@ -1,9 +1,9 @@
 //! The Details window: everything known about one end of the problem.
 
 use eframe::egui;
-use hypersolve_core::Twist;
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::symmetry::Symmetry;
+use hypersolve_core::{Cube, Twist};
 
 use crate::problem::Endpoint;
 use crate::tools::{self, Analysis, ORDER_LIMIT};
@@ -29,20 +29,17 @@ struct StateFacts {
 impl StateFacts {
     fn of(o: &Oracle) -> StateFacts {
         let cube = o.to_cube();
+        // The symmetries that take a state to this one.
+        let ways = |c: Cube| Symmetry::all().filter(move |&s| c.conjugate(s).0 == cube);
         StateFacts {
             exactly_solved: *o == Oracle::SOLVED,
             solved: o.is_solved(),
             index: cube.index(),
             odd: cube.permutation_parity(),
             order: tools::order(o),
-            symmetries: Symmetry::all()
-                .filter(|&s| cube.conjugate(s).0 == cube)
-                .count(),
+            symmetries: ways(cube).count(),
             class_size: cube.orbit_size(),
-            inverse_in_class: {
-                let inv = cube.inverse();
-                Symmetry::all().any(|s| inv.conjugate(s).0 == cube)
-            },
+            inverse_in_class: ways(cube.inverse()).next().is_some(),
             representative: cube.canonical().index(),
         }
     }

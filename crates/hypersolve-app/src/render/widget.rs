@@ -134,16 +134,12 @@ impl Default for PuzzleView {
     }
 }
 
-/// The view's settings, borrowed together.
-pub struct ViewSettings<'a> {
+/// How to show a puzzle: settings, borrowed together.
+pub struct View<'a> {
     pub camera: &'a mut Camera,
     pub projection: &'a Projection,
     pub style: &'a Style,
     pub controls: &'a Controls,
-    /// Whether clicks twist the puzzle; otherwise it is only shown, with no gizmo.
-    pub editable: bool,
-    /// The colors to start from in place of a solved puzzle's.
-    pub look: Option<&'a Look>,
 }
 
 /// What the pointer is over.
@@ -206,7 +202,7 @@ impl PuzzleView {
     }
 
     /// Finishes every queued step at once.
-    fn finish_all(&mut self) {
+    pub fn finish_all(&mut self) {
         while let Some(step) = self.queue.pop_front() {
             self.finish(step);
         }
@@ -305,7 +301,7 @@ impl PuzzleView {
         {
             return Some(Target::Gizmo(cell, dir));
         }
-        pick(&self.quads, p).map(|id| Target::Cell(sticker_cell(&self.drawn(), id)))
+        pick(&self.quads, p).map(|i| Target::Cell(sticker_cell(&self.drawn(), i)))
     }
 
     /// What clicking `target` does: a twist or a camera turn, in drawn coordinates.
@@ -335,14 +331,21 @@ impl PuzzleView {
         gizmo::twist(cell, dir, layer, inverse, double).map(Click::Twist)
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, session: &mut Session, view: ViewSettings<'_>) {
-        let ViewSettings {
+    /// Shows the session's puzzle, with the colors of `look` in place of a solved puzzle's. If
+    /// `editable`, clicks twist it; otherwise there is no gizmo.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        session: &mut Session,
+        view: View<'_>,
+        editable: bool,
+        look: Option<&Look>,
+    ) {
+        let View {
             camera,
             projection,
             style,
             controls,
-            editable,
-            look,
         } = view;
         self.sync(session);
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -418,11 +421,11 @@ impl PuzzleView {
         if motion.is_some() {
             ui.ctx().request_repaint();
         }
-        self.quads = project(&drawn, motion, camera, projection, style, rect, look);
+        let projector = Projector::new(camera, projection, rect);
+        self.quads = project(&drawn, motion, &projector, style, look);
         let painter = ui.painter_at(rect);
         painter.extend(shapes(&self.quads, style));
 
-        let projector = Projector::new(camera, projection, rect);
         self.gizmo = match self.cell {
             Some(cell) if cell != Face::O => {
                 gizmo::elements(cell, &projector, projection.cell_scale, controls.gizmo_size)
@@ -501,51 +504,47 @@ fn gizmo_shapes(elements: &[Element], hovered: Option<Vec4>, controls: &Controls
             base
         };
         let alpha = (strength * 255.0).round() as u8;
-        let mut mesh = egui::Mesh::default();
-        for &p in &e.points {
-            mesh.colored_vertex(p, Color32::from_white_alpha(alpha));
-        }
-        for i in 1..e.points.len() as u32 - 1 {
-            mesh.add_triangle(0, i, i + 1);
-        }
-        out.push(Shape::mesh(mesh));
+        out.push(filled(&e.points, Color32::from_white_alpha(alpha)));
         let edge = Stroke::new(1.0, Color32::from_white_alpha(alpha.saturating_add(40)));
-        for i in 0..e.points.len() {
-            out.push(Shape::line_segment(
-                [e.points[i], e.points[(i + 1) % e.points.len()]],
-                edge,
-            ));
-        }
+        out.extend(outline(&e.points, edge));
     }
     out
 }
 
-/// The shapes to paint `quads`, in order.
+/// A convex polygon, filled.
 ///
 /// egui's polygon outlines and anti-aliased fills join edges with unlimited miters,
 /// so a face seen nearly edge-on (a sliver with corners of a fraction of a degree)
 /// throws spikes hundreds of pixels long. So each face is filled as a plain
-/// two-triangle mesh, and outlined with separate line segments, which have no joins.
+/// mesh, and outlined with separate line segments, which have no joins.
+fn filled(points: &[Pos2], fill: Color32) -> Shape {
+    let mut mesh = egui::Mesh::default();
+    for &p in points {
+        mesh.colored_vertex(p, fill);
+    }
+    for i in 1..points.len() as u32 - 1 {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    Shape::mesh(mesh)
+}
+
+/// The edges of a polygon.
+pub fn outline(points: &[Pos2], stroke: Stroke) -> impl Iterator<Item = Shape> {
+    let next = points.iter().cycle().skip(1);
+    let edges = points.iter().zip(next);
+    edges.map(move |(&a, &b)| Shape::line_segment([a, b], stroke))
+}
+
+/// The shapes to paint `quads`, in order.
 pub fn shapes(quads: &[Quad], style: &Style) -> Vec<Shape> {
     let alpha = (style.outline_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let outline = Stroke::new(style.outline_width, egui::Color32::from_black_alpha(alpha));
+    let stroke = Stroke::new(style.outline_width, egui::Color32::from_black_alpha(alpha));
     let outlined = style.outline_width > 0.0 && alpha > 0;
     let mut out = Vec::with_capacity(quads.len() * 5);
     for q in quads {
-        let mut mesh = egui::Mesh::default();
-        for &p in &q.points {
-            mesh.colored_vertex(p, q.fill);
-        }
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        out.push(Shape::mesh(mesh));
+        out.push(filled(&q.points, q.fill));
         if outlined {
-            for i in 0..4 {
-                out.push(Shape::line_segment(
-                    [q.points[i], q.points[(i + 1) % 4]],
-                    outline,
-                ));
-            }
+            out.extend(outline(&q.points, stroke));
         }
     }
     out
@@ -714,7 +713,8 @@ mod tests {
         let style = Style::default();
         let mut worst: f32 = 0.0;
         for (o, m, camera, proj) in views() {
-            for q in project(&o, m, &camera, &proj, &style, rect, None) {
+            let projector = Projector::new(&camera, &proj, rect);
+            for q in project(&o, m, &projector, &style, None) {
                 let bounds = Rect::from_points(&q.points).expand(2.0);
                 let mut t = Tessellator::new(1.0, TessellationOptions::default(), [1, 1], vec![]);
                 for shape in shapes(std::slice::from_ref(&q), &style) {
