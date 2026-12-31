@@ -7,7 +7,8 @@
 //! - Shift-click or Shift-drag selects a stretch of twists, for copying.
 //! - Transport buttons and keys step, jump to the ends, and play.
 //! - For an end of the problem, the twists can be edited: Backspace and Delete remove
-//!   twists (or the selection), and the view's twists go in at the caret.
+//!   twists (or the selection), and the view's twists go on from the caret, in place of
+//!   those after it.
 
 use std::ops::Range;
 

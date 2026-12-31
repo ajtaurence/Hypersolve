@@ -320,16 +320,10 @@ fn animation(ui: &mut egui::Ui, c: &mut Controls) {
             "Extra speed per waiting twist, so long sequences finish quickly",
             slider(&mut c.catch_up, 0.0..=2.0),
         );
-        row(
-            ui,
-            "Smooth twists",
-            "Ease in and out instead of turning at a steady speed",
-            egui::Checkbox::without_text(&mut c.smooth),
-        );
     });
     if reset {
         let d = Controls::default();
-        (c.twist_seconds, c.catch_up, c.smooth) = (d.twist_seconds, d.catch_up, d.smooth);
+        (c.twist_seconds, c.catch_up) = (d.twist_seconds, d.catch_up);
     }
 }
 
@@ -370,7 +364,6 @@ fn mouse(ui: &mut egui::Ui, c: &mut Controls) {
         *c = Controls {
             twist_seconds: c.twist_seconds,
             catch_up: c.catch_up,
-            smooth: c.smooth,
             ..Controls::default()
         };
     }

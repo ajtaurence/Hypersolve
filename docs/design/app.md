@@ -96,7 +96,7 @@ w O). A rotation not in one plane is written as the fewest plane rotations, such
 **Camera turns are recorded as rotations.** In From's and To's views, once the
 camera (its orbit, or Ctrl-click, which turns the 4D view so a cell is in the middle)
 has turned nearer to another whole-puzzle orientation than the one recorded, counting
-from the default camera, that rotation is recorded at the caret and the camera is
+from the default camera, that rotation is recorded at the end and the camera is
 turned back by it, so nothing on screen jumps. Until the next twist, further turns
 amend that one rotation (still one undo), and turning back removes it. Turning
 halfway about the puzzle's U-D axis and twisting the cell then on the right records `xz2 RU`. The twists
@@ -105,6 +105,17 @@ Dragging turns the
 puzzle about the screen's axes, any way up: it has no top, so there are no poles for the
 camera to stop at. Double-click resets the camera, recording nothing. The paint view is different:
 Ctrl-click there only changes the view, since a painting has no twists to record.
+
+**The middle of a sequence.** Twisting the puzzle there drops the twists after the caret,
+since the state they were for isn't reached any more; it is one edit, so undo brings them
+back. Deleting twists or typing in the box edits the sequence as text and keeps the rest.
+Turning the camera there records nothing, so looking around leaves the sequence as it
+is. If a twist follows, the turn is recorded with it. (Recording the turn and its inverse
+would also keep the rest right, but would leave both behind after every look.)
+
+Stepping, jumping or undoing past a whole-puzzle rotation also straightens the camera: it
+goes to the default view, or that turned by a whole-puzzle rotation if one is nearer.
+Without that it would stay as far off as the drag that recorded the rotation ended.
 
 ## Implementation
 

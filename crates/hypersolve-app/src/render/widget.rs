@@ -12,11 +12,15 @@
 //! **Camera turns are recorded as whole-puzzle rotations**, in an end's
 //! view. Once the camera has turned nearer to another of the 192 orientations than
 //! the one recorded (counting from the default camera), that rotation is recorded
-//! at the caret and the camera is turned back by it, so nothing on screen jumps.
+//! at the end and the camera is turned back by it, so nothing on screen jumps.
 //! Until the next twist, further turns amend that one rotation, and turning back
 //! removes it. So turning it halfway about its own U-D axis and twisting the cell now on
 //! the right records `xz2 RU`: the twists say what was turned as the user saw it. Ctrl-click
 //! turns the camera too, so it is recorded at once.
+//!
+//! With twists after the caret, turning the camera is only looking around, and leaves them
+//! as they are. The next twist takes their place, after the camera's turn. Going along the
+//! timeline past a rotation straightens the camera ([`PuzzleView::straighten`]).
 //!
 //! The camera's 4D part is [`PuzzleView`]'s `base`, one of the 192 rotations; its 3D
 //! part is the shared [`Camera`]'s orbit. The view draws the puzzle turned by
@@ -32,7 +36,7 @@ use hypersolve_core::{Face, Handle, SignedPerm, Twist};
 use serde::{Deserialize, Serialize};
 
 use super::geometry::{
-    Camera, Look, Motion, Projection, Projector, Quad, Style, pick, project, sticker_cell,
+    Camera, Look, Motion, Projection, Projector, Quad, Quat, Style, pick, project, sticker_cell,
 };
 use super::gizmo::{self, Element};
 use crate::state::Session;
@@ -45,8 +49,6 @@ pub struct Controls {
     pub twist_seconds: f32,
     /// Extra speed per queued twist, so long sequences catch up.
     pub catch_up: f32,
-    /// Ease twists in and out rather than turning at a constant speed.
-    pub smooth: bool,
     /// Whether a left click twists clockwise (as written in notation) rather than
     /// anticlockwise.
     pub left_click_clockwise: bool,
@@ -65,7 +67,6 @@ impl Default for Controls {
         Controls {
             twist_seconds: 0.2,
             catch_up: 0.5,
-            smooth: true,
             left_click_clockwise: true,
             gizmo_size: 0.85,
             gizmo_opacity: 0.25,
@@ -83,6 +84,11 @@ enum Step {
     Twist { twist: Twist, held: bool },
     /// A turn of the camera's 4D part, as a whole-puzzle rotation of what is drawn.
     View(Twist),
+}
+
+/// Eases an animation in and out, `t` of the way through (0..1).
+pub fn ease(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// A rotation recorded from the camera, at the caret.
@@ -108,6 +114,8 @@ pub struct PuzzleView {
     queue: VecDeque<Step>,
     /// The rotation last recorded from the camera, while it can still change.
     live: Option<Live>,
+    /// Whether the camera is on its way to the nearest straight view.
+    straightening: bool,
     /// How far through `queue[0]` (0..1).
     progress: f32,
     /// The cell under the pointer, whose gizmo is shown.
@@ -125,6 +133,7 @@ impl Default for PuzzleView {
             shown_base: SignedPerm::IDENTITY,
             queue: VecDeque::new(),
             live: None,
+            straightening: false,
             progress: 0.0,
             cell: None,
             quads: Vec::new(),
@@ -155,6 +164,7 @@ impl PuzzleView {
     /// (a new session, a scramble), jumps straight to it.
     fn sync(&mut self, session: &mut Session) {
         self.take(session, 0);
+        self.straightening |= session.take_turned();
         let mut end = self.shown;
         for step in &self.queue {
             if let Step::Twist { twist, .. } = *step {
@@ -200,8 +210,9 @@ impl PuzzleView {
         }
     }
 
-    /// Finishes every queued step at once.
+    /// Finishes every queued step at once, and leaves the camera where it is.
     pub fn finish_all(&mut self) {
+        self.straightening = false;
         while let Some(step) = self.queue.pop_front() {
             self.finish(step);
         }
@@ -211,6 +222,19 @@ impl PuzzleView {
     /// The state as drawn: `shown` turned by the camera's 4D part.
     fn drawn(&self) -> Puzzle {
         self.shown.rotated(self.shown_base)
+    }
+
+    /// Turns the camera on towards how it is by default, or that and the whole-puzzle
+    /// rotation nearest to how it is now. (Nearly halfway, the one that leaves nothing to
+    /// record.)
+    fn straighten(&mut self, camera: &mut Camera, dt: f32, controls: &Controls) {
+        let nearest = nearest_rotation(camera, self.base);
+        let turn = Quat::of(nearest.compose(self.base.inverse()));
+        let goal = turn.map_or(camera.orbit, |t| Camera::default().orbit.after(t));
+        // Most of the way in the time of a twist.
+        let part = 1.0 - (-3.0 * dt / controls.twist_seconds.max(0.01)).exp();
+        camera.orbit = camera.orbit.toward(goal, part);
+        self.straightening = camera.orbit != goal;
     }
 
     /// Records the camera's turn, if it has passed a whole-puzzle rotation: at the
@@ -234,7 +258,7 @@ impl PuzzleView {
         let twists = rotation_twists(rotation);
         match live {
             Some(l) => session.amend_before_caret(l.n, &twists),
-            None => session.push_all(twists.iter().copied()),
+            None => session.push(&twists),
         }
         self.base = self.base.compose(turn.inverse());
         self.take(session, usize::MAX);
@@ -247,11 +271,21 @@ impl PuzzleView {
         });
     }
 
-    /// Records the twist `drawn` (in drawn coordinates), after the camera's turn.
+    /// Records the twist `drawn` (in drawn coordinates), after the camera's turn. That is part
+    /// of the same edit if they take the place of other twists.
     fn record(&mut self, session: &mut Session, drawn: Twist, camera: &Camera) {
-        self.follow_camera(session, camera);
-        session.push(drawn.conjugated(self.base.inverse()));
-        self.take(session, 0);
+        if session.can_step_forward() {
+            self.sync(session);
+        } else {
+            self.follow_camera(session, camera);
+        }
+        let turn = nearest_rotation(camera, self.base);
+        self.base = self.base.compose(turn.inverse());
+        let mut twists = rotation_twists(turn);
+        let held = twists.len();
+        twists.push(drawn.conjugated(self.base.inverse()));
+        session.push(&twists);
+        self.take(session, held);
         self.live = None;
     }
 
@@ -345,6 +379,11 @@ impl PuzzleView {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
 
         steer(camera, ui, &response, controls);
+        // Twists after the caret stay as they are while only looking around.
+        let recording = editable && !session.can_step_forward();
+        if !recording {
+            self.live = None;
+        }
 
         let target = response
             .hover_pos()
@@ -363,7 +402,9 @@ impl PuzzleView {
                         // Turn the camera (animated), then record it at once.
                         self.base = r.rotation().compose(self.base);
                         self.queue.push_back(Step::View(r));
-                        self.follow_camera(session, camera);
+                        if recording {
+                            self.follow_camera(session, camera);
+                        }
                     }
                     None => {}
                 }
@@ -377,8 +418,11 @@ impl PuzzleView {
             self.base = SignedPerm::IDENTITY;
             self.shown_base = SignedPerm::IDENTITY;
         }
-        if editable {
-            self.follow_camera(session, camera);
+        if response.dragged() {
+            self.straightening = false;
+            if recording {
+                self.follow_camera(session, camera);
+            }
         }
         // The gizmo follows the cell under the pointer, and stays while the pointer
         // is on it (even over another cell's stickers).
@@ -397,14 +441,11 @@ impl PuzzleView {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
 
-        self.advance(ui.input(|i| i.stable_dt).min(0.1), controls);
-        let ease = |t: f32| {
-            if controls.smooth {
-                t * t * (3.0 - 2.0 * t)
-            } else {
-                t
-            }
-        };
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        self.advance(dt, controls);
+        if self.straightening {
+            self.straighten(camera, dt, controls);
+        }
         let motion = self.queue.front().map(|&step| {
             let t = match step {
                 Step::Twist { twist, .. } => twist.conjugated(self.shown_base),
@@ -413,7 +454,7 @@ impl PuzzleView {
             Motion::of_twist(t, ease(self.progress))
         });
         let drawn = self.drawn();
-        if motion.is_some() {
+        if motion.is_some() || self.straightening {
             ui.ctx().request_repaint();
         }
         let projector = Projector::new(camera, projection, rect);
@@ -548,7 +589,6 @@ pub fn shapes(quads: &[Quad], style: &Style) -> Vec<Shape> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::geometry::Quat;
     use crate::render::geometry::tests::views;
     use egui::epaint::{TessellationOptions, Tessellator};
     use egui::{Pos2, Rect, vec2};
@@ -653,6 +693,57 @@ mod tests {
         // One undo takes back the whole rotation, however it was built.
         session.undo();
         assert_eq!(format_twists(session.timeline()), "RU");
+    }
+
+    /// In the middle of a sequence the camera only looks around, until a twist takes the
+    /// place of what follows.
+    #[test]
+    fn a_twist_in_the_middle_records_the_camera_with_it() {
+        let (mut view, mut session) = (PuzzleView::default(), Session::default());
+        let mut camera = Camera::default();
+        session.push(&parse_sequence("RU IF UF").unwrap());
+        session.jump(1);
+        view.sync(&mut session);
+        spin(&mut camera, std::f32::consts::PI);
+        record_checked(&mut view, &mut session, tw("LU"), &camera);
+        assert_eq!(format_twists(session.timeline()), "RU xz2 RU");
+        session.undo();
+        assert_eq!(format_twists(session.timeline()), "RU IF UF");
+        assert_eq!(session.cursor(), 1);
+    }
+
+    /// Going past a rotation brings the camera to the nearest straight view.
+    #[test]
+    fn the_camera_straightens() {
+        let controls = Controls::default();
+        for angle in [0.4, -0.7, 1.4, 3.3] {
+            let (mut view, mut session) = (PuzzleView::default(), Session::default());
+            let mut camera = Camera::default();
+            spin(&mut camera, angle);
+            view.follow_camera(&mut session, &camera);
+            view.record(&mut session, tw("RU"), &camera);
+            view.finish_all();
+            assert!(!view.straightening);
+            session.jump(0);
+            view.sync(&mut session);
+            assert_eq!(view.straightening, angle.abs() > 1.0);
+            let mut frames = 0;
+            view.straightening = true;
+            while view.straightening {
+                view.straighten(&mut camera, 0.016, &controls);
+                frames += 1;
+            }
+            assert!(frames < 60, "{frames}");
+            // As the default camera shows it, and there is nothing to record.
+            let turn = Quat::of(view.base).expect("it was turned in 3D");
+            let shown = camera.orbit.after(turn).columns();
+            let default = Camera::default().orbit.columns();
+            for (a, b) in shown.iter().flatten().zip(default.iter().flatten()) {
+                assert!((a - b).abs() < 1e-4, "{angle}");
+            }
+            view.follow_camera(&mut session, &camera);
+            assert_eq!(session.timeline().len(), 1 + usize::from(angle.abs() > 1.0));
+        }
     }
 
     /// However the camera is dragged, what is recorded settles at once, and what is drawn

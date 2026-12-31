@@ -255,6 +255,21 @@ fn half_turn(h: &mut Harness<'_, App>) {
         .drag([half, 0.0].into(), 1.0);
 }
 
+/// Drags the puzzle a quarter turn round with the pointer.
+fn drag_quarter_turn(h: &mut Harness<'_, App>) {
+    let speed = h.state_mut().settings().controls.orbit_speed;
+    let from = egui::pos2(300.0, 450.0);
+    let events = [0.0, 45.0, 90.0].map(|angle| from + egui::vec2(angle / speed, 0.0));
+    h.drag_at(events[0]);
+    h.step();
+    for at in events {
+        h.hover_at(at);
+        h.step();
+    }
+    h.drop_at(events[2]);
+    settle(h);
+}
+
 /// Orbiting while painting leaves no rotation in the twists.
 #[test]
 fn turning_a_painting_records_nothing() {
@@ -269,9 +284,21 @@ fn turning_a_painting_records_nothing() {
     click(&mut h, "Twist");
     assert!(h.state_mut().problem().from.twists.is_empty());
     // While twisting, it does.
-    half_turn(&mut h);
+    drag_quarter_turn(&mut h);
+    let turned = h.state_mut().problem().from.twists.clone();
+    assert_eq!(turned.len(), 1);
+    // Unless there are twists after the caret.
+    h.key_press(egui::Key::ArrowLeft);
     settle(&mut h);
-    assert_eq!(h.state_mut().problem().from.twists.len(), 1);
+    drag_quarter_turn(&mut h);
+    assert_eq!(h.state_mut().problem().from.twists, turned);
+    // Going on past the first turn, the next is another edit.
+    h.key_press(egui::Key::End);
+    settle(&mut h);
+    drag_quarter_turn(&mut h);
+    assert_ne!(h.state_mut().problem().from.twists, turned);
+    click(&mut h, "Undo");
+    assert_eq!(h.state_mut().problem().from.twists, turned);
 }
 
 /// Twists typed while the painting under them isn't finished are kept.

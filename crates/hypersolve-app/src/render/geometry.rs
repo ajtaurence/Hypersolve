@@ -107,6 +107,30 @@ impl Quat {
         }
     }
 
+    /// A rotation that leaves the W axis alone, as one of 3-space.
+    pub fn of(r: SignedPerm) -> Option<Quat> {
+        if r == SignedPerm::IDENTITY {
+            return Some(Quat::turn([1.0, 0.0, 0.0], 0.0));
+        }
+        Twist::of_cell(Face::O, r).map(|t| turn_in_cell(t, 1.0))
+    }
+
+    /// `part` of the way to `goal` (0..1), or all of it once that is as good as there.
+    pub fn toward(self, goal: Quat, part: f32) -> Quat {
+        let along = self.re * goal.re + dot(self.im, goal.im);
+        if along.abs() > 1.0 - 1e-6 {
+            return goal;
+        }
+        // A rotation is two quaternions; go to the nearer one.
+        let to = part * along.signum();
+        let mix = |a: f32, b: f32| a * (1.0 - part) + b * to;
+        let mixed = Quat {
+            re: mix(self.re, goal.re),
+            im: std::array::from_fn(|i| mix(self.im[i], goal.im[i])),
+        };
+        mixed.normalized()
+    }
+
     /// Takes out what rounding adds up to over many turns.
     fn normalized(self) -> Quat {
         let n = (self.re * self.re + dot(self.im, self.im)).sqrt();
@@ -334,23 +358,27 @@ pub struct Motion {
     columns: [V3; 3],
 }
 
+/// `twist`, `progress` of the way through (0..1), in the axes along its cell.
+fn turn_in_cell(twist: Twist, progress: f32) -> Quat {
+    let (handle, times) = twist.handle();
+    let dir = handle.dir();
+    let fixed = twist.face().axis().index();
+    let turns = f32::from(times) / f32::from(handle.order());
+    // Clockwise as seen in the cell, whose axes are only right-handed in this order on
+    // every other cell.
+    let order = if fixed == 1 || fixed == 3 { 1.0 } else { -1.0 };
+    let sign = f32::from(twist.face().sign()) * order;
+    let axis = normalize(other_axes(fixed).map(|a| f32::from(dir[a])));
+    Quat::turn(axis, sign * turns * progress * std::f32::consts::TAU)
+}
+
 impl Motion {
     /// `twist`, `progress` of the way through (0..1).
     pub fn of_twist(twist: Twist, progress: f32) -> Motion {
-        let (handle, times) = twist.handle();
-        let dir = handle.dir();
-        let fixed = twist.face().axis().index();
-        let axes = other_axes(fixed);
-        let turns = f32::from(times) / f32::from(handle.order());
-        // Clockwise as seen in the cell, whose axes are only right-handed in this order on
-        // every other cell.
-        let order = if fixed == 1 || fixed == 3 { 1.0 } else { -1.0 };
-        let sign = f32::from(twist.face().sign()) * order;
-        let axis = normalize(axes.map(|a| f32::from(dir[a])));
         Motion {
             twist,
-            axes,
-            columns: Quat::turn(axis, sign * turns * progress * std::f32::consts::TAU).columns(),
+            axes: other_axes(twist.face().axis().index()),
+            columns: turn_in_cell(twist, progress).columns(),
         }
     }
 
@@ -805,6 +833,24 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rotations_of_space_are_quaternions() {
+        let mut n = 0;
+        for &r in SignedPerm::rotations() {
+            let Some(q) = Quat::of(r) else {
+                assert_ne!(r.face(Face::O), Face::O);
+                continue;
+            };
+            n += 1;
+            for (i, column) in q.columns().into_iter().enumerate() {
+                let e: V4 = std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 });
+                let to = apply(r, e);
+                assert!((0..3).all(|a| (column[a] - to[a]).abs() < 1e-5), "{r:?}");
+            }
+        }
+        assert_eq!(n, 24);
     }
 
     /// The puzzle just fits a unit sphere, however it is shaped.

@@ -3,9 +3,10 @@
 //! The puzzle is kept physically, as a [`Puzzle`]: any twist of any cell or layer,
 //! and whole-puzzle rotations, change it directly.
 //!
-//! The timeline edits like text: the caret ([`Session::cursor`]) sits after the
-//! twists in effect, new twists go in at the caret, and deletions remove twists
-//! before or after it. Edits (not caret moves) can be undone and redone.
+//! The caret ([`Session::cursor`]) sits after the twists in effect. Twisting the puzzle
+//! goes on from there, in place of the twists after the caret: they were for a state that
+//! isn't reached any more. Deletions edit the timeline like text, and keep what follows.
+//! Edits (not caret moves) can be undone and redone.
 //! Every change goes through these methods, so the history and the state never
 //! disagree.
 
@@ -25,6 +26,8 @@ pub struct Session {
     current: Puzzle,
     /// Twists applied to `current` since the view last took them, to animate.
     animation: Vec<Twist>,
+    /// Whether moving along the timeline has turned the whole puzzle since the view last asked.
+    turned: bool,
     /// Of the timeline, with its caret.
     edits: Edits<(Vec<Twist>, usize)>,
 }
@@ -94,6 +97,9 @@ impl Default for Session {
 }
 
 impl Session {
+    /// The most twists an edit animates, rather than jumping to where it leads.
+    const MOST_ANIMATED: usize = 10;
+
     /// An empty history starting at `start`.
     pub fn starting_at(start: Puzzle, label: impl Into<String>) -> Session {
         Session {
@@ -103,6 +109,7 @@ impl Session {
             cursor: 0,
             current: start,
             animation: Vec::new(),
+            turned: false,
             edits: Edits::default(),
         }
     }
@@ -120,6 +127,31 @@ impl Session {
         self.animation.clear();
     }
 
+    /// Makes this the history and cursor. The puzzle goes back to where the histories part
+    /// and on from there, animated if that takes at most `most` twists.
+    fn go(&mut self, history: Vec<Twist>, cursor: usize, most: usize) {
+        let both = self.twists().iter().zip(&history[..cursor]);
+        let same = both.take_while(|(a, b)| a == b).count();
+        let back = self.twists()[same..].iter().rev().map(|t| t.inverse());
+        let steps: Vec<Twist> = back.chain(history[same..cursor].iter().copied()).collect();
+        self.turned |= steps.iter().any(|t| t.is_rotation());
+        self.history = history;
+        self.cursor = cursor;
+        if steps.len() <= most {
+            self.animate(steps);
+        } else {
+            self.recompute();
+        }
+    }
+
+    /// Twists the puzzle, for the view to animate.
+    fn animate(&mut self, twists: impl IntoIterator<Item = Twist>) {
+        for t in twists {
+            self.current.twist(t);
+            self.animation.push(t);
+        }
+    }
+
     /// Changes the start (keeping the history), jumping to the new state.
     pub fn set_start(&mut self, start: Puzzle, label: &str) {
         if label != self.start_label {
@@ -135,9 +167,7 @@ impl Session {
     pub fn set_history(&mut self, twists: &[Twist], cursor: usize) {
         let cursor = cursor.min(twists.len());
         if self.history != twists || self.cursor != cursor {
-            self.history = twists.to_vec();
-            self.cursor = cursor;
-            self.recompute();
+            self.go(twists.to_vec(), cursor, 0);
         }
     }
 
@@ -160,28 +190,17 @@ impl Session {
         self.edits.record((self.history.clone(), self.cursor));
     }
 
-    /// Inserts a twist at the caret, applying it.
-    pub fn push(&mut self, t: Twist) {
-        self.record();
-        self.history.insert(self.cursor, t);
-        self.cursor += 1;
-        self.current.twist(t);
-        self.animation.push(t);
-    }
-
-    /// Inserts twists at the caret as one edit (undone together).
-    pub fn push_all(&mut self, twists: impl IntoIterator<Item = Twist>) {
-        let mut twists = twists.into_iter().peekable();
-        if twists.peek().is_none() {
+    /// Does `twists` from the caret on, in place of what followed, as one edit (undone
+    /// together).
+    pub fn push(&mut self, twists: &[Twist]) {
+        if twists.is_empty() {
             return;
         }
         self.record();
-        for t in twists {
-            self.history.insert(self.cursor, t);
-            self.cursor += 1;
-            self.current.twist(t);
-            self.animation.push(t);
-        }
+        self.history.truncate(self.cursor);
+        self.history.extend(twists);
+        self.cursor = self.history.len();
+        self.animate(twists.iter().copied());
     }
 
     /// Replaces the `n` twists before the caret with `new`, amending the last edit
@@ -194,15 +213,8 @@ impl Session {
             .splice(start..self.cursor, new.iter().copied())
             .collect();
         self.cursor = start + new.len();
-        for t in old
-            .iter()
-            .rev()
-            .map(|t| t.inverse())
-            .chain(new.iter().copied())
-        {
-            self.current.twist(t);
-            self.animation.push(t);
-        }
+        let back = old.iter().rev().map(|t| t.inverse());
+        self.animate(back.chain(new.iter().copied()));
         self.edits
             .amend(|(twists, cursor)| *twists == self.history && *cursor == self.cursor);
     }
@@ -213,11 +225,7 @@ impl Session {
         if self.cursor == 0 {
             return false;
         }
-        self.record();
-        self.cursor -= 1;
-        let t = self.history.remove(self.cursor).inverse();
-        self.current.twist(t);
-        self.animation.push(t);
+        self.delete_range(self.cursor - 1..self.cursor);
         true
     }
 
@@ -226,8 +234,7 @@ impl Session {
         if self.cursor == self.history.len() {
             return false;
         }
-        self.record();
-        self.history.remove(self.cursor);
+        self.delete_range(self.cursor..self.cursor + 1);
         true
     }
 
@@ -239,13 +246,10 @@ impl Session {
             return;
         }
         self.record();
-        self.history.drain(start..end);
-        if self.cursor >= end {
-            self.cursor -= end - start;
-        } else if self.cursor > start {
-            self.cursor = start;
-        }
-        self.recompute();
+        let mut history = self.history.clone();
+        history.drain(start..end);
+        let gone = self.cursor.clamp(start, end) - start;
+        self.go(history, self.cursor - gone, Self::MOST_ANIMATED);
     }
 
     /// Replaces the timeline with `twists` as an edit that can be undone, with the
@@ -253,9 +257,7 @@ impl Session {
     pub fn edit_to(&mut self, twists: &[Twist]) {
         if self.history != twists {
             self.record();
-            self.history = twists.to_vec();
-            self.cursor = twists.len();
-            self.recompute();
+            self.go(twists.to_vec(), twists.len(), 0);
         }
     }
 
@@ -267,11 +269,11 @@ impl Session {
         self.edits.can_redo()
     }
 
-    /// Undoes the last edit, jumping to where its caret was.
+    /// Undoes the last edit, going to where its caret was.
     pub fn undo(&mut self) {
         let now = (self.history.clone(), self.cursor);
         if let Some((history, cursor)) = self.edits.undo(now) {
-            self.set_history(&history, cursor);
+            self.go(history, cursor, Self::MOST_ANIMATED);
         }
     }
 
@@ -279,7 +281,7 @@ impl Session {
     pub fn redo(&mut self) {
         let now = (self.history.clone(), self.cursor);
         if let Some((history, cursor)) = self.edits.redo(now) {
-            self.set_history(&history, cursor);
+            self.go(history, cursor, Self::MOST_ANIMATED);
         }
     }
 
@@ -294,20 +296,14 @@ impl Session {
     /// Moves the caret back a twist, undoing it on the puzzle.
     pub fn step_back(&mut self) {
         if self.can_step_back() {
-            self.cursor -= 1;
-            let t = self.history[self.cursor].inverse();
-            self.current.twist(t);
-            self.animation.push(t);
+            self.move_to(self.cursor - 1, 1);
         }
     }
 
     /// Moves the caret forward a twist, applying it.
     pub fn step_forward(&mut self) {
         if self.can_step_forward() {
-            let t = self.history[self.cursor];
-            self.current.twist(t);
-            self.animation.push(t);
-            self.cursor += 1;
+            self.move_to(self.cursor + 1, 1);
         }
     }
 
@@ -324,14 +320,22 @@ impl Session {
     /// Moves along the timeline until `cursor` twists are in effect (0 is the start),
     /// without animating.
     pub fn jump(&mut self, cursor: usize) {
-        self.cursor = cursor.min(self.history.len());
-        self.recompute();
+        self.move_to(cursor.min(self.history.len()), 0);
+    }
+
+    fn move_to(&mut self, cursor: usize, most: usize) {
+        self.go(self.history.clone(), cursor, most);
     }
 
     /// The twists applied since the last call, in order, for the view to animate.
     /// (A new session has none: the view jumps to it.)
     pub fn take_animation(&mut self) -> Vec<Twist> {
         std::mem::take(&mut self.animation)
+    }
+
+    /// Whether moving along the timeline has turned the whole puzzle since the last call.
+    pub fn take_turned(&mut self) -> bool {
+        std::mem::take(&mut self.turned)
     }
 }
 
@@ -360,7 +364,7 @@ mod tests {
         let all = all_twists();
         let mut s = Session::default();
         for i in 0..n {
-            s.push(all[(i * 37 + 11) % all.len()]);
+            s.push(&[all[(i * 37 + 11) % all.len()]]);
         }
         s
     }
@@ -397,17 +401,24 @@ mod tests {
         let all = all_twists();
         let mut s = scrambled(6);
         let before = s.timeline().to_vec();
-        // A twist goes in at the caret, keeping what follows.
+        // A twist takes the place of what followed the caret, until it is undone.
         s.jump(2);
-        s.push(all[5]);
-        assert_eq!(s.timeline().len(), 7);
-        assert_eq!((s.cursor(), s.timeline()[2]), (3, all[5]));
-        assert_eq!(&s.timeline()[3..], &before[2..]);
+        s.push(&[all[5]]);
+        assert_eq!((s.cursor(), s.timeline().len()), (3, 3));
+        assert_eq!(
+            (&s.timeline()[..2], s.timeline()[2]),
+            (&before[..2], all[5])
+        );
         assert_eq!(*s.puzzle(), expected(&s));
-        // Backspace removes it again; Delete removes the next one.
-        assert!(s.delete_before());
+        s.undo();
         assert_eq!((s.timeline(), s.cursor()), (before.as_slice(), 2));
+        // Backspace removes the twist before the caret, and Delete the one after.
+        s.jump(3);
+        assert!(s.delete_before());
+        assert_eq!((s.timeline().len(), s.cursor()), (5, 2));
         assert_eq!(*s.puzzle(), expected(&s));
+        s.undo();
+        s.jump(2);
         assert!(s.delete_after());
         assert_eq!(s.timeline().len(), 5);
         assert_eq!(*s.puzzle(), expected(&s));
@@ -426,12 +437,12 @@ mod tests {
             undone += 1;
         }
         assert_eq!(s.timeline(), Session::default().timeline());
-        assert_eq!(undone, 6 + 5);
+        assert_eq!(undone, 6 + 3);
         s.redo();
         s.redo();
         assert_eq!(s.timeline(), &before[..2]);
         // A new edit drops what could be redone.
-        s.push(all[1]);
+        s.push(&[all[1]]);
         assert!(!s.can_redo());
         // Moving the caret is not an edit.
         let edits = s.edits.before.len();
@@ -452,7 +463,7 @@ mod tests {
         s.jump(5);
         assert_eq!((s.cursor(), s.timeline().len()), (5, 12));
         let mut five = Session::default();
-        five.push_all(s.timeline()[..5].to_vec());
+        five.push(&s.timeline()[..5]);
         assert_eq!(s.puzzle(), five.puzzle());
         s.jump(0);
         assert_eq!(*s.puzzle(), Puzzle::SOLVED);
@@ -467,8 +478,43 @@ mod tests {
         s.jump(3);
         assert!(s.take_animation().is_empty());
         let mut three = Session::default();
-        three.push_all(s.timeline()[..3].to_vec());
+        three.push(&s.timeline()[..3]);
         assert_eq!(s.puzzle(), three.puzzle());
+    }
+
+    #[test]
+    fn small_edits_animate_when_undone() {
+        let all = all_twists();
+        let (turn, twist) = (all[1], all[2]);
+        assert!(turn.is_rotation() && !twist.is_rotation());
+        let mut s = scrambled(12);
+        s.jump(5);
+        s.take_turned();
+        s.push(&[turn, twist]);
+        s.take_animation();
+        assert!(!s.take_turned());
+        s.undo();
+        assert_eq!(s.take_animation(), [twist.inverse(), turn.inverse()]);
+        assert!(s.take_turned());
+        assert_eq!((*s.puzzle(), s.timeline().len()), (expected(&s), 12));
+        s.redo();
+        assert_eq!(s.take_animation(), [turn, twist]);
+        // The caret first goes to where the edit was made, and a long way at once.
+        s.undo();
+        s.jump(6);
+        s.delete_after();
+        s.jump(8);
+        s.take_animation();
+        s.undo();
+        assert_eq!((s.cursor(), s.take_animation().len()), (6, 2));
+        let mut s = scrambled(12);
+        let every = s.timeline().to_vec();
+        s.edit_to(&[]);
+        s.take_animation();
+        s.undo();
+        assert!(s.take_animation().is_empty());
+        assert_eq!(s.timeline(), every);
+        assert_eq!(*s.puzzle(), expected(&s));
     }
 
     #[test]

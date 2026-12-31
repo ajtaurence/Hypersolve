@@ -68,7 +68,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "Recorded rotations",
-                "Turning the camera, by dragging or Ctrl-click, records the nearest whole-puzzle rotation. Until your next twist it keeps updating, and turning back removes it. Double-click resets the view without recording.",
+                "Turning the camera, by dragging or Ctrl-click, records the nearest whole-puzzle rotation. Until your next twist it keeps updating, and turning back removes it. With twists after the caret nothing is recorded, so you can look around in the middle of a sequence. Going past a rotation in the timeline straightens the view. Double-click resets the view without recording.",
             ),
         ],
     ),
@@ -113,7 +113,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Play", "Space."),
             (
                 "Edit",
-                "In From and To, twists go in at the caret. Backspace and Delete remove twists, or the selection.",
+                "In From and To, twisting the puzzle goes on from the caret and drops the twists after it. Undo brings them back. Backspace and Delete remove twists, or the selection, and keep the rest. To put twists in the middle, type them in the box.",
             ),
             ("Undo", "Ctrl+Z, and Ctrl+Shift+Z to redo."),
             ("Select and copy", "Shift-click or Shift-drag, then Ctrl+C."),

@@ -6,14 +6,15 @@
 //! the middle, as in the twisting view. That only changes what is drawn where, not
 //! the painting.
 
-use eframe::egui::{self, Color32, CursorIcon, PointerButton, Sense, Stroke};
-use hypersolve_core::Face;
-use hypersolve_core::Puzzle;
-use hypersolve_core::stickers::{N_STICKERS, Painting, sticker_side};
+use std::collections::VecDeque;
 
-use super::geometry::{Camera, Look, Projector, Quad, pick, project, sticker_cell};
+use eframe::egui::{self, Color32, CursorIcon, PointerButton, Sense, Stroke};
+use hypersolve_core::stickers::{N_STICKERS, Painting, sticker_side};
+use hypersolve_core::{Face, Puzzle, Twist};
+
+use super::geometry::{Camera, Look, Motion, Projector, Quad, pick, project, sticker_cell};
 use super::gizmo;
-use super::widget::{View, outline, shapes, steer};
+use super::widget::{View, ease, outline, shapes, steer};
 
 /// What a click on the paint view does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +58,9 @@ impl Area {
 pub struct PaintView {
     /// The painted puzzle, turned as a whole.
     held: Puzzle,
+    /// The last turns of it, which are still to be animated, and how far through the first.
+    turns: VecDeque<Twist>,
+    progress: f32,
     quads: Vec<Quad>,
 }
 
@@ -64,6 +68,8 @@ impl Default for PaintView {
     fn default() -> Self {
         PaintView {
             held: Puzzle::SOLVED,
+            turns: VecDeque::new(),
+            progress: 0.0,
             quads: Vec::new(),
         }
     }
@@ -96,6 +102,7 @@ impl PaintView {
     fn bring_to_middle(&mut self, cell: Face) {
         if let Some(t) = gizmo::recenter(cell) {
             self.held.twist(t);
+            self.turns.push_back(t);
         }
     }
 
@@ -142,6 +149,7 @@ impl PaintView {
         if response.double_clicked() && hovered.is_none() {
             *camera = Camera::default();
             self.held = Puzzle::SOLVED;
+            self.turns.clear();
         }
 
         let look = Look {
@@ -149,7 +157,22 @@ impl PaintView {
             pale: painting.map(|c| c.is_none()),
         };
         let projector = Projector::new(camera, projection, rect);
-        self.quads = project(&self.held, None, &projector, style, Some(&look));
+        if !self.turns.is_empty() {
+            let dt = ui.input(|i| i.stable_dt).min(0.1);
+            self.progress += dt / controls.twist_seconds.max(0.01);
+            if self.progress >= 1.0 {
+                self.turns.pop_front();
+                self.progress = 0.0;
+            }
+            ui.ctx().request_repaint();
+        }
+        let mut from = self.held;
+        for t in self.turns.iter().rev() {
+            from.twist(t.inverse());
+        }
+        let motion = self.turns.front();
+        let motion = motion.map(|&t| Motion::of_twist(t, ease(self.progress)));
+        self.quads = project(&from, motion, &projector, style, Some(&look));
 
         let painter = ui.painter_at(rect);
         painter.extend(shapes(&self.quads, style));
@@ -323,6 +346,9 @@ mod tests {
             &mut painting,
             &mut view,
         );
+        assert_eq!(view.turns.len(), 1);
+        view.turns.clear();
+        frame(Vec::new(), none, &mut painting, &mut view);
         let now = view
             .quads
             .iter()
@@ -342,6 +368,7 @@ mod tests {
         };
         assert_eq!(drawn(&view, hidden), None);
         view.show_hidden();
+        view.turns.clear();
         frame(Vec::new(), none, &mut painting, &mut view);
         assert_eq!(drawn(&view, hidden), Some(Face::I));
     }
