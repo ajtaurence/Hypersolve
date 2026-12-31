@@ -123,6 +123,17 @@ impl SequenceFilter {
         self.masks[prev * (self.n + 1) + last]
     }
 
+    /// The moves allowed after `path`, for the filter over all moves.
+    #[inline(always)]
+    pub fn after_path(&self, path: &[Move]) -> u128 {
+        let at = |back: usize| {
+            path.len()
+                .checked_sub(back)
+                .map_or(self.n, |i| path[i].index())
+        };
+        self.after(at(2), at(1))
+    }
+
     /// The filter's state at the start of a sequence. States stand for the last two
     /// moves; carrying one down a search avoids looking them up.
     #[inline(always)]

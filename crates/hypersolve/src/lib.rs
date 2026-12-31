@@ -23,12 +23,13 @@ mod two_phase;
 
 pub use bounds::{BoundsOptions, BoundsResult, BoundsSolver, Progress};
 pub use fast::{FastOptions, FastResult, FastSolver};
+pub use goal::GoalSolver;
 pub use hypersolve_core::moves::to_moves;
 pub use hypersolve_core::notation::parse_sequence;
 pub use hypersolve_core::{self, Cube, Move, Notation, Twist};
 pub use hypersolve_tables;
 pub use hypersolve_tables::store::TableStore;
-pub use hypersolve_tables::table::BuildOptions;
+pub use hypersolve_tables::table::{BuildOptions, TableEvent, TableStage};
 pub use optimal::{
     DistanceTable, OptimalConfig, OptimalOptions, OptimalResult, OptimalSolver, OptimalTables,
 };

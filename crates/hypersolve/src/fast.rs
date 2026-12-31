@@ -26,7 +26,7 @@ use hypersolve_tables::subgroup::{
 };
 use hypersolve_tables::table::{DepthTable, Mod3View, NibbleView};
 
-use crate::stop::{Stop, StopOnPanic};
+use crate::stop::{Halt, Stop, StopOnPanic};
 use crate::tables::FastTables;
 use crate::two_phase::{PhaseOne, ROUNDS, TwoPhase};
 
@@ -36,7 +36,8 @@ pub struct FastOptions {
     /// Worker threads.
     pub threads: usize,
     /// Distinct symmetric images to search (at most 48); `None` for one per thread.
-    /// Threads beyond this partition the images' searches between them.
+    /// Threads beyond this partition the images' searches between them. (The two-phase
+    /// search has images of its own.)
     pub images: Option<usize>,
     /// Stop after this long (the best solution so far is returned).
     pub time_limit: Option<Duration>,
@@ -83,12 +84,7 @@ pub struct FastResult {
 
 pub(crate) struct Shared<'a> {
     best: AtomicU8,
-    stop: AtomicBool,
-    deadline: Option<Instant>,
-    /// Set by another solver to stop this one.
-    external_stop: Option<&'a AtomicBool>,
-    /// Set by the caller ([`FastOptions::stop`]).
-    user_stop: Option<&'a AtomicBool>,
+    halt: Halt<'a>,
     target: u8,
     found: Mutex<Option<Vec<Move>>>,
     #[allow(clippy::type_complexity)]
@@ -103,12 +99,7 @@ impl Shared<'_> {
     }
 
     pub(crate) fn should_stop(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-            || self.deadline.is_some_and(|d| Instant::now() >= d)
-            || self
-                .external_stop
-                .is_some_and(|x| x.load(Ordering::Relaxed))
-            || self.user_stop.is_some_and(|x| x.load(Ordering::Relaxed))
+        self.halt.check()
     }
 
     /// Records a solution of an image of `original`, if it is the shortest yet.
@@ -125,7 +116,7 @@ impl Shared<'_> {
             (self.on_solution.lock().unwrap())(&solution);
             *found = Some(solution);
             if len <= usize::from(self.target) {
-                self.stop.store(true, Ordering::Relaxed);
+                self.halt.stop();
             }
         }
     }
@@ -194,11 +185,14 @@ pub struct Task {
     pub parts: u32,
 }
 
+/// More threads than this are of no use.
+const MOST_THREADS: usize = 1024;
+
 /// Spreads `threads` workers over the first `images` distinct images, partitioning an
 /// image's search when it has several workers.
 pub fn plan(threads: usize, images: usize) -> Vec<Task> {
     let all = distinct_images();
-    let threads = threads.max(1);
+    let threads = threads.clamp(1, MOST_THREADS);
     let images = images.clamp(1, all.len()).min(threads);
     (0..threads)
         .map(|t| {
@@ -249,14 +243,14 @@ impl<'a> Views<'a> {
 }
 
 #[derive(Debug)]
-/// Phase-2 moves allowed after a move on each cell (index 0..3 = I, R, U, F; 4 = none),
+/// Phase-2 moves allowed after a move on each axis (4 = none),
 /// with their state permutations contiguous for batched application.
 struct MoveLists {
     h1: [Box<[Move]>; 5],
     h1_cubes: [Box<[Cube]>; 5],
     /// All of `h1_moves()`, in the bit order of the descent masks.
     h1_all: Box<[Move]>,
-    /// Descent-mask bits allowed after a move on each cell.
+    /// Descent-mask bits allowed after a move on each axis.
     h1_allowed: [u64; 5],
     /// Redundant sequences (see [`SequenceFilter`]): over all moves, whose positions
     /// are the move indices, for phase 1, and over `h1_all` for phase 2.
@@ -270,14 +264,14 @@ impl MoveLists {
     fn new() -> MoveLists {
         let h1 = h1_moves();
         let after = |last: usize| -> Box<[Move]> {
-            h1.iter().copied().filter(|&m| face_of(m) != last).collect()
+            h1.iter().copied().filter(|m| m.axis() != last).collect()
         };
         let lists: [Box<[Move]>; 5] = std::array::from_fn(after);
         let cubes = std::array::from_fn(|i| lists[i].iter().map(|m| *m.cube()).collect());
         let h1_allowed = std::array::from_fn(|last| {
             h1.iter()
                 .enumerate()
-                .filter(|&(_, &m)| face_of(m) != last)
+                .filter(|(_, m)| m.axis() != last)
                 .fold(0u64, |a, (j, _)| a | 1 << j)
         });
         let mut h1_pos = [u8::MAX; N_MOVES];
@@ -319,6 +313,8 @@ struct Worker<'a, K> {
     parts: u32,
     endpoints: u32,
     nodes: u64,
+    /// Node count at which to next check the clock and whether to stop.
+    next_check: u64,
     /// Nodes per phase.
     phase_nodes: [u64; 3],
     phase3_roots: u64,
@@ -327,17 +323,13 @@ struct Worker<'a, K> {
     stopped: bool,
 }
 
-#[inline]
-fn face_of(m: Move) -> usize {
-    m.index() / 23
-}
-
 impl<K: Kernel> Worker<'_, K> {
     fn should_stop(&mut self) -> bool {
         if self.stopped {
             return true;
         }
-        if self.nodes & 0xfff == 0 {
+        if self.nodes >= self.next_check {
+            self.next_check = self.nodes + 4096;
             self.stopped =
                 self.shared.should_stop() || self.until.is_some_and(|t| Instant::now() >= t);
         }
@@ -348,17 +340,15 @@ impl<K: Kernel> Worker<'_, K> {
         self.shared.best()
     }
 
-    fn last_face(&self) -> usize {
-        self.path.last().map_or(usize::MAX, |&m| face_of(m))
+    /// The axis of the last move, or 4.
+    fn last_axis(&self) -> usize {
+        self.path.last().map_or(4, |m| m.axis())
     }
 
     /// The moves (bits by index) phase 1 may take next.
     #[inline(always)]
     fn phase1_allowed(&self) -> u128 {
-        let f = &self.lists.all_filter;
-        let p = &self.path;
-        let at = |back: usize| p.len().checked_sub(back).map_or(f.none(), |i| p[i].index());
-        f.after(at(2), at(1))
+        self.lists.all_filter.after_path(&self.path)
     }
 
     /// The phase-2 moves (bits by position in `h1_all`) allowed in filter state `f`;
@@ -487,9 +477,8 @@ impl<K: Kernel> Worker<'_, K> {
         if h > left || self.should_stop() {
             return;
         }
-        let last = self.last_face();
+        let slot = self.last_axis();
         let lists = self.lists;
-        let slot = last.min(4);
         if left == h {
             // No slack (98% of nodes): only moves that lower the exact distance
             // continue, and the descent mask lists them. About 2 of 30 survive.
@@ -696,10 +685,10 @@ impl<K: Kernel> Worker<'_, K> {
         if h > left || left == 0 || self.should_stop() {
             return false;
         }
-        let last = self.last_face();
+        let last = self.last_axis();
         for i in 0..self.ki.len() {
             let m = self.ki[i];
-            if face_of(m) == last {
+            if m.axis() == last {
                 continue;
             }
             let child = self.k.apply(c, m);
@@ -769,6 +758,7 @@ impl WithKernel for Job<'_> {
             parts: self.task.parts,
             endpoints: 0,
             nodes: 0,
+            next_check: 0,
             phase_nodes: [0; 3],
             phase3_roots: 0,
             until: self.two_phase.map(|t| t.1),
@@ -884,10 +874,10 @@ impl FastSolver {
         let shared = Shared {
             // `best` is the length to beat; u8::MAX means none yet.
             best: AtomicU8::new(options.max_length.map_or(u8::MAX, |m| m.min(253) as u8 + 1)),
-            stop: AtomicBool::new(false),
-            deadline: options.time_limit.and_then(|d| start.checked_add(d)),
-            external_stop,
-            user_stop: options.stop.as_ref().map(Stop::flag),
+            halt: Halt::new(
+                options.time_limit.and_then(|d| start.checked_add(d)),
+                [external_stop, options.stop.as_ref().map(Stop::flag)],
+            ),
             target: options.target_length.map_or(0, |t| t.min(254) as u8),
             found: Mutex::new(None),
             on_solution: Mutex::new(on_solution),
@@ -916,7 +906,7 @@ impl FastSolver {
                         task,
                         two_phase,
                     };
-                    let stop = &shared.stop;
+                    let stop = &shared.halt.stop;
                     scope.spawn(move || {
                         let _guard = StopOnPanic(stop);
                         kernels::dispatch(job)
@@ -957,10 +947,7 @@ impl FastSolver {
         let mut ignore = |_: &[Move]| {};
         let shared = Shared {
             best: AtomicU8::new(best.min(254) as u8),
-            stop: AtomicBool::new(false),
-            deadline,
-            external_stop: None,
-            user_stop: stop.map(Stop::flag),
+            halt: Halt::new(deadline, [None, stop.map(Stop::flag)]),
             target: 0,
             found: Mutex::new(None),
             on_solution: Mutex::new(&mut ignore),

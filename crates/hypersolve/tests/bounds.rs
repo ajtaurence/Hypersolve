@@ -1,4 +1,4 @@
-//! Bounds from both ends (needs about 1.3 GB of tables, built on first use into the
+//! Bounds from both ends (needs about 2.7 GB of tables, built on first use into the
 //! default table directory).
 
 use std::sync::{Mutex, OnceLock};
@@ -48,7 +48,7 @@ fn check_events(c: &Cube, events: &[Event]) {
 }
 
 #[test]
-#[ignore = "loads or builds ~1.3 GB of tables; run with --release -- --ignored"]
+#[ignore = "loads or builds ~2.7 GB of tables; run with --release -- --ignored"]
 fn bounds_meet_on_short_scrambles() {
     let r = solver().solve(&Cube::SOLVED, &BoundsOptions::default());
     assert_eq!((r.lower, r.upper()), (0, Some(0)));
@@ -71,7 +71,7 @@ fn bounds_meet_on_short_scrambles() {
 }
 
 #[test]
-#[ignore = "loads or builds ~1.3 GB of tables; run with --release -- --ignored"]
+#[ignore = "loads or builds ~2.7 GB of tables; run with --release -- --ignored"]
 fn bounds_on_a_random_state_are_sound() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(12);
     let c = Cube::random(&mut rng);
@@ -108,7 +108,7 @@ fn stopped_after_300ms<T>(search: impl FnOnce(Stop) -> T) -> T {
 }
 
 #[test]
-#[ignore = "loads or builds ~1.3 GB of tables; run with --release -- --ignored"]
+#[ignore = "loads or builds ~2.7 GB of tables; run with --release -- --ignored"]
 fn stop_ends_every_search_with_sound_results() {
     let solver = solver();
     let c = Cube::random(&mut rand::rngs::StdRng::seed_from_u64(5));
@@ -153,7 +153,7 @@ fn stop_ends_every_search_with_sound_results() {
 }
 
 #[test]
-#[ignore = "loads or builds ~1.3 GB of tables; run with --release -- --ignored"]
+#[ignore = "loads or builds ~2.7 GB of tables; run with --release -- --ignored"]
 fn scrambles_reach_their_seed() {
     let fast = solver().fast();
     let options = FastOptions {

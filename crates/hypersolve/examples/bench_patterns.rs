@@ -172,7 +172,10 @@ fn main() {
             );
         }
         // Of those found.
-        let mean = sums.map(|(sum, n)| format!("{:.1} ({n} found)", sum as f64 / n as f64));
+        let mean = sums.map(|(sum, n)| match n {
+            0 => "none found".to_owned(),
+            _ => format!("{:.1} ({n} found)", sum as f64 / n as f64),
+        });
         println!("{name:12} | mean {}, one case {}", mean[0], mean[1]);
     }
 }

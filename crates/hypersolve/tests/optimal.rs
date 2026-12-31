@@ -1,4 +1,4 @@
-//! Optimal solver against brute force. Most need about 1.3 GB of tables, built on first use
+//! Optimal solver against brute force. Most need about 1.1 GB of tables, built on first use
 //! into the default table directory; the others build small ones of their own.
 
 use std::collections::HashSet;
@@ -217,11 +217,11 @@ fn list(
 }
 
 #[test]
-#[ignore = "loads or builds ~1.3 GB of tables; run with --release -- --ignored"]
+#[ignore = "loads or builds ~1.1 GB of tables; run with --release -- --ignored"]
 fn optimal_lengths_match_brute_force() {
     let s = solver();
     let all: Vec<Move> = Move::all().collect();
-    let exact = TableStore::default().exact_ball("stm", &all, 4, BuildOptions::default());
+    let exact = ExactBall::build(&all, 4);
     let options = OptimalOptions::default();
     let r = s.solve(&Cube::SOLVED, &options);
     assert_eq!(r.solutions, vec![Vec::<Move>::new()]);
@@ -245,7 +245,7 @@ fn optimal_lengths_match_brute_force() {
 }
 
 #[test]
-#[ignore = "loads or builds ~1.3 GB of tables; run with --release -- --ignored"]
+#[ignore = "loads or builds ~1.1 GB of tables; run with --release -- --ignored"]
 fn n_shortest_lists_every_allowed_sequence() {
     let s = solver();
     let mut rng = rand::rngs::StdRng::seed_from_u64(7);
@@ -303,7 +303,7 @@ fn n_shortest_lists_every_allowed_sequence() {
 }
 
 #[test]
-#[ignore = "loads or builds ~1.3 GB of tables; run with --release -- --ignored"]
+#[ignore = "loads or builds ~1.1 GB of tables; run with --release -- --ignored"]
 fn timed_out_search_gives_a_sound_lower_bound() {
     let s = solver();
     let mut rng = rand::rngs::StdRng::seed_from_u64(8);
@@ -335,7 +335,7 @@ fn timed_out_search_gives_a_sound_lower_bound() {
 
 /// Listing thousands of solutions close to solved stops on time too.
 #[test]
-#[ignore = "loads 0.8 GB of solver tables"]
+#[ignore = "loads 1.1 GB of solver tables"]
 fn time_limit_holds_near_solved() {
     let tables = OptimalTables::load(&TableStore::default(), BuildOptions::default());
     let options = OptimalOptions {
@@ -351,7 +351,7 @@ fn time_limit_holds_near_solved() {
 
 /// Smaller balls, and tables mapped from disk, change the speed but not the answers.
 #[test]
-#[ignore = "loads 0.8 GB of solver tables"]
+#[ignore = "loads 1.1 GB of solver tables"]
 fn table_choices_agree() {
     use hypersolve::{DistanceTable, OptimalConfig};
     let store = TableStore::default();

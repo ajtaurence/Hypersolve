@@ -38,7 +38,7 @@ use rand::rngs::ThreadRng;
 
 use crate::fast::{FastOptions, FastSolver};
 use crate::optimal::{DistanceTable, OptimalOptions, OptimalResult, OptimalSolver};
-use crate::stop::{Stop, StopOnPanic};
+use crate::stop::{Halt, Stop, StopOnPanic};
 use crate::two_phase::ROUNDS;
 
 /// Tables over three positions. More cut fewer nodes than they cost.
@@ -371,10 +371,7 @@ impl std::fmt::Debug for GoalSolver {
 
 /// What the threads of a search share.
 struct Shared<'a> {
-    stop: AtomicBool,
-    timed_out: AtomicBool,
-    deadline: Option<Instant>,
-    user_stop: Option<&'a AtomicBool>,
+    halt: Halt<'a>,
     wanted: usize,
     found: Mutex<Vec<Vec<Move>>>,
     #[allow(clippy::type_complexity)]
@@ -382,31 +379,20 @@ struct Shared<'a> {
 }
 
 impl Shared<'_> {
-    fn check(&self) -> bool {
-        if self.deadline.is_some_and(|d| Instant::now() >= d)
-            || self.user_stop.is_some_and(|s| s.load(Ordering::Relaxed))
-        {
-            self.timed_out.store(true, Ordering::Relaxed);
-            self.stop.store(true, Ordering::Relaxed);
-        }
-        self.stop.load(Ordering::Relaxed)
-    }
-
     /// Records sequences to the goal, of the length being searched.
     fn add(&self, paths: Vec<Vec<Move>>) {
         let mut all = self.found.lock().unwrap();
         for path in paths {
-            if all.len() < self.wanted && !all.contains(&path) {
+            if self.halt.check() {
+                return;
+            }
+            if !all.contains(&path) {
                 (self.on_solution.lock().unwrap())(&path);
                 all.push(path);
-                if self.user_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                    self.check();
-                    return;
+                if all.len() == self.wanted {
+                    self.halt.stop();
                 }
             }
-        }
-        if all.len() >= self.wanted {
-            self.stop.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -435,7 +421,7 @@ impl Worker<'_, '_> {
     fn should_stop(&mut self) -> bool {
         if !self.stopped && self.nodes >= self.next_check {
             self.next_check = self.nodes + 4096;
-            self.stopped = self.shared.check();
+            self.stopped = self.shared.halt.check();
         }
         self.stopped
     }
@@ -498,13 +484,9 @@ impl Worker<'_, '_> {
             return;
         }
         self.shared.add(found);
-        self.stopped = self.shared.stop.load(Ordering::Relaxed);
+        self.stopped = self.shared.halt.stop.load(Ordering::Relaxed);
     }
 }
-
-/// A node of [`GoalSolver::improve`]: what its sequence does to the solved puzzle, which one
-/// of the length before it comes from, and the index of the move put before that.
-type Kept = (Cube, u32, u8);
 
 /// Scores this and above are for nodes that can't help.
 const HOPELESS: u16 = 1023;
@@ -667,10 +649,10 @@ impl GoalSolver {
     ) -> OptimalResult {
         let start = Instant::now();
         let shared = Shared {
-            stop: AtomicBool::new(false),
-            timed_out: AtomicBool::new(false),
-            deadline: options.time_limit.and_then(|d| start.checked_add(d)),
-            user_stop: options.stop.as_ref().map(Stop::flag),
+            halt: Halt::new(
+                options.time_limit.and_then(|d| start.checked_add(d)),
+                [options.stop.as_ref().map(Stop::flag), None],
+            ),
             wanted: options.max_solutions.max(1),
             found: Mutex::new(Vec::new()),
             on_solution: Mutex::new(on_solution),
@@ -687,7 +669,7 @@ impl GoalSolver {
             nodes: 0.0,
         };
         for d in first..=max_length {
-            if shared.check() {
+            if shared.halt.check() {
                 break;
             }
             let none = shared.found.lock().unwrap().is_empty();
@@ -708,7 +690,7 @@ impl GoalSolver {
                     nodes
                 }
             };
-            if shared.stop.load(Ordering::Relaxed) {
+            if shared.halt.stop.load(Ordering::Relaxed) {
                 break;
             }
             // If any one move does it, every longer sequence was there on the way.
@@ -723,8 +705,8 @@ impl GoalSolver {
         let solutions = shared.found.into_inner().unwrap();
         OptimalResult {
             lower_bound: solutions.first().map_or(lower, Vec::len),
+            finished: solutions.len() >= shared.wanted || !shared.halt.was_cut_short(),
             solutions,
-            finished: !shared.timed_out.load(Ordering::Relaxed),
             nodes,
             elapsed: start.elapsed(),
         }
@@ -764,7 +746,7 @@ impl GoalSolver {
         std::thread::scope(|s| {
             for _ in 0..threads.min(roots.len()) {
                 s.spawn(|| {
-                    let _guard = StopOnPanic(&shared.stop);
+                    let _guard = StopOnPanic(&shared.halt.stop);
                     let mut w = Worker {
                         solver: self,
                         shared,
@@ -821,11 +803,10 @@ impl GoalSolver {
     ) -> u64 {
         let mut nodes = 0;
         for (rest, held) in ways {
-            if shared.check() {
+            if shared.halt.check() {
                 break;
             }
-            let stops = [Some(&shared.stop), shared.user_stop];
-            nodes += solver.of_length(rest, d, threads, shared.deadline, stops, &mut |path| {
+            nodes += solver.of_length(rest, d, threads, &shared.halt, &mut |path| {
                 let (path, _) = to_moves(path.iter().map(|m| m.twist().conjugated(*held)));
                 if !(1..path.len()).any(|n| self.is_met_after(&path[..n])) {
                     assert!(
@@ -836,8 +817,6 @@ impl GoalSolver {
                 }
             });
         }
-        // The last one may have been cut short.
-        shared.check();
         nodes
     }
 
@@ -876,6 +855,7 @@ impl GoalSolver {
             deadline,
             stop,
             best: AtomicUsize::new(best),
+            few: Mutex::new(fast.and_then(|_| self.ways(FEW))),
             tried: Mutex::default(),
             on_solution: Mutex::new(on_solution),
         };
@@ -911,12 +891,14 @@ impl GoalSolver {
         best: usize,
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> Option<Vec<Move>> {
-        let mut levels: Vec<Vec<Kept>> = vec![vec![(Cube::SOLVED, 0, 0)]];
+        let mut level = vec![Cube::SOLVED];
+        // For each length, which node of the one before each comes from, and the index of the
+        // move put before that.
+        let mut levels: Vec<Vec<(u32, u8)>> = Vec::new();
         for g in 1..best {
             if stopped() {
                 return None;
             }
-            let level = &levels[g - 1];
             let part = level.len().div_ceil(threads);
             let scored: Vec<Scored> = std::thread::scope(|s| {
                 let handles: Vec<_> = level
@@ -949,9 +931,9 @@ impl GoalSolver {
                 // From the first move so far to the last one.
                 let mut path = vec![put_before(i % N_MOVES)];
                 let mut parent = i / N_MOVES;
-                let y = path[0].cube().then(&level[parent].0);
-                for level in levels[1..].iter().rev() {
-                    let (_, before, i) = level[parent];
+                let y = path[0].cube().then(&level[parent]);
+                for level in levels.iter().rev() {
+                    let (before, i) = level[parent];
                     path.push(put_before(usize::from(i)));
                     parent = before as usize;
                 }
@@ -982,14 +964,21 @@ impl GoalSolver {
                     }
                 }
             }
+            if stopped() {
+                return None;
+            }
             order.sort_unstable();
             let mut seen = HashSet::new();
-            let mut next = Vec::new();
-            for (_, i) in order {
+            let (mut next, mut from) = (Vec::new(), Vec::new());
+            for (n, (_, i)) in order.into_iter().enumerate() {
+                if n % 4096 == 4095 && stopped() {
+                    return None;
+                }
                 let (parent, i) = (i as usize / N_MOVES, i as usize % N_MOVES);
-                let y = put_before(i).cube().then(&level[parent].0);
+                let y = put_before(i).cube().then(&level[parent]);
                 if seen.insert(self.same(&y)) {
-                    next.push((y, parent as u32, i as u8));
+                    next.push(y);
+                    from.push((parent as u32, i as u8));
                     if next.len() == width {
                         break;
                     }
@@ -998,7 +987,8 @@ impl GoalSolver {
             if next.is_empty() {
                 return None;
             }
-            levels.push(next);
+            level = next;
+            levels.push(from);
         }
         None
     }
@@ -1019,7 +1009,7 @@ impl GoalSolver {
     /// goal they seem.
     fn score(
         &self,
-        nodes: &[Kept],
+        nodes: &[Cube],
         g: usize,
         best: usize,
         stopped: &(dyn Fn() -> bool + Sync),
@@ -1030,7 +1020,7 @@ impl GoalSolver {
             ends: Vec::new(),
         };
         let near = self.near_keys();
-        for (n, (y, _, _)) in nodes.iter().enumerate() {
+        for (n, y) in nodes.iter().enumerate() {
             if n % 4096 == 4095 && stopped() {
                 break;
             }
@@ -1114,7 +1104,7 @@ impl Each<'_> {
         if self.ways.is_none() {
             self.ways = goal.ways(MOST_WAYS);
         }
-        let Some(ways) = &self.ways else {
+        let Some(ways) = self.ways.as_ref().filter(|w| !w.is_empty()) else {
             self.optimal = None;
             return None;
         };
@@ -1145,6 +1135,8 @@ struct Fill<'a> {
     stop: Option<&'a Stop>,
     /// The length to beat.
     best: AtomicUsize,
+    /// The ways to fill in what is open, if there are few, without those done.
+    few: Mutex<Option<Vec<(Cube, SignedPerm)>>>,
     /// The rounds of the two-phase search done for the way between two states.
     tried: Mutex<HashMap<Cube, usize>>,
     #[allow(clippy::type_complexity)]
@@ -1162,10 +1154,9 @@ impl Fill<'_> {
         if useless() || stopped() {
             return;
         }
-        let mut rng = rand::rng();
         // Few states are worth all the time there is, and without its table, the quick search
         // finds nothing. Otherwise, only a first solution comes from here.
-        let few = self.solver.ways(FEW);
+        let mut few = self.few.lock().unwrap();
         let more = few.as_ref().map_or(Duration::ZERO, |_| FEW_TIME);
         let until = until.map(|u| u + more);
         let until = match (until, self.deadline) {
@@ -1198,7 +1189,7 @@ impl Fill<'_> {
             }
             r.exhausted
         };
-        if let Some(mut few) = few {
+        if let Some(few) = &mut *few {
             // As long for each, and if there is no end to it, twice as long every time.
             let mut time = match until {
                 Some(u) => u.saturating_duration_since(Instant::now()) / few.len().max(1) as u32,
@@ -1212,6 +1203,7 @@ impl Fill<'_> {
             }
             return;
         }
+        let mut rng = rand::rng();
         let mut first = self.best.load(Ordering::Relaxed) == MAX_LENGTH + 1;
         while (first || !fast.has_two_phase()) && !done() {
             first = false;
@@ -1614,10 +1606,7 @@ mod tests {
                 let search = |each: bool| -> HashSet<Cube> {
                     let mut ignore = |_: &[Move]| {};
                     let shared = Shared {
-                        stop: AtomicBool::new(false),
-                        timed_out: AtomicBool::new(false),
-                        deadline: None,
-                        user_stop: None,
+                        halt: Halt::new(None, [None, None]),
                         wanted: usize::MAX,
                         found: Mutex::new(Vec::new()),
                         on_solution: Mutex::new(&mut ignore),

@@ -865,23 +865,30 @@ impl<K: Kernel> Worker<'_, '_, K> {
     fn solve(&self, y: &Cube, mut budget: usize, path: &mut Vec<Move>) -> bool {
         let (ball, t) = (self.s.ball, self.s.tables);
         let key = y.class_hash();
+        let most = budget;
         while budget > 0 && ball.within(budget - 1, key) {
             budget -= 1;
         }
-        if budget == 0 {
-            return y.is_solved();
-        }
-        for (i, &m) in t.all.iter().enumerate() {
-            if t.h1 >> i & 1 == 0 {
-                continue;
-            }
-            let z = y.apply(m);
-            if ball.within(budget - 1, z.class_hash()) {
-                path.push(m);
-                if self.solve(&z, budget - 1, path) {
+        // It rarely is farther than it seems.
+        for budget in budget..=most {
+            if budget == 0 {
+                if y.is_solved() {
                     return true;
                 }
-                path.pop();
+                continue;
+            }
+            for (i, &m) in t.all.iter().enumerate() {
+                if t.h1 >> i & 1 == 0 {
+                    continue;
+                }
+                let z = y.apply(m);
+                if ball.within(budget - 1, z.class_hash()) {
+                    path.push(m);
+                    if self.solve(&z, budget - 1, path) {
+                        return true;
+                    }
+                    path.pop();
+                }
             }
         }
         false

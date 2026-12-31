@@ -28,7 +28,7 @@ use hypersolve_tables::class_ball::ClassBall;
 use hypersolve_tables::store::TableStore;
 use hypersolve_tables::table::BuildOptions;
 
-use crate::stop::{Stop, StopOnPanic};
+use crate::stop::{Halt, Stop, StopOnPanic};
 
 /// How far from solved the search looks states up, and the memory for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,7 +137,7 @@ const OTHER_AXES: [[usize; 3]; 4] = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]]
 pub struct OptimalOptions {
     pub threads: usize,
     /// Stop after this many solutions: 1 for an optimal solution, n for the n
-    /// shortest.
+    /// shortest. 0 counts as 1.
     pub max_solutions: usize,
     /// Do not search for solutions longer than this.
     pub max_length: Option<usize>,
@@ -184,7 +184,7 @@ pub struct OptimalSolver {
     filter: &'static SequenceFilter,
 }
 
-/// The moves allowed after a move on each cell (0..3 = I, R, U, F; 4 = none), with
+/// The moves allowed after a move on each axis (4 = none), with
 /// their state permutations contiguous for batched application.
 #[derive(Debug)]
 struct MoveLists {
@@ -195,7 +195,7 @@ struct MoveLists {
 impl MoveLists {
     fn new() -> MoveLists {
         let moves: [Box<[Move]>; 5] =
-            std::array::from_fn(|last| Move::all().filter(|&m| face_of(m) != last).collect());
+            std::array::from_fn(|last| Move::all().filter(|m| m.axis() != last).collect());
         let cubes = std::array::from_fn(|i| moves[i].iter().map(|m| *m.cube()).collect());
         MoveLists { moves, cubes }
     }
@@ -208,15 +208,7 @@ struct Views<'a> {
 }
 
 struct Shared<'a> {
-    stop: AtomicBool,
-    /// Stopped by the time limit or from outside: the current iteration is
-    /// incomplete.
-    timed_out: AtomicBool,
-    deadline: Option<Instant>,
-    /// Set by another solver to stop this one.
-    external_stop: Option<&'a AtomicBool>,
-    /// Set by the caller ([`OptimalOptions::stop`]).
-    user_stop: Option<&'a AtomicBool>,
+    halt: Halt<'a>,
     wanted: usize,
     found: Mutex<Vec<Vec<Move>>>,
     #[allow(clippy::type_complexity)]
@@ -228,22 +220,6 @@ struct Shared<'a> {
 struct Prefix {
     state: Cube,
     path: Vec<Move>,
-}
-
-#[inline(always)]
-fn face_of(m: Move) -> usize {
-    m.index() / 23
-}
-
-/// The moves (bits by index) `filter` allows after `path`.
-#[inline(always)]
-fn allowed_after(filter: &SequenceFilter, path: &[Move]) -> u128 {
-    let at = |back: usize| {
-        path.len()
-            .checked_sub(back)
-            .map_or(filter.none(), |i| path[i].index())
-    };
-    filter.after(at(2), at(1))
 }
 
 /// The moves (bits by index) on each axis.
@@ -279,27 +255,15 @@ impl<K: Kernel> Worker<'_, '_, K> {
         }
         if self.nodes >= self.next_check {
             self.next_check = self.nodes + 4096;
-            let s = self.shared;
-            if s.deadline.is_some_and(|d| Instant::now() >= d)
-                || s.external_stop.is_some_and(|x| x.load(Ordering::Relaxed))
-                || s.user_stop.is_some_and(|x| x.load(Ordering::Relaxed))
-            {
-                s.timed_out.store(true, Ordering::Relaxed);
-                s.stop.store(true, Ordering::Relaxed);
-            }
-            self.stopped = s.stop.load(Ordering::Relaxed);
+            self.stopped = self.shared.halt.check();
         }
         self.stopped
-    }
-
-    fn last_face(&self) -> usize {
-        self.path.last().map_or(usize::MAX, |&m| face_of(m))
     }
 
     /// The moves (bits by index) the sequence filter allows next.
     #[inline(always)]
     fn allowed(&self) -> u128 {
-        allowed_after(self.filter, &self.path)
+        self.filter.after_path(&self.path)
     }
 
     fn search(&mut self, c: &Cube, left: u8) {
@@ -335,7 +299,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
         // All children at once.
         let k = self.k;
         let lists = self.lists;
-        let slot = self.last_face().min(4);
+        let slot = self.path.last().map_or(4, |m| m.axis());
         let (moves, cubes) = (&lists.moves[slot], &lists.cubes[slot]);
         let mut children = [Cube::SOLVED; N_MOVES];
         k.then_batch(c, cubes, &mut children[..moves.len()]);
@@ -474,7 +438,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
             (s.on_solution.lock().unwrap())(&self.path);
         }
         if found.len() >= s.wanted {
-            s.stop.store(true, Ordering::Relaxed);
+            s.halt.stop();
             self.stopped = true;
         }
     }
@@ -604,11 +568,10 @@ impl OptimalSolver {
     ) -> OptimalResult {
         let start = Instant::now();
         let shared = Shared {
-            stop: AtomicBool::new(false),
-            timed_out: AtomicBool::new(false),
-            deadline: options.time_limit.and_then(|d| start.checked_add(d)),
-            external_stop,
-            user_stop: options.stop.as_ref().map(Stop::flag),
+            halt: Halt::new(
+                options.time_limit.and_then(|d| start.checked_add(d)),
+                [external_stop, options.stop.as_ref().map(Stop::flag)],
+            ),
             wanted: options.max_solutions.max(1),
             found: Mutex::new(Vec::new()),
             on_solution: Mutex::new(on_solution),
@@ -621,13 +584,13 @@ impl OptimalSolver {
         while d <= max_length {
             // With no solution yet, every shorter length has been ruled out.
             if shared.found.lock().unwrap().is_empty() && on_lower(usize::from(d)) {
-                shared.timed_out.store(true, Ordering::Relaxed);
+                shared.halt.cut_short();
                 break;
             }
             let before = shared.found.lock().unwrap().len();
             nodes += self.iteration(cube, d, options.threads.max(1), v, &shared);
             let found = shared.found.lock().unwrap().len();
-            if shared.timed_out.load(Ordering::Relaxed) || found >= shared.wanted {
+            if shared.halt.was_cut_short() || found >= shared.wanted {
                 break;
             }
             if found == before && found == 0 {
@@ -636,7 +599,7 @@ impl OptimalSolver {
             d += 1;
         }
         let solutions = shared.found.into_inner().unwrap();
-        let finished = !shared.timed_out.load(Ordering::Relaxed);
+        let finished = solutions.len() >= shared.wanted || !shared.halt.was_cut_short();
         OptimalResult {
             lower_bound: solutions.first().map_or(usize::from(lower), Vec::len),
             solutions,
@@ -656,31 +619,30 @@ impl OptimalSolver {
     }
 
     /// Calls `on_solution` with every solution of exactly `d` moves, whether or not there are
-    /// shorter ones, until one of `stops` is set or the `deadline` passes. Returns the number
-    /// of nodes.
+    /// shorter ones, until `halt` says to stop. Returns the number of nodes.
     pub(crate) fn of_length(
         &self,
         cube: &Cube,
         d: usize,
         threads: usize,
-        deadline: Option<Instant>,
-        stops: [Option<&AtomicBool>; 2],
+        halt: &Halt<'_>,
         on_solution: &mut (dyn FnMut(&[Move]) + Send),
     ) -> u64 {
         if self.lower_bound(cube) > d {
             return 0;
         }
         let shared = Shared {
-            stop: AtomicBool::new(false),
-            timed_out: AtomicBool::new(false),
-            deadline,
-            external_stop: stops[0],
-            user_stop: stops[1],
+            halt: Halt::new(halt.deadline, [Some(&halt.stop), halt.others[0]]),
             wanted: usize::MAX,
             found: Mutex::new(Vec::new()),
             on_solution: Mutex::new(on_solution),
         };
-        self.iteration(cube, d as u8, threads, self.views(), &shared)
+        let nodes = self.iteration(cube, d as u8, threads, self.views(), &shared);
+        if shared.halt.was_cut_short() {
+            // For the same reason, which the caller's may not have noticed yet.
+            halt.check();
+        }
+        nodes
     }
 
     /// One IDA* iteration: every solution of exactly `d` moves, split over threads by
@@ -703,7 +665,7 @@ impl OptimalSolver {
         for _ in 0..depth {
             let mut next = Vec::new();
             for p in &prefixes {
-                let allowed = allowed_after(self.filter, &p.path);
+                let allowed = self.filter.after_path(&p.path);
                 for &m in &self.all {
                     if allowed >> m.index() & 1 == 0 {
                         continue;
@@ -733,7 +695,7 @@ impl OptimalSolver {
                         left: d - depth,
                     };
                     scope.spawn(move || {
-                        let _guard = StopOnPanic(&shared.stop);
+                        let _guard = StopOnPanic(&shared.halt.stop);
                         kernels::dispatch(job)
                     })
                 })
