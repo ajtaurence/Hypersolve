@@ -118,7 +118,7 @@ impl CellFilter {
             share_evenly(layer.len(), threads, |chunks| {
                 let mut queue = Vec::with_capacity(128);
                 for i in chunks.flatten() {
-                    let c = Cube::from_bytes(layer[i].to_le_bytes()).expect("a state");
+                    let c = layer[i];
                     filling.queue(&c, None, &mut queue);
                     if last {
                         // Every child, even if its class was seen: telling that by a

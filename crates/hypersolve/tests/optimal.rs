@@ -181,13 +181,9 @@ fn small_tables_find_every_allowed_sequence() {
     }
 }
 
-/// Whether a sequence passes the filter, move by move.
+/// Whether a sequence passes the filter over all moves.
 fn allowed(filter: &SequenceFilter, path: &[Move]) -> bool {
-    let at = |i: Option<usize>| i.map_or(filter.none(), |i| path[i].index());
-    (0..path.len()).all(|i| {
-        let after = filter.after(at(i.checked_sub(2)), at(i.checked_sub(1)));
-        after >> path[i].index() & 1 == 1
-    })
+    filter.allows(&path.iter().map(|m| m.index()).collect::<Vec<_>>())
 }
 
 /// Every sequence of `n` moves that solves `c` and passes the filter, going through all of
@@ -261,8 +257,7 @@ fn n_shortest_lists_every_allowed_sequence() {
             sequences(&c, len, &mut Vec::new(), &mut |p, x| {
                 if x.is_solved() {
                     all_solutions += 1;
-                    let ix: Vec<usize> = p.iter().map(|m| m.index()).collect();
-                    if filter.allows(&ix) {
+                    if allowed(&filter, p) {
                         expected.insert(p.to_vec());
                     }
                 }

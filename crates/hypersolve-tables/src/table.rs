@@ -44,7 +44,10 @@ impl Encoding {
 
     /// Entries per 64-bit word.
     pub const fn per_word(self) -> u64 {
-        64 / self.bits() as u64
+        match self {
+            Encoding::Mod3 => 32,
+            Encoding::Nibble => 16,
+        }
     }
 
     /// The stored value meaning "not reached".
@@ -555,8 +558,10 @@ struct Cells<'a> {
 impl Cells<'_> {
     #[inline]
     fn locate(&self, i: u64) -> (usize, u32) {
+        // In shifts, since a division by what is only known at run time is slow.
         let per = self.encoding.per_word();
-        ((i / per) as usize, (i % per) as u32 * self.encoding.bits())
+        let (word, at) = (i >> per.trailing_zeros(), i & (per - 1));
+        (word as usize, at as u32 * self.encoding.bits())
     }
 
     #[inline]
@@ -694,6 +699,7 @@ fn push_layer<C: Coordinate, K: Kernel>(
         let mut collecting = true;
         let mut children = [Cube::SOLVED; N_MOVES];
         let mut expand = |x: u64| {
+            let before = found.len();
             k.expand(&coord.unrank(x), &mut children);
             for (child, _) in children.iter().zip(allowed).filter(|(_, a)| **a) {
                 let y = coord.rank(child);
@@ -701,11 +707,12 @@ fn push_layer<C: Coordinate, K: Kernel>(
                     count += 1;
                     if collecting {
                         found.push(y);
-                        if collected.fetch_add(1, Ordering::Relaxed) >= FRONTIER_LIST_CAP {
-                            collecting = false;
-                        }
                     }
                 }
+            }
+            if found.len() > before {
+                let all = collected.fetch_add(found.len() - before, Ordering::Relaxed);
+                collecting = all <= FRONTIER_LIST_CAP;
             }
         };
         for r in chunks {

@@ -15,7 +15,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use hypersolve_core::kernels::{self, Kernel};
-use hypersolve_core::sequence::SequenceFilter;
+use hypersolve_core::sequence::{Recent, SequenceFilter};
 use hypersolve_core::{Cube, Move, N_MOVES, SignedPerm};
 use hypersolve_tables::coord::{Coordinate, K4Orientation};
 use hypersolve_tables::h1_ball::{H1Ball, RADIUS};
@@ -180,9 +180,9 @@ impl PhaseOne {
         });
         let mut tails = Vec::new();
         for a in 0..N_MOVES {
-            let after_a = filter.next(filter.start(), a);
+            let after_a = filter.start().then(a);
             for b in bits(filter.mask(after_a)) {
-                for c in bits(filter.mask(filter.next(after_a, b)) & !h1) {
+                for c in bits(filter.mask(after_a.then(b)) & !h1) {
                     let state = all[a].cube().apply(all[b]).apply(all[c]);
                     let from = rank(&state.inverse());
                     let axis = all[c].axis();
@@ -278,9 +278,9 @@ impl PhaseOne {
 
     /// Whether the sequence filter lets a tail follow a path that ends in state `f`.
     #[inline(always)]
-    fn allows(&self, f: usize, tail: u32) -> bool {
+    fn allows(&self, f: Recent, tail: u32) -> bool {
         let [a, b, _] = self.tails[tail as usize].0.map(usize::from);
-        self.filter.mask(f) >> a & 1 == 1 && self.filter.mask(self.filter.next(f, a)) >> b & 1 == 1
+        self.filter.mask(f) >> a & 1 == 1 && self.filter.mask(f.then(a)) >> b & 1 == 1
     }
 
     /// The coordinates after every move.
@@ -447,7 +447,7 @@ struct Base {
     state: Cube,
     /// Phase 1's moves to it, and the sequence filter's state after them.
     path: [u8; 16],
-    f: usize,
+    f: Recent,
 }
 
 struct Worker<'a, 's, K> {
@@ -569,13 +569,13 @@ impl<K: Kernel> Worker<'_, '_, K> {
         }
         self.path.clear();
         self.path.push(m as u8);
-        let f = t.filter.next(t.filter.start(), m);
+        let f = t.filter.start().then(m);
         self.search(&state, rank as u32, distance, f, self.a - 1);
     }
 
     /// Goes on from a state `distance` from H1 (only right if `left` is over 5) to paths
     /// that reach it in `left` moves.
-    fn search(&mut self, x: &Cube, rank: u32, distance: u8, f: usize, left: usize) {
+    fn search(&mut self, x: &Cube, rank: u32, distance: u8, f: Recent, left: usize) {
         let k = self.k;
         k.enter(
             #[inline(always)]
@@ -584,7 +584,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
     }
 
     #[inline(always)]
-    fn search_body(&mut self, x: &Cube, rank: u32, distance: u8, f: usize, left: usize) {
+    fn search_body(&mut self, x: &Cube, rank: u32, distance: u8, f: Recent, left: usize) {
         self.nodes += 1;
         if left == TAIL {
             self.tails(x, rank, f);
@@ -638,9 +638,9 @@ impl<K: Kernel> Worker<'_, '_, K> {
     }
 
     #[inline(always)]
-    fn descend(&mut self, y: &Cube, i: usize, rank: u32, distance: u8, f: usize, left: usize) {
+    fn descend(&mut self, y: &Cube, i: usize, rank: u32, distance: u8, f: Recent, left: usize) {
         self.path.push(i as u8);
-        let f = self.s.tables.filter.next(f, i);
+        let f = f.then(i);
         self.search(y, rank, distance, f, left - 1);
         self.path.pop();
     }
@@ -661,7 +661,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
 
     /// Queues probes for the paths that go on from `x` with three listed moves.
     #[inline(always)]
-    fn tails(&mut self, x: &Cube, rank: u32, f: usize) {
+    fn tails(&mut self, x: &Cube, rank: u32, f: Recent) {
         let t = self.s.tables;
         let Some(range) = t.tail_index.get(rank) else {
             return;
@@ -687,7 +687,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
             for tail in (g.from..g.to).filter(|&tail| t.allows(f, tail)) {
                 let (moves, state) = &t.tails[tail as usize];
                 let y = self.k.then(x, state);
-                let f = t.filter.next(usize::from(moves[1]), usize::from(moves[2]));
+                let f = moves.iter().fold(f, |f, &m| f.then(m.into()));
                 self.extend(&y, f, base, tail, [NO_MOVE; MAX_EXTRA], 0);
             }
         }
@@ -701,7 +701,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
     fn extend(
         &mut self,
         y: &Cube,
-        f: usize,
+        f: Recent,
         base: u32,
         tail: u32,
         extra: [u8; MAX_EXTRA],
@@ -727,7 +727,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
             let z = self.k.then(y, &Move::cubes()[i]);
             let mut extra = extra;
             extra[n] = i as u8;
-            self.extend(&z, t.filter.next(f, i), base, tail, extra, n + 1);
+            self.extend(&z, f.then(i), base, tail, extra, n + 1);
         }
     }
 
@@ -805,10 +805,10 @@ impl<K: Kernel> Worker<'_, '_, K> {
             }
             let (moves, state) = &t.tails[p.what as usize];
             let mut y = self.k.then(&b.state, state);
-            let mut f = t.filter.next(usize::from(moves[1]), usize::from(moves[2]));
+            let mut f = moves.iter().fold(b.f, |f, &m| f.then(m.into()));
             for &i in &p.extra[..self.plus - 1] {
                 y = self.k.then(&y, &Move::cubes()[usize::from(i)]);
-                f = t.filter.next(f, usize::from(i));
+                f = f.then(usize::from(i));
             }
             let mut last = t.filter.mask(f) & t.h1 & t.axes[usize::from(p.axis)];
             while last != 0 {

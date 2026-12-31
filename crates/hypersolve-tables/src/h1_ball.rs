@@ -371,7 +371,7 @@ mod tests {
                     }
                 };
                 c = c.apply(moves[m]);
-                f = filter.next(f, m);
+                f = f.then(m);
             }
             (c.class_hash(), c)
         };

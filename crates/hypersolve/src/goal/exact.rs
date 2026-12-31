@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use hypersolve_core::moves::to_moves;
+use hypersolve_core::sequence::Recent;
 use hypersolve_core::{Cube, Move, SignedPerm};
 use hypersolve_tables::parallel::share;
 
@@ -30,7 +31,7 @@ struct Node {
     /// What it does to the solved puzzle.
     y: Cube,
     /// Of the sequence filter.
-    state: usize,
+    state: Recent,
     /// Its moves, last first.
     path: Vec<Move>,
 }
@@ -54,7 +55,7 @@ impl Worker<'_, '_> {
     }
 
     /// Every sequence of `left` more moves.
-    fn search(&mut self, y: &Cube, left: u8, state: usize) {
+    fn search(&mut self, y: &Cube, left: u8, state: Recent) {
         self.nodes += 1;
         if self.should_stop() {
             return;
@@ -92,7 +93,7 @@ impl Worker<'_, '_> {
         for i in bits(mask) {
             let m = put_before(i);
             self.path.push(m);
-            self.search(&m.cube().then(y), left - 1, solver.filter.next(state, i));
+            self.search(&m.cube().then(y), left - 1, state.then(i));
             self.path.pop();
             if self.stopped {
                 return;
@@ -194,7 +195,7 @@ impl GoalSolver {
                         path.push(m);
                         next.push(Node {
                             y,
-                            state: self.filter.next(n.state, i),
+                            state: n.state.then(i),
                             path,
                         });
                     }

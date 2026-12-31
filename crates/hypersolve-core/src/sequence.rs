@@ -32,6 +32,19 @@ pub struct SequenceFilter {
     masks: Box<[u128]>,
 }
 
+/// The last two moves of a sequence, by position in the list: all that a [`SequenceFilter`]
+/// goes by. Carrying it down a search avoids looking them up.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Recent(usize);
+
+impl Recent {
+    /// After one more move, by its position.
+    #[inline(always)]
+    pub fn then(self, m: usize) -> Recent {
+        Recent((self.0 & 0xff) << 8 | m)
+    }
+}
+
 /// The length of the windows checked.
 const WINDOW: usize = 3;
 
@@ -84,59 +97,34 @@ impl SequenceFilter {
         self.n == 0
     }
 
-    /// The position meaning "no move", for [`SequenceFilter::after`].
-    pub fn none(&self) -> usize {
-        self.n
+    /// The start of a sequence.
+    #[inline(always)]
+    pub fn start(&self) -> Recent {
+        Recent(self.n << 8 | self.n)
     }
 
-    /// The moves allowed after `prev` then `last` (positions, or
-    /// [`SequenceFilter::none`] at the start of a sequence).
+    /// The moves allowed after `recent`.
     #[inline(always)]
-    pub fn after(&self, prev: usize, last: usize) -> u128 {
-        self.masks[prev * (self.n + 1) + last]
+    pub fn mask(&self, recent: Recent) -> u128 {
+        self.masks[(recent.0 >> 8) * (self.n + 1) + (recent.0 & 0xff)]
     }
 
     /// The moves allowed after `path`, for the filter over all moves.
     #[inline(always)]
-    pub fn after_path(&self, path: &[Move]) -> u128 {
-        let at = |back: usize| {
-            path.len()
-                .checked_sub(back)
-                .map_or(self.n, |i| path[i].index())
-        };
-        self.after(at(2), at(1))
-    }
-
-    /// The filter's state at the start of a sequence. States stand for the last two
-    /// moves; carrying one down a search avoids looking them up.
-    #[inline(always)]
-    pub fn start(&self) -> usize {
-        self.n << 8 | self.n
-    }
-
-    /// The moves allowed in `state`.
-    #[inline(always)]
-    pub fn mask(&self, state: usize) -> u128 {
-        self.after(state >> 8, state & 0xff)
-    }
-
-    /// The state after move `m` (a position) in `state`. (States pack the last two
-    /// positions in two bytes, so this needs no division.)
-    #[inline(always)]
-    pub fn next(&self, state: usize, m: usize) -> usize {
-        (state & 0xff) << 8 | m
+    pub fn after(&self, path: &[Move]) -> u128 {
+        let last = &path[path.len().saturating_sub(WINDOW - 1)..];
+        let recent = last.iter().fold(self.start(), |r, m| r.then(m.index()));
+        self.mask(recent)
     }
 
     /// Whether the whole sequence of positions is allowed.
     pub fn allows(&self, seq: &[usize]) -> bool {
-        let (mut prev, mut last) = (self.n, self.n);
-        for &m in seq {
-            if self.after(prev, last) >> m & 1 == 0 {
-                return false;
-            }
-            (prev, last) = (last, m);
-        }
-        true
+        let mut recent = self.start();
+        seq.iter().all(|&m| {
+            let allowed = self.mask(recent) >> m & 1 == 1;
+            recent = recent.then(m);
+            allowed
+        })
     }
 }
 
@@ -147,17 +135,17 @@ mod tests {
     fn allowed(f: &SequenceFilter, moves: &[Move], depth: usize) -> (usize, HashSet<Cube>) {
         let mut count = 0;
         let mut states = HashSet::new();
-        let mut stack = vec![(Cube::SOLVED, f.none(), f.none(), 0)];
-        while let Some((c, prev, last, d)) = stack.pop() {
+        let mut stack = vec![(Cube::SOLVED, f.start(), 0)];
+        while let Some((c, recent, d)) = stack.pop() {
             if d == depth {
                 count += 1;
                 states.insert(c);
                 continue;
             }
-            let mask = f.after(prev, last);
+            let mask = f.mask(recent);
             for (i, &m) in moves.iter().enumerate() {
                 if mask >> i & 1 == 1 {
-                    stack.push((c.apply(m), last, i, d + 1));
+                    stack.push((c.apply(m), recent.then(i), d + 1));
                 }
             }
         }

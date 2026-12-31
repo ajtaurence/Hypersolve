@@ -249,7 +249,7 @@ impl<K: Kernel> Worker<'_, '_, K> {
     /// The moves (bits by index) the sequence filter allows next.
     #[inline(always)]
     fn allowed(&self) -> u128 {
-        self.filter.after_path(&self.path)
+        self.filter.after(&self.path)
     }
 
     fn search(&mut self, c: &Cube, left: u8) {
@@ -582,7 +582,7 @@ impl OptimalSolver {
         for _ in 0..depth {
             let mut next = Vec::new();
             for p in &prefixes {
-                let allowed = self.filter.after_path(&p.path);
+                let allowed = self.filter.after(&p.path);
                 for &m in &self.lists.all {
                     if allowed >> m.index() & 1 == 0 {
                         continue;

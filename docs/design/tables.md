@@ -48,7 +48,7 @@ values:
   `pext`s (`fast-solver.md`).
 - Each layer is either **push** or **pull**, chosen by a cost model:
   - Push expands the frontier with atomic AND on the target words. It works from an
-    explicit list while the list is under 2^24 entries, else from a table scan.
+    explicit list while that has at most 2^24 entries, else from a table scan.
   - Pull lets each thread scan its own words for unreached entries with a neighbor
     in the current layer. It needs no atomics and no list.
   - The cost model compares `layer·m` (push) with `unreached·min(m, size/layer)`

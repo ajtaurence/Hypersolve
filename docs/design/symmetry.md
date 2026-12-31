@@ -76,8 +76,8 @@ same representative, so ball files stay valid. Tests compare it with
 | 8-move scrambles | 185 ns | 91 ns |
 | states near solved | 270–370 ns | — |
 
-Building the pair-code tables on first use takes about 20 ms (they are made
-for the two pieces alone, of how one is turned relative to the other).
+Building the pair-code tables on first use takes about 20 ms. An entry
+comes from how one piece is turned relative to the other, under the frames that fit.
 
 ## Class hash
 `Cube::class_hash` is a 64-bit invariant of the class that needs no representative. It

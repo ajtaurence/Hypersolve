@@ -86,22 +86,21 @@ pub(crate) fn neighbors(rep: &Cube, moves: &[Move], mut f: impl FnMut(Cube)) {
 }
 
 /// The representatives at each distance below `n` (at least at 0), sorted.
-pub(crate) fn exact_layers(n: usize, moves: &[Move], threads: usize) -> Vec<Vec<u128>> {
-    let mut layers: Vec<Vec<u128>> = vec![vec![Cube::SOLVED.representative().to_u128()]];
+pub(crate) fn exact_layers(n: usize, moves: &[Move], threads: usize) -> Vec<Vec<Cube>> {
+    let mut layers = vec![vec![Cube::SOLVED.representative()]];
     for d in 1..n {
         let frontier = &layers[d - 1];
         let parts = share_evenly(frontier.len(), threads, |chunks| {
             let mut out = Vec::new();
             for i in chunks.flatten() {
-                let c = Cube::from_bytes(frontier[i].to_le_bytes()).unwrap();
-                neighbors(&c, moves, |n| out.push(n.to_u128()));
+                neighbors(&frontier[i], moves, |n| out.push(n));
             }
             out
         });
-        let mut next: Vec<u128> = parts.concat();
+        let mut next = parts.concat();
         next.sort_unstable();
         next.dedup();
-        let previous: &[u128] = if d > 1 { &layers[d - 2] } else { &[] };
+        let previous = if d > 1 { &layers[d - 2][..] } else { &[] };
         next.retain(|x| previous.binary_search(x).is_err() && frontier.binary_search(x).is_err());
         layers.push(next);
     }
@@ -161,14 +160,12 @@ impl ClassBall {
             counts.push((total.load(Ordering::Relaxed) - before) as u64);
         };
         let insert = |c: &Cube, d| usize::from(insert_tagged(slots, buckets, class_key(c), d));
-        let state = |x: u128| Cube::from_bytes(x.to_le_bytes()).unwrap();
         for (d, l) in layers.iter().enumerate() {
-            layer(d as u8, l.len(), &|i| insert(&state(l[i]), d as u8));
+            layer(d as u8, l.len(), &|i| insert(&l[i], d as u8));
         }
         if let (Some(last), true) = (layers.last(), radius > 0) {
             layer(radius, last.len(), &|i| {
-                let c = state(last[i]);
-                let from = [c, c.inverse()];
+                let from = [last[i], last[i].inverse()];
                 let children = from.iter().flat_map(|c| moves.iter().map(|&m| c.apply(m)));
                 children.map(|n| insert(&n, radius)).sum()
             });

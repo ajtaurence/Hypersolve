@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use hypersolve_core::kernels::{self, Kernel, WithKernel};
 use hypersolve_core::moves::to_moves;
-use hypersolve_core::sequence::SequenceFilter;
+use hypersolve_core::sequence::{Recent, SequenceFilter};
 use hypersolve_core::symmetry::{invert_sequence, unmap_twists};
 use hypersolve_core::{Cube, Move, N_MOVES, SignedPerm, Symmetry};
 use hypersolve_tables::coord::{Coordinate, K4Orientation};
@@ -363,13 +363,13 @@ impl<K: Kernel> Worker<'_, K> {
     /// The moves (bits by index) phase 1 may take next.
     #[inline(always)]
     fn phase1_allowed(&self) -> u128 {
-        self.lists.all_filter.after_path(&self.path)
+        self.lists.all_filter.after(&self.path)
     }
 
     /// The phase-2 moves (bits by position in `h1_all`) allowed in filter state `f`;
     /// at the start of phase 2, also no move on the cell phase 1 ended on.
     #[inline(always)]
-    fn phase2_allowed(&self, f: usize, slot: usize) -> u64 {
+    fn phase2_allowed(&self, f: Recent, slot: usize) -> u64 {
         let lists = self.lists;
         let mask = lists.h1_filter.mask(f) as u64;
         if f == lists.h1_filter.start() {
@@ -470,7 +470,7 @@ impl<K: Kernel> Worker<'_, K> {
 
     /// `x` is the H1/KI coordinate of `c`, `h` its exact phase-2 distance, and `f`
     /// the phase-2 sequence filter's state.
-    fn phase2(&mut self, c: &Cube, x: u64, h: u8, left: u8, f: usize) {
+    fn phase2(&mut self, c: &Cube, x: u64, h: u8, left: u8, f: Recent) {
         let k = self.k;
         k.enter(
             #[inline(always)]
@@ -479,7 +479,7 @@ impl<K: Kernel> Worker<'_, K> {
     }
 
     #[inline(always)]
-    fn phase2_body(&mut self, c: &Cube, x: u64, h: u8, left: u8, f: usize) {
+    fn phase2_body(&mut self, c: &Cube, x: u64, h: u8, left: u8, f: Recent) {
         self.nodes += 1;
         self.phase_nodes[1] += 1;
         if h == 0 {
@@ -510,7 +510,7 @@ impl<K: Kernel> Worker<'_, K> {
                 let child = self.k.apply(c, m);
                 let y = HiKiQuotient.rank_with(self.k, &child);
                 self.path.push(m);
-                self.phase2(&child, y, h - 1, left - 1, lists.h1_filter.next(f, j));
+                self.phase2(&child, y, h - 1, left - 1, f.then(j));
                 self.path.pop();
                 if self.stopped {
                     return;
@@ -524,7 +524,7 @@ impl<K: Kernel> Worker<'_, K> {
     /// A phase-2 node one move from KI with no slack: its descending moves lead to KI
     /// states, checked here as phase-3 roots (still counted as phase-2 nodes).
     #[inline(always)]
-    fn phase2_last(&mut self, c: &Cube, x: u64, slot: usize, f: usize) {
+    fn phase2_last(&mut self, c: &Cube, x: u64, slot: usize, f: Recent) {
         let lists = self.lists;
         let mut mask = self.t.h1_ki_descent.get(x) & self.phase2_allowed(f, slot);
         while mask != 0 {
@@ -551,7 +551,7 @@ impl<K: Kernel> Worker<'_, K> {
     /// own trampoline, so that its 1 KiB of child arrays stays off the stack frames of
     /// the hot path.
     #[inline(never)]
-    fn phase2_slack(&mut self, c: &Cube, left: u8, slot: usize, f: usize) {
+    fn phase2_slack(&mut self, c: &Cube, left: u8, slot: usize, f: Recent) {
         let k = self.k;
         k.enter(
             #[inline(always)]
@@ -560,7 +560,7 @@ impl<K: Kernel> Worker<'_, K> {
     }
 
     #[inline(always)]
-    fn phase2_slack_body(&mut self, c: &Cube, left: u8, slot: usize, f: usize) {
+    fn phase2_slack_body(&mut self, c: &Cube, left: u8, slot: usize, f: Recent) {
         // Children may also keep or raise the distance: all children and their ranks
         // in two batched kernel calls (0.7 ns a child with AVX-512, against 4.7 one
         // at a time), then the table lookups.
@@ -582,13 +582,7 @@ impl<K: Kernel> Worker<'_, K> {
                 continue;
             }
             self.path.push(moves[i]);
-            self.phase2(
-                &children[i],
-                ranks[i],
-                h2,
-                left - 1,
-                lists.h1_filter.next(f, j),
-            );
+            self.phase2(&children[i], ranks[i], h2, left - 1, f.then(j));
             self.path.pop();
             if self.stopped {
                 return;
