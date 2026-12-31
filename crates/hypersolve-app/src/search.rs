@@ -248,11 +248,52 @@ impl Shared {
         f(&mut self.status());
         repaint();
     }
+
+    /// Sets the phase of a solver, unless it is stopped. (That is done with the status
+    /// locked, so nothing is running again after it.)
+    fn enter(&self, stop: &Stop, of: fn(&mut Status) -> &mut Phase, phase: Phase) {
+        self.update(|s| {
+            if !stop.is_stopped() {
+                if phase == Phase::Running {
+                    begin(s);
+                }
+                *of(s) = phase;
+            }
+        });
+    }
+}
+
+fn fast(s: &mut Status) -> &mut Phase {
+    &mut s.fast
+}
+
+fn optimal(s: &mut Status) -> &mut Phase {
+    &mut s.optimal
+}
+
+/// Runs a solver, and says so if it crashes or can't do it.
+fn run_solver(
+    shared: &Shared,
+    of: fn(&mut Status) -> &mut Phase,
+    run: impl FnOnce() -> Result<(), String>,
+) {
+    let r = catch_unwind(AssertUnwindSafe(run))
+        .unwrap_or_else(|_| Err("The solver crashed".to_owned()));
+    shared.update(|s| {
+        *of(s) = match r {
+            Ok(()) => Phase::Done,
+            Err(why) => Phase::Failed(why),
+        };
+        end(s);
+    });
 }
 
 impl Search {
     pub fn start(query: Query, settings: &SolverSettings, limits: &Limits) -> Search {
-        let limits = *limits;
+        let limits = Limits {
+            wanted: limits.wanted.max(1),
+            ..*limits
+        };
         let phase = |on: bool| if on { Phase::Loading } else { Phase::Off };
         let shared = Arc::new(Shared {
             status: Mutex::new(Status {
@@ -272,25 +313,13 @@ impl Search {
         if settings.fast {
             let (s, settings, task) = (shared.clone(), settings.clone(), task.clone());
             std::thread::spawn(move || {
-                let run = || run_fast(&task, &settings, &limits, &s);
-                if catch_unwind(AssertUnwindSafe(run)).is_err() {
-                    s.update(|s| {
-                        s.fast = Phase::Failed("The solver crashed".to_owned());
-                        end(s);
-                    });
-                }
+                run_solver(&s, fast, || run_fast(&task, &settings, &limits, &s));
             });
         }
         if settings.optimal {
             let (s, settings) = (shared.clone(), settings.clone());
             std::thread::spawn(move || {
-                let run = || run_optimal(&task, &settings, &limits, &s);
-                if catch_unwind(AssertUnwindSafe(run)).is_err() {
-                    s.update(|s| {
-                        s.optimal = Phase::Failed("The solver crashed".to_owned());
-                        end(s);
-                    });
-                }
+                run_solver(&s, optimal, || run_optimal(&task, &settings, &limits, &s));
             });
         }
         Search {
@@ -315,9 +344,9 @@ impl Search {
                 }
             }
             end(s);
+            self.shared.fast.stop();
+            self.shared.optimal.stop();
         });
-        self.shared.fast.stop();
-        self.shared.optimal.stop();
     }
 }
 
@@ -338,10 +367,12 @@ impl Drop for Search {
 }
 
 fn time_limit(limits: &Limits) -> Option<Duration> {
-    limits.time.map(|s| Duration::from_secs_f32(s.max(0.05)))
+    // One too long for a duration is no limit.
+    let time = limits.time?.max(0.05);
+    Duration::try_from_secs_f32(time).ok()
 }
 
-fn cpus() -> usize {
+pub fn cpus() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
@@ -358,41 +389,47 @@ fn end(s: &mut Status) {
 /// A query, and the solver for its goal once it is made.
 struct Task {
     query: Query,
-    tables: OnceLock<GoalSolver>,
+    /// `None` if no state looks like the goal.
+    tables: OnceLock<Option<GoalSolver>>,
 }
 
 impl Task {
     /// The solver for the goal, if there is one. `None` too if `stop` is set before it is
     /// made.
-    fn goal_solver(&self, stop: &Stop) -> Option<&GoalSolver> {
+    fn goal_solver(&self, stop: &Stop) -> Result<Option<&GoalSolver>, String> {
         // Making one takes every core.
         static MAKING: Mutex<()> = Mutex::new(());
         if self.query.is_open() && self.tables.get().is_none() && !stop.is_stopped() {
             let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
             if self.tables.get().is_none() && !stop.is_stopped() {
                 let solver = match &self.query {
-                    Query::Solve(_) => return None,
+                    Query::Solve(_) => return Ok(None),
                     Query::Reach(cube, goal) => GoalSolver::new(cube, goal, cpus()),
                     Query::Between(from, to) => GoalSolver::between(from, to, cpus()),
                 };
-                let solver = solver.expect("a painting without errors fits some state");
                 let _ = self.tables.set(solver);
             }
         }
-        self.tables.get()
+        match self.tables.get() {
+            // Not every such painting is told when it is painted.
+            Some(None) => Err("No state looks like what is painted".to_owned()),
+            made => Ok(made.and_then(Option::as_ref)),
+        }
     }
 }
 
-fn run_fast(task: &Task, settings: &SolverSettings, limits: &Limits, shared: &Shared) {
+fn run_fast(
+    task: &Task,
+    settings: &SolverSettings,
+    limits: &Limits,
+    shared: &Shared,
+) -> Result<(), String> {
     let Some(solver) = fast_solver(settings, &|| !shared.dropped()) else {
-        return;
+        return Ok(());
     };
-    let goal_solver = task.goal_solver(&shared.fast);
+    let goal_solver = task.goal_solver(&shared.fast)?;
     if !shared.fast.is_stopped() {
-        shared.update(|s| {
-            s.fast = Phase::Running;
-            begin(s);
-        });
+        shared.enter(&shared.fast, fast, Phase::Running);
         let threads = settings.fast_threads.unwrap_or_else(cpus);
         let mut found = |m: &[Move]| {
             shared.update(|s| s.add(m));
@@ -422,13 +459,15 @@ fn run_fast(task: &Task, settings: &SolverSettings, limits: &Limits, shared: &Sh
             shared.update(|s| s.exhausted = done);
         }
     }
-    shared.update(|s| {
-        s.fast = Phase::Done;
-        end(s);
-    });
+    Ok(())
 }
 
-fn run_optimal(task: &Task, settings: &SolverSettings, limits: &Limits, shared: &Shared) {
+fn run_optimal(
+    task: &Task,
+    settings: &SolverSettings,
+    limits: &Limits,
+    shared: &Shared,
+) -> Result<(), String> {
     // The fast solver's tables first: they give a path while the others load.
     while shared.status().fast == Phase::Loading && !shared.dropped() {
         std::thread::sleep(Duration::from_millis(5));
@@ -437,20 +476,17 @@ fn run_optimal(task: &Task, settings: &SolverSettings, limits: &Limits, shared: 
     let solver = match &task.query {
         Query::Solve(cube) => match optimal_solver(settings, &|| !shared.dropped()) {
             Some(solver) => Some((solver, cube)),
-            None => return,
+            None => return Ok(()),
         },
         _ => None,
     };
-    let goal_solver = task.goal_solver(&shared.optimal);
+    let goal_solver = task.goal_solver(&shared.optimal)?;
     if !shared.optimal.is_stopped() {
-        shared.update(|s| {
-            s.optimal = Phase::Running;
-            begin(s);
-        });
+        shared.enter(&shared.optimal, optimal, Phase::Running);
         let deadline = time_limit(limits).and_then(|t| Instant::now().checked_add(t));
         let options = OptimalOptions {
             threads: settings.optimal_threads.unwrap_or_else(cpus),
-            max_solutions: limits.wanted.max(1),
+            max_solutions: limits.wanted,
             max_length: limits.length,
             time_limit: time_limit(limits),
             stop: Some(shared.optimal.clone()),
@@ -471,9 +507,9 @@ fn run_optimal(task: &Task, settings: &SolverSettings, limits: &Limits, shared: 
         let r = match (goal_solver, solver) {
             (Some(goal), _) => {
                 let load = || {
-                    shared.update(|s| s.optimal = Phase::Loading);
+                    shared.enter(&shared.optimal, optimal, Phase::Loading);
                     let solver = optimal_solver_until(settings, &shared.optimal, deadline);
-                    shared.update(|s| s.optimal = Phase::Running);
+                    shared.enter(&shared.optimal, optimal, Phase::Running);
                     solver
                 };
                 goal.solve_with_progress(&options, Some(&load), &mut found, &mut depth)
@@ -493,10 +529,7 @@ fn run_optimal(task: &Task, settings: &SolverSettings, limits: &Limits, shared: 
             shared.fast.stop();
         }
     }
-    shared.update(|s| {
-        s.optimal = Phase::Done;
-        end(s);
-    });
+    Ok(())
 }
 
 /// Once the shortest length is known, the fast solver has nothing to add; if only one
@@ -510,6 +543,10 @@ fn settle(shared: &Shared, limits: &Limits) {
         if limits.wanted <= 1 {
             status.complete = true;
             shared.optimal.stop();
+            // It needn't wait for its tables.
+            if status.optimal == Phase::Loading {
+                status.optimal = Phase::Done;
+            }
         }
     }
 }
@@ -555,9 +592,9 @@ impl<K: PartialEq, S> Slot<K, S> {
         }
         // Free the old tables first.
         *self.lock() = None;
-        let loaded = load();
-        *LOADING.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let solver = Arc::new(loaded);
+        let done = DoneLoading;
+        let solver = Arc::new(load());
+        drop(done);
         *self.lock() = Some((key, solver.clone()));
         Some(solver)
     }
@@ -605,13 +642,22 @@ pub fn loading() -> Option<String> {
 
 static LOADING: Mutex<Option<String>> = Mutex::new(None);
 
-fn table_name(name: &str) -> &str {
-    if name.ends_with("-classes") {
+/// Clears [`LOADING`] when dropped, so also after a crash.
+struct DoneLoading;
+
+impl Drop for DoneLoading {
+    fn drop(&mut self) {
+        *LOADING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn table_name(name: &str) -> &'static str {
+    if name.ends_with("-classes") || name.contains("-cells-") {
         "the distance table"
     } else if name == "h1-ball" {
         "the two-phase table"
     } else {
-        name
+        "the fast solver's tables"
     }
 }
 
@@ -723,7 +769,7 @@ mod tests {
     /// Needs the solver tables (built on first run): `cargo test -- --ignored`. One
     /// test, so that the solvers aren't loaded twice at once.
     #[test]
-    #[ignore = "loads 1.3 GB of solver tables"]
+    #[ignore = "loads 2.7 GB of solver tables"]
     fn searches_find_and_bound_paths() {
         let on = SolverSettings::default();
         let limits = Limits {

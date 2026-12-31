@@ -247,7 +247,8 @@ impl PuzzleView {
         }
         self.base = self.base.compose(turn.inverse());
         self.take(session, usize::MAX);
-        self.live = Some(Live {
+        // Turned back, there is nothing left to amend.
+        self.live = (!twists.is_empty()).then(|| Live {
             n: twists.len(),
             rotation,
             timeline: session.timeline().to_vec(),
@@ -318,7 +319,7 @@ impl PuzzleView {
         let cell = match target {
             Target::Gizmo(cell, _) | Target::Cell(cell) => cell,
         };
-        if mods.command {
+        if mods.command && button == PointerButton::Primary {
             return gizmo::recenter(cell).map(Click::View);
         }
         let Target::Gizmo(cell, dir) = target else {
@@ -346,15 +347,7 @@ impl PuzzleView {
         self.sync(session);
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
 
-        if response.dragged() {
-            camera.drag(response.drag_delta(), controls.orbit_speed.to_radians());
-        }
-        if response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                camera.zoom = (camera.zoom * (scroll * controls.zoom_speed).exp()).clamp(0.3, 4.0);
-            }
-        }
+        steer(camera, ui, &response, controls);
 
         let target = response
             .hover_pos()
@@ -383,6 +376,7 @@ impl PuzzleView {
             // Back to the default view of the puzzle as it is (its rotations stay).
             *camera = Camera::default();
             self.finish_all();
+            self.live = None;
             self.base = SignedPerm::IDENTITY;
             self.shown_base = SignedPerm::IDENTITY;
         }
@@ -436,6 +430,18 @@ impl PuzzleView {
             _ => Vec::new(),
         };
         painter.extend(gizmo_shapes(&self.gizmo, hovered_dir, controls));
+    }
+}
+
+/// Turns the camera when dragged, and zooms when scrolled or pinched.
+pub fn steer(camera: &mut Camera, ui: &egui::Ui, response: &egui::Response, controls: &Controls) {
+    if response.dragged() {
+        camera.drag(response.drag_delta(), controls.orbit_speed.to_radians());
+    }
+    if response.hovered() {
+        let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let zoom = pinch * (scroll * controls.zoom_speed).exp();
+        camera.zoom = (camera.zoom * zoom).clamp(0.3, 4.0);
     }
 }
 
@@ -638,7 +644,13 @@ mod tests {
         assert_eq!(format_twists(session.timeline()), "xz2");
         spin(&mut camera, -std::f32::consts::PI);
         follow(&mut view, &mut session, &camera);
-        assert!(session.timeline().is_empty());
+        assert!(session.timeline().is_empty() && !session.can_undo());
+        // Turning again is a new edit.
+        spin(&mut camera, std::f32::consts::PI);
+        follow(&mut view, &mut session, &camera);
+        assert!(session.can_undo());
+        spin(&mut camera, -std::f32::consts::PI);
+        follow(&mut view, &mut session, &camera);
         // After a twist, the next turn is a new rotation.
         record_checked(&mut view, &mut session, tw("RU"), &camera);
         spin(&mut camera, std::f32::consts::PI);

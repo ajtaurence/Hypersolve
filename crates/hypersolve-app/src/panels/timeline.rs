@@ -13,6 +13,8 @@ use std::ops::Range;
 
 use eframe::egui::{self, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 
+use hypersolve_core::Twist;
+
 use crate::state::{Session, count_twists, format_twists};
 
 #[derive(Debug, Default)]
@@ -27,9 +29,9 @@ pub struct Timeline {
     anchor: usize,
     /// Whether the current drag selects rather than moves the caret.
     selecting: bool,
-    /// The caret and timeline length last frame, to scroll to the caret when it
-    /// moves and to drop a selection when the timeline changes.
-    last: (usize, usize),
+    /// The caret and timeline last frame, to scroll to the caret when it moves and to drop
+    /// a selection when the timeline changes.
+    last: (usize, Vec<Twist>),
 }
 
 const GAP: f32 = 10.0;
@@ -44,6 +46,7 @@ impl Timeline {
 
     pub fn select_all(&mut self, session: &Session) {
         self.selection = Some(0..session.timeline().len());
+        self.anchor = 0;
     }
 
     /// Deletes the selected twists; returns whether any were selected.
@@ -103,12 +106,14 @@ impl Timeline {
                         .add_enabled(session.can_redo(), egui::Button::new("Redo"))
                         .on_hover_text("Ctrl+Shift+Z");
                     if redo.clicked() {
+                        self.playing = false;
                         session.redo();
                     }
                     let undo = ui
                         .add_enabled(session.can_undo(), egui::Button::new("Undo"))
                         .on_hover_text("Ctrl+Z");
                     if undo.clicked() {
+                        self.playing = false;
                         session.undo();
                     }
                 }
@@ -128,10 +133,9 @@ impl Timeline {
 
     /// Drops the selection when the timeline has changed since it was last looked at.
     fn drop_stale_selection(&mut self, session: &Session) {
-        let len = session.timeline().len();
-        if len != self.last.1 {
+        if session.timeline() != self.last.1 {
             self.selection = None;
-            self.last.1 = len;
+            self.last.1 = session.timeline().to_vec();
         }
     }
 
@@ -185,7 +189,7 @@ impl Timeline {
                 ui.close();
             }
         };
-        let nonempty = |s: &[hypersolve_core::Twist]| (!s.is_empty()).then(|| format_twists(s));
+        let nonempty = |s: &[Twist]| (!s.is_empty()).then(|| format_twists(s));
         copy(ui, "Selection (Ctrl+C)", self.selection_text(session));
         copy(ui, "Up to the caret", nonempty(&all[..cursor]));
         copy(ui, "After the caret", nonempty(&all[cursor..]));
@@ -207,6 +211,7 @@ impl Timeline {
             .add_enabled(selected, egui::Button::new("Delete selection (Delete)"))
             .clicked()
         {
+            self.playing = false;
             self.delete_selection(session);
             ui.close();
         }
@@ -218,6 +223,7 @@ impl Timeline {
             )
             .clicked()
         {
+            self.playing = false;
             session.delete_range(session.cursor()..len);
             ui.close();
         }
@@ -225,6 +231,7 @@ impl Timeline {
             .add_enabled(session.can_undo(), egui::Button::new("Undo edit (Ctrl+Z)"))
             .clicked()
         {
+            self.playing = false;
             session.undo();
             ui.close();
         }
@@ -235,6 +242,7 @@ impl Timeline {
             )
             .clicked()
         {
+            self.playing = false;
             session.redo();
             ui.close();
         }
@@ -244,7 +252,7 @@ impl Timeline {
     fn line(&mut self, ui: &mut egui::Ui, session: &mut Session) {
         let font = FontId::monospace(14.0);
         let visuals = ui.visuals().clone();
-        let start = short(session.start_label());
+        let start = session.start_label().to_owned();
         let painter = ui.painter().clone();
         let galley = |text: String, color| painter.layout_no_wrap(text, font.clone(), color);
         let start = galley(start, visuals.strong_text_color());
@@ -360,19 +368,5 @@ impl Timeline {
         }
         // Last, since it may change the twists.
         response.context_menu(|ui| self.copy_items(ui, session));
-    }
-}
-
-/// The first and last few characters of a long string.
-fn short(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= 24 {
-        s.to_owned()
-    } else {
-        let (head, tail): (String, String) = (
-            chars[..16].iter().collect(),
-            chars[chars.len() - 4..].iter().collect(),
-        );
-        format!("{head}…{tail}")
     }
 }

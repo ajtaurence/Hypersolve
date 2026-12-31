@@ -165,8 +165,8 @@ fn what_was_typed_goes_along_with_a_swap() {
     settle(&mut h);
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     settle(&mut h);
-    let from = &h.state_mut().problem().from;
-    assert_ne!(from.twists, parse_sequence("RU").unwrap());
+    // It goes back to before what it has now was typed.
+    assert!(h.state_mut().problem().from.twists.is_empty());
 }
 
 /// Showing the other end, swapping and shortening keep an end's edits undoable.
@@ -450,7 +450,23 @@ fn a_limit_keeps_the_keyboard_while_it_is_typed() {
     assert_eq!(h.state_mut().settings().limits.wanted, 100);
 }
 
-/// Undoing with twists selected.
+/// Right-clicks the line of twists.
+fn timeline_menu(h: &mut Harness<'_, App>) {
+    let line = egui::pos2(500.0, 787.0);
+    h.event(egui::Event::PointerMoved(line));
+    settle(h);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: line,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    settle(h);
+}
+
+/// Changing the timeline with twists selected.
 #[test]
 fn a_selection_goes_with_what_it_selected() {
     let mut h = plain();
@@ -465,20 +481,53 @@ fn a_selection_goes_with_what_it_selected() {
     click(&mut h, "Undo");
     assert_eq!(h.state_mut().problem().from.twists.len(), 1);
     // From the menu on the line itself, it gets longer.
-    let line = egui::pos2(500.0, 787.0);
-    h.event(egui::Event::PointerMoved(line));
-    settle(&mut h);
-    for pressed in [true, false] {
-        h.event(egui::Event::PointerButton {
-            pos: line,
-            button: egui::PointerButton::Secondary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        });
-    }
-    settle(&mut h);
+    let selected = |h: &Harness<'_, App>| {
+        let copy = h.get_by_label("Selection (Ctrl+C)");
+        !copy.accesskit_node().is_disabled()
+    };
+    timeline_menu(&mut h);
+    assert!(!selected(&h));
     click(&mut h, "Redo edit (Ctrl+Shift+Z)");
     assert_eq!(h.state_mut().problem().from.twists.len(), 2);
+    // As many twists, but others.
+    timeline_menu(&mut h);
+    click(&mut h, "Select all");
+    timeline_menu(&mut h);
+    assert!(selected(&h));
+    h.key_press(egui::Key::Escape);
+    h.state_mut().problem().from.twists = parse_sequence("OB IR").unwrap();
+    settle(&mut h);
+    timeline_menu(&mut h);
+    assert!(!selected(&h));
+}
+
+/// Shift-click after selecting everything in a timeline that got shorter.
+#[test]
+fn a_selection_can_be_changed_after_selecting_all() {
+    let mut h = plain();
+    let shift_click = |h: &mut Harness<'_, App>, x: f32| {
+        let pos = egui::pos2(x, 787.0);
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::SHIFT,
+            });
+        }
+        settle(h);
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    };
+    h.state_mut().problem().from.twists = parse_sequence("RU LF OB IR UF").unwrap();
+    settle(&mut h);
+    shift_click(&mut h, 60.0);
+    h.state_mut().problem().from.twists = parse_sequence("RU LF").unwrap();
+    settle(&mut h);
+    timeline_menu(&mut h);
+    click(&mut h, "Select all");
+    shift_click(&mut h, 60.0);
 }
 
 /// Painting can start from what an end looks like, and be undone.

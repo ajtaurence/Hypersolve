@@ -165,6 +165,10 @@ impl Session {
             self.animation.push(t);
         }
         self.redo.clear();
+        // Nothing is left of the edit.
+        if self.undo.last() == Some(&(self.history.clone(), self.cursor)) {
+            self.undo.pop();
+        }
     }
 
     /// Deletes the twist before the caret (undoing it on the puzzle), like
@@ -285,21 +289,11 @@ impl Session {
         self.cursor
     }
 
-    /// Moves along the timeline until `cursor` twists are in effect (0 is the start).
-    pub fn goto(&mut self, cursor: usize) {
-        let cursor = cursor.min(self.history.len());
-        while self.cursor > cursor {
-            self.step_back();
-        }
-        while self.cursor < cursor {
-            self.step_forward();
-        }
-    }
-
-    /// [`Session::goto`] without animating: the view jumps straight there.
+    /// Moves along the timeline until `cursor` twists are in effect (0 is the start),
+    /// without animating.
     pub fn jump(&mut self, cursor: usize) {
-        self.goto(cursor);
-        self.animation.clear();
+        self.cursor = cursor.min(self.history.len());
+        self.recompute();
     }
 
     /// The twists applied since the last call, in order, for the view to animate.
@@ -428,17 +422,17 @@ mod tests {
     }
 
     #[test]
-    fn goto_moves_along_the_timeline() {
+    fn jumps_move_along_the_timeline() {
         let mut s = scrambled(12);
         let end = *s.oracle();
-        s.goto(5);
+        s.jump(5);
         assert_eq!((s.cursor(), s.timeline().len()), (5, 12));
         let mut five = Session::default();
         five.push_all(s.timeline()[..5].to_vec());
         assert_eq!(s.oracle(), five.oracle());
-        s.goto(0);
+        s.jump(0);
         assert_eq!(*s.oracle(), Oracle::SOLVED);
-        s.goto(99);
+        s.jump(99);
         assert_eq!((s.cursor(), *s.oracle()), (12, end));
     }
 

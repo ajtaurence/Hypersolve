@@ -4,6 +4,8 @@ use hypersolve_core::moves::{rotation_twists, simplify, to_moves};
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::{SignedPerm, Twist};
 
+use crate::problem::after;
+
 /// The twists that undo `twists`.
 pub fn invert(twists: &[Twist]) -> Vec<Twist> {
     twists.iter().rev().map(Twist::inverse).collect()
@@ -43,8 +45,6 @@ pub struct Analysis {
     /// How many times it must be repeated to return a solved puzzle to solved (up to
     /// a whole-puzzle rotation); `None` past [`ORDER_LIMIT`].
     pub order: Option<u64>,
-    /// Whether it leaves a solved puzzle solved (up to a rotation).
-    pub solves: bool,
 }
 
 /// The largest order [`analyze`] looks for.
@@ -52,17 +52,12 @@ pub const ORDER_LIMIT: u64 = 1_000_000;
 
 pub fn analyze(twists: &[Twist]) -> Analysis {
     let (moves, frame) = to_moves(twists.iter().copied());
-    let mut once = Oracle::SOLVED;
-    for &t in twists {
-        once.twist(t);
-    }
     Analysis {
         twists: twists.len(),
         rotations: twists.iter().filter(|t| t.is_rotation()).count(),
         moves: simplify(&moves).len(),
         rotation: hypersolve_core::notation::format_rotation(frame),
-        order: order(&once),
-        solves: once.is_solved(),
+        order: order(&after(Oracle::SOLVED, twists)),
     }
 }
 
@@ -90,11 +85,7 @@ mod tests {
     }
 
     fn state(twists: &[Twist]) -> Oracle {
-        let mut o = Oracle::SOLVED;
-        for &t in twists {
-            o.twist(t);
-        }
-        o
+        after(Oracle::SOLVED, twists)
     }
 
     #[test]
@@ -149,6 +140,6 @@ mod tests {
     fn analysis_counts() {
         let a = analyze(&parse_sequence("RU RU {1-2}RU IF").unwrap());
         assert_eq!((a.twists, a.rotations, a.moves), (4, 1, 2));
-        assert!(!a.rotation.is_empty() && !a.solves);
+        assert!(!a.rotation.is_empty());
     }
 }

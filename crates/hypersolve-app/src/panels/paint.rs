@@ -210,7 +210,7 @@ impl PaintPanel {
         let forced = count_forced(&deduction, painting);
         let painted = painting.iter().filter(|c| c.is_some()).count();
         let left = deduction.colors.iter().filter(|c| c.is_none()).count();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!("{painted} painted"));
             if forced > 0 {
                 ui.label(format!("· {forced} forced"));

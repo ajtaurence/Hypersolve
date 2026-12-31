@@ -18,7 +18,7 @@ use eframe::egui::{Color32, Pos2, Rect, Vec2, pos2};
 use hypersolve_core::geometry::{N_POSITIONS, position_vector};
 use hypersolve_core::oracle::Oracle;
 use hypersolve_core::stickers::{N_STICKERS, Painting, sticker};
-use hypersolve_core::{Face, Layer, SignedPerm, Twist};
+use hypersolve_core::{Face, SignedPerm, Twist};
 use serde::{Deserialize, Serialize};
 
 pub type V3 = [f32; 3];
@@ -349,12 +349,12 @@ pub fn cross(a: V3, b: V3) -> V3 {
 /// other axis.
 pub fn solved_sticker(piece: u8, axis: usize, proj: &Projection) -> [V4; 8] {
     let p = position_vector(piece).map(f32::from);
-    let others: Vec<usize> = (0..4).filter(|&a| a != axis).collect();
+    let others = other_axes(axis);
     let half = 0.5 * proj.sticker_scale;
     std::array::from_fn(|i| {
         let mut v = [0.0; 4];
         v[axis] = p[axis];
-        for (k, &b) in others.iter().enumerate() {
+        for (k, b) in others.into_iter().enumerate() {
             let side = if i >> k & 1 == 1 { half } else { -half };
             // The slot spans 0..p[b]; the cell is shrunk towards its center.
             v[b] = proj.cell_scale * (0.5 * p[b] + side);
@@ -389,38 +389,21 @@ const EDGES: [(usize, usize); 12] = [
     (3, 7),
 ];
 
-/// A layer turning: the pieces on `face`'s side (or all of them, for
-/// [`Layer::Both`]) are drawn turned by `rotation`, on top of their rotations.
+/// A layer turning: the pieces that `twist` moves are drawn turned by `rotation`, on top of
+/// their rotations.
 #[derive(Clone, Copy, Debug)]
 pub struct Motion {
-    pub face: Face,
-    pub layer: Layer,
-    pub rotation: M4,
+    twist: Twist,
+    rotation: M4,
 }
 
 impl Motion {
     /// `twist`, `progress` of the way through (0..1).
     pub fn of_twist(twist: Twist, progress: f32) -> Motion {
         Motion {
-            face: twist.face(),
-            layer: twist.layer(),
+            twist,
             rotation: partial_rotation(twist.rotation(), twist.face().axis().index(), progress),
         }
-    }
-
-    /// Whether the piece at position `p` turns.
-    pub fn moves(&self, p: u8) -> bool {
-        layer_moves(self.face, self.layer, p)
-    }
-}
-
-/// Whether turning `layer` of `face` moves the piece at position `p`.
-pub fn layer_moves(face: Face, layer: Layer, p: u8) -> bool {
-    let on_face = position_vector(p)[face.axis().index()] == face.sign();
-    match layer {
-        Layer::This => on_face,
-        Layer::Other => !on_face,
-        Layer::Both => true,
     }
 }
 
@@ -470,7 +453,8 @@ impl Solid {
     /// face planes; if so, whether that is the side the eye is on.
     fn separates(&self, other: &Solid, eye: V3) -> Option<bool> {
         let eps = 1e-5;
-        self.planes.iter().find_map(|&(n, c)| {
+        let planes = self.planes.iter().filter(|(n, _)| *n != [0.0; 3]);
+        planes.into_iter().find_map(|&(n, c)| {
             other
                 .corners
                 .iter()
@@ -709,7 +693,7 @@ pub fn project_with(
     for piece in 0..N_POSITIONS as u8 {
         let mut m = matrix(oracle.pieces[piece as usize]);
         if let Some(motion) = motion
-            && motion.moves(oracle.position_of(piece))
+            && motion.twist.affects(oracle.position_of(piece))
         {
             m = mul(&motion.rotation, &m);
         }
@@ -754,6 +738,13 @@ pub fn project_with(
                 if dot(n, sub(v[0], center)) < 0.0 {
                     n = n.map(|x| -x);
                 }
+                let size = dot(n, n).sqrt();
+                // A face can shrink to a line, which separates nothing.
+                n = if size > 1e-6 {
+                    n.map(|x| x / size)
+                } else {
+                    [0.0; 3]
+                };
                 *plane = (n, v[0]);
                 let fc = v
                     .iter()
@@ -771,7 +762,7 @@ pub fn project_with(
                 if area < 0.0 {
                     points.reverse();
                 }
-                let lit = dot(normalize(n), light).max(0.0);
+                let lit = dot(n, light).max(0.0);
                 let shade = style.ambient + (1.0 - style.ambient) * lit;
                 quads.push((points, shaded(base, shade), (n, v[0])));
             }
@@ -904,6 +895,7 @@ pub fn sticker_cells(oracle: &Oracle) -> Vec<(u8, Face, Face)> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use hypersolve_core::Layer;
     use hypersolve_core::twist::cell_twists;
 
     fn close(a: &M4, b: &M4) -> bool {

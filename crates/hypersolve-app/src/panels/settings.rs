@@ -144,7 +144,7 @@ fn auto(ui: &mut egui::Ui, label: &str, help: &str, value: &mut Option<usize>, m
 }
 
 fn searching(ui: &mut egui::Ui, s: &mut SolverSettings) {
-    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let cpus = crate::search::cpus();
     let d = SolverSettings::default();
     let reset = section(ui, "Solver", |ui| {
         row(
@@ -386,6 +386,6 @@ fn camera(ui: &mut egui::Ui, cam: &mut Camera) {
         );
     });
     if reset {
-        *cam = Camera::default();
+        cam.zoom = Camera::default().zoom;
     }
 }

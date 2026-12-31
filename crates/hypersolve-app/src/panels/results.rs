@@ -176,6 +176,9 @@ fn summary(ui: &mut egui::Ui, status: &Status, limits: &Limits) {
     for phase in [&status.fast, &status.optimal] {
         if let Phase::Failed(e) = phase {
             ui.colored_label(ui.visuals().error_fg_color, e);
+            if status.fast == status.optimal {
+                break;
+            }
         }
     }
     if status.fast == Phase::Off && status.optimal == Phase::Off {
