@@ -710,9 +710,9 @@ impl<K: Kernel> Worker<'_, '_, K> {
         let t = self.s.tables;
         let mut moves = t.filter.mask(f) & t.h1;
         if n + 1 == self.plus {
-            for axis in 0..4 {
-                if moves & t.axes[axis] != 0 {
-                    self.probe(y, axis as u8, base, tail, extra);
+            for (axis, on_axis) in (0..).zip(t.axes) {
+                if moves & on_axis != 0 {
+                    self.probe(y, axis, base, tail, extra);
                 }
             }
             if self.probes.len() >= 2 * BATCH {

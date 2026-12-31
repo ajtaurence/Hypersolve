@@ -677,7 +677,7 @@ static HASH_TABLES: LazyLock<HashTables> = LazyLock::new(|| {
         high: [0; 128],
         value: [0; 128],
     };
-    for i in 0..64 {
+    for (i, frame) in t.frame.iter_mut().enumerate() {
         if let Some(o) = A4::new(i as u8 & 15) {
             let mut p = o.perm();
             if i >> 5 == 1 {
@@ -686,7 +686,7 @@ static HASH_TABLES: LazyLock<HashTables> = LazyLock::new(|| {
             if i >> 4 & 1 == 1 {
                 p = compose(p, TAU);
             }
-            t.frame[i] = code(p);
+            *frame = code(p);
         }
     }
     for (i, &p) in perms.iter().enumerate() {
